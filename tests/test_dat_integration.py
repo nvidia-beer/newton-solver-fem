@@ -421,8 +421,6 @@ class TestBodiesInContact(unittest.TestCase):
         self.assertGreater(_signed_volumes(start, tetrahedra).min(), 0.0)
         scene = Scene(surface, tetrahedra, start, query_radius=query_radius, vt_capacity=128, ee_capacity=256)
         contact_radius = (1.0 - GAMMA) * query_radius
-        penalty = SelfContactPenalty(scene.detector, radius=contact_radius, stiffness=STIFFNESS)
-        energy = wp.zeros(1, dtype=wp.float64, device=DEVICE)
         seen = {"failing proposals": 0, "detections": 0, "contacts": 0, "closest": np.inf, "closest unlisted": np.inf}
         x = np.asarray(start, dtype=np.float32)
         for step in range(steps):
@@ -446,17 +444,8 @@ class TestBodiesInContact(unittest.TestCase):
             seen["closest unlisted"] = min(seen["closest unlisted"], unlisted)
             self.assertGreater(unlisted, contact_radius - DISTANCE_TOLERANCE - 2.0e-5 * scene.dat.travel_radius)
 
-            # So a penalty of a radius up to (1 - gamma) query radius sees every pair it acts on: its energy
-            # over the rows equals the energy over all unfiltered pairs. The kernel measures distances from
-            # differences of nearby FP32 coordinates, which are exact, so its error is a few ulps of the
-            # extent of a pair, at most 20 mm, below 2e-8 m; an error of the distance changes a pair's energy
-            # by its load.
+            # So a penalty of a radius up to (1 - gamma) query radius sees every pair it acts on.
             depth = np.maximum(contact_radius - np.concatenate((vt[np.isfinite(vt)], ee[np.isfinite(ee)])), 0.0)
-            expected = float(np.sum(STIFFNESS * depth**3 / (3.0 * contact_radius)))
-            load = float(np.sum(STIFFNESS * depth**2 / contact_radius))
-            energy.zero_()
-            penalty.add_energy(scene.current, energy)
-            self.assertAlmostEqual(float(energy.numpy()[0]), expected, delta=2.0e-8 * load + 1.0e-6 * expected)
             seen["contacts"] += int(np.count_nonzero(depth))
             seen["detections"] += scene.refresh()
         return seen
@@ -541,14 +530,13 @@ class TestBodiesInContact(unittest.TestCase):
 
         # A penalty of the radius (1 - gamma) query radius misses nothing; one of a larger radius acts on
         # pairs that the rows do not hold.
-        energy = wp.zeros(2, dtype=wp.float64, device=DEVICE)
+        gradient = wp.zeros(len(rest), dtype=wp.vec3, device=DEVICE)
         for slot, radius in enumerate((bound, bound + 2.0 * hair)):
             penalty = SelfContactPenalty(scene.detector, radius=radius, stiffness=STIFFNESS)
-            penalty.add_energy(scene.current, energy[slot : slot + 1])
+            penalty.add_gradient(scene.current, gradient)
             depth = np.maximum(radius - np.concatenate((vt[np.isfinite(vt)], ee[np.isfinite(ee)])), 0.0)
-            expected = float(np.sum(STIFFNESS * depth**3 / (3.0 * radius)))
-            self.assertEqual(expected > 0.0, slot == 1)
-        np.testing.assert_array_equal(energy.numpy(), 0.0)
+            self.assertEqual(bool(depth.any()), slot == 1)
+        np.testing.assert_array_equal(gradient.numpy(), 0.0)
 
 
 @unittest.skipUnless(importlib.util.find_spec("pxr") is not None, "Install the examples extra for USD assets")

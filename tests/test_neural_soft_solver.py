@@ -484,11 +484,11 @@ def residual_of(solver, state, terms=()):
     return math.sqrt(np.sum(free * free) / len(free))
 
 
-def penalty_energy(solver, state):
-    """Energy [J] of the solver's self-contact penalty at ``state`` with the pairs of its last detection."""
-    energy = wp.zeros(1, dtype=wp.float64, device=DEVICE)
-    solver.contact.add_energy(state.particle_q, energy)
-    return float(energy.numpy()[0])
+def penalty_push(solver, state):
+    """Largest entry [N] of the gradient of the solver's self-contact penalty at ``state``, pairs of its last detection."""
+    gradient = wp.zeros(solver.potential.particle_count, dtype=wp.vec3, device=DEVICE)
+    solver.contact.add_gradient(state.particle_q, gradient)
+    return float(np.abs(gradient.numpy()).max())
 
 
 def tracked_pairs(solver):
@@ -1129,7 +1129,7 @@ class TestValidity(unittest.TestCase):
             seen.crossings += crossings(q, edges, faces, mask)
             if solver.contact is not None:
                 seen.tracked += tracked_pairs(solver)
-                seen.touching += int(penalty_energy(solver, state) > 0.0)
+                seen.touching += int(penalty_push(solver, state) > 0.0)
                 now = solver.contact.detector.reference.numpy()
                 seen.detections += int(not np.array_equal(now, detected_at))
                 detected_at = now.copy()
@@ -1398,7 +1398,7 @@ class TestMomentumBalance(unittest.TestCase):
                 after = mass @ outgoing.particle_qd.numpy().astype(np.float64)
                 # No gravity and no floor: every component of the momentum only decays.
                 errors[balance].append(np.abs(after - decay * before).max() / mass.sum())
-                pushed = max(pushed, penalty_energy(solver, outgoing))
+                pushed = max(pushed, penalty_push(solver, outgoing))
                 self.assertGreater(signed_volumes(outgoing.particle_q.numpy(), tets).min(), 0.0)
             self.assertGreater(tracked_pairs(solver), 0)
             self.assertGreater(pushed, 0.0)
@@ -1510,7 +1510,7 @@ class TestReset(unittest.TestCase):
                 solver.step(states[solver], states[solver], None, None, DT)
             assert_states_agree(self, host(states[used]), host(states[fresh]), None, f"step {step}")
             self.assertEqual(used.residual(), fresh.residual())
-            self.assertEqual(penalty_energy(fresh, states[fresh]), 0.0)
+            self.assertEqual(penalty_push(fresh, states[fresh]), 0.0)
             # Without reset the old history, step scale, previous velocities and pairs still act.
             self.assertGreater(np.abs(host(states[stale])[0] - host(states[fresh])[0]).max(), 1.0e-5)
 
@@ -1649,7 +1649,7 @@ class TestReset(unittest.TestCase):
         for step in range(16):
             for name, solver in solvers.items():
                 solver.step(states[name], states[name], None, None, DT)
-            pushed = max(pushed, penalty_energy(solvers["default"], states["default"]))
+            pushed = max(pushed, penalty_push(solvers["default"], states["default"]))
             # Bit for bit, also once the penalty pushes: the planes are minima over the pairs and the pushes are
             # summed in integers, from the list as from the rows, and the rows do not depend on the hierarchy.
             for name in ("short", "lbvh"):
@@ -1702,7 +1702,7 @@ class TestRecordedSteps(unittest.TestCase):
             ours, theirs = states[0][0], states[1][0]
             if recorded.contact is not None:
                 run.detected.append(not np.array_equal(recorded.contact.detector.reference.numpy(), detected_at))
-                run.touched = run.touched or penalty_energy(eager, theirs) > 0.0
+                run.touched = run.touched or penalty_push(eager, theirs) > 0.0
             tolerances = SCATTER_TOLERANCES if run.touched else None
             assert_states_agree(self, host(ours), host(theirs), tolerances, f"replay {replay}")
             if recorded.contact is not None and not run.touched:

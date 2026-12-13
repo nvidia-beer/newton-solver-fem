@@ -26,16 +26,6 @@ def _normal_load(distance: float, radius: float, stiffness: float) -> float:
 
 
 @wp.func
-def _pair_energy(distance: float, radius: float, stiffness: float) -> wp.float64:
-    """Return k (r - d)_+^3 / (3 r) [J]."""
-    # Most recorded pairs lie beyond the contact radius; they skip the double-precision arithmetic.
-    if distance >= radius:
-        return wp.float64(0.0)
-    penetration = wp.float64(radius - distance)
-    return wp.float64(stiffness) * penetration * penetration * penetration / (wp.float64(3.0) * wp.float64(radius))
-
-
-@wp.func
 def _units(radius: float, stiffness: float, units_of_load: float) -> wp.float64:
     """Return the number of units in 1 N [1/N]: ``units_of_load`` of them make the largest load k r of a pair.
 
@@ -110,18 +100,6 @@ def _push_edge_edge(
         _add_push(pushes, other[1], t * push, units)
 
 
-@wp.func
-def _vertex_triangle_energy(vertex: int, corners: wp.vec3i, x: wp.array[wp.vec3], radius: float, stiffness: float):
-    separation, _weights = vertex_triangle_separation(x[vertex], x[corners[0]], x[corners[1]], x[corners[2]])
-    return _pair_energy(wp.length(separation), radius, stiffness)
-
-
-@wp.func
-def _edge_edge_energy(ends: wp.vec2i, other: wp.vec2i, x: wp.array[wp.vec3], radius: float, stiffness: float):
-    separation, _s, _t = edge_edge_separation(x[ends[0]], x[ends[1]], x[other[0]], x[other[1]])
-    return _pair_energy(wp.length(separation), radius, stiffness)
-
-
 # The kernels over the pairs read them as ``truncation._truncate_pairs`` does: thread k of ``threads`` takes the
 # entries k, k + threads, ... of the detector's pair list, or the rows k, k + threads, ... when the list is
 # incomplete.
@@ -188,49 +166,6 @@ def _add_gradient(
         pushes[vertex] = _vec3l()
 
 
-@wp.kernel(enable_backward=False)
-def _add_energy(
-    x: wp.array[wp.vec3],
-    vertices: wp.array[wp.int32],
-    faces: wp.array[wp.vec3i],
-    edges: wp.array[wp.vec2i],
-    vt_pairs: wp.array2d[wp.int32],
-    vt_count: wp.array[wp.int32],
-    ee_pairs: wp.array2d[wp.int32],
-    ee_count: wp.array[wp.int32],
-    pairs: wp.array[wp.vec2i],
-    pair_count: wp.array[wp.int32],
-    threads: int,
-    radius: float,
-    stiffness: wp.array[float],
-    energy: wp.array[wp.float64],
-):
-    thread = wp.tid()
-    listed = pair_count[0]
-    k = stiffness[0]
-    total = wp.float64(0.0)
-    if listed <= pairs.shape[0]:
-        for slot in range(thread, listed, threads):
-            pair = pairs[slot]
-            if pair[0] >= 0:
-                total += _vertex_triangle_energy(pair[0], faces[pair[1]], x, radius, k)
-            else:
-                total += _edge_edge_energy(edges[-1 - pair[0]], edges[pair[1]], x, radius, k)
-    else:
-        vertex_rows = vertices.shape[0]
-        for row in range(thread, vertex_rows + edges.shape[0], threads):
-            if row < vertex_rows:
-                vertex = vertices[row]
-                for slot in range(vt_count[row]):
-                    total += _vertex_triangle_energy(vertex, faces[vt_pairs[row, slot]], x, radius, k)
-            else:
-                edge = row - vertex_rows
-                for slot in range(ee_count[edge]):
-                    total += _edge_edge_energy(edges[edge], edges[ee_pairs[edge, slot]], x, radius, k)
-    if total > wp.float64(0.0):
-        wp.atomic_add(energy, 0, total)
-
-
 class SelfContactPenalty:
     """E = sum over the detector's pairs of k (r - d)_+^3 / (3 r); frictionless.
 
@@ -271,7 +206,7 @@ class SelfContactPenalty:
     full rows of pairs at the largest load on one vertex overflow 64 bits. The
     rounding moves a push by at most half a unit, 5e-13 of the largest load at
     40 bits, where one FP32 addition is off by up to 6e-8 of the sum it adds
-    to. The energy is a float64 sum whose last bits do depend on the order.
+    to.
 
     Attributes:
         detector: The detector whose pairs are evaluated.
@@ -352,9 +287,3 @@ class SelfContactPenalty:
             [self._pushes, self.radius, self.stiffness, self._units_of_load, gradient],
             device=self.device,
         )
-
-    def add_energy(self, x: wp.array[wp.vec3], energy: wp.array[wp.float64]) -> None:
-        """Add E [J] at positions ``x`` [m], shape (V,), to ``energy``, shape (1,); both live on ``device``."""
-        if energy.dtype != wp.float64 or energy.shape != (1,):
-            raise ValueError("The contact energy accumulates into one float64 entry.")
-        self._launch(_add_energy, x, energy, [energy])

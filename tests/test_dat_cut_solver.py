@@ -80,11 +80,9 @@ def penalty_gradient(solver, state):
     return gradient.numpy().astype(np.float64)
 
 
-def penalty_energy(solver, state):
-    """Energy [J] of the solver's self-contact penalty at ``state`` with the pairs of its last detection."""
-    energy = wp.zeros(1, dtype=wp.float64, device=DEVICE)
-    solver.contact.add_energy(row_positions(solver, state), energy)
-    return float(energy.numpy()[0])
+def penalty_push(solver, state):
+    """Largest entry [N] of the gradient of the solver's self-contact penalty at ``state``."""
+    return float(np.abs(penalty_gradient(solver, state)).max())
 
 
 def tracked_pairs(solver):
@@ -222,7 +220,7 @@ class TestValidity(unittest.TestCase):
             seen.closest = min(seen.closest, audit.distance)
             if solver.contact is not None:
                 seen.tracked += tracked_pairs(solver)
-                seen.touching += int(penalty_energy(solver, body.state) > 0.0)
+                seen.touching += int(penalty_push(solver, body.state) > 0.0)
                 now = solver.contact.detector.reference.numpy()
                 seen.detections += int(not np.array_equal(now, detected_at))
                 detected_at = now.copy()
@@ -410,8 +408,8 @@ class TestFallingPieces(unittest.TestCase):
         frames = []
         for _ in range(8):
             solver.step(self.body.state, self.body.state, None, None, DT)
-            energy = 0.0 if solver.contact is None else penalty_energy(solver, self.body.state)
-            frames.append((*host(self.body.state), float(solver.truncation._fraction.numpy().min()), energy))
+            push = 0.0 if solver.contact is None else penalty_push(solver, self.body.state)
+            frames.append((*host(self.body.state), float(solver.truncation._fraction.numpy().min()), push))
         return solver, frames
 
     def test_in_free_fall_the_truncation_changes_nothing(self):
@@ -426,8 +424,8 @@ class TestFallingPieces(unittest.TestCase):
         self.assertLess(fallen.max(), -0.02)
         self.assertGreater(pairs, 1000)
         self.assertEqual(overflow, (0, 0))
-        for (q, qd, fraction, energy), (q_free, qd_free, _, _) in zip(guarded, free, strict=True):
-            self.assertEqual((fraction, energy), (1.0, 0.0))
+        for (q, qd, fraction, push), (q_free, qd_free, _, _) in zip(guarded, free, strict=True):
+            self.assertEqual((fraction, push), (1.0, 0.0))
             self.assertEqual(q.tobytes(), q_free.tobytes())
             self.assertEqual(qd.tobytes(), qd_free.tobytes())
 
@@ -510,7 +508,7 @@ class TestCollidingPieces(unittest.TestCase):
             solver.step(body.state, body.state, None, None, DT)
             audit = body.contact_surface.audit(body.state.particle_q, radius=AUDIT_RADIUS)
             self.assertEqual((audit.crossings, audit.enclosed_vertices), (0, 0))
-            touching += int(penalty_energy(solver, body.state) > 0.0)
+            touching += int(penalty_push(solver, body.state) > 0.0)
         # The lips start one contact radius apart, so the penalty meets the upper piece in the first step.
         self.assertGreater(touching, 0)
         self.assertEqual(solver.contact_overflow(), (0, 0))

@@ -297,11 +297,6 @@ class TestOneNodeProxies(unittest.TestCase):
         theirs.add_gradient(x, expected)
         self.assertGreater(np.abs(expected.numpy() - start).max(), 1.0)
         self.assertEqual(gradient.numpy().tobytes(), expected.numpy().tobytes())
-        energy, expected = (wp.zeros(1, dtype=wp.float64, device=DEVICE) for _ in range(2))
-        ours.add_energy(x, energy)
-        theirs.add_energy(x, expected)
-        self.assertGreater(float(expected.numpy()[0]), 0.0)
-        self.assertAlmostEqual(float(energy.numpy()[0]), float(expected.numpy()[0]), delta=1e-12 * expected.numpy()[0])
 
 
 class TestProxyPlanes(unittest.TestCase):
@@ -604,26 +599,25 @@ class TestProxyPenalty(unittest.TestCase):
         self.penalty.add_gradient(x, gradient)
         return gradient.numpy()
 
-    def energy(self, x):
-        energy = wp.zeros(1, dtype=wp.float64, device=DEVICE)
-        self.penalty.add_energy(x, energy)
-        return float(energy.numpy()[0])
-
-    def test_the_gradient_is_the_derivative_of_the_energy_with_respect_to_the_nodes(self):
+    def test_the_gradient_is_the_gradient_at_the_proxies_carried_to_the_nodes(self):
         block, rng = self.block, np.random.default_rng(8)
+        embedding = block.embedding
         gradient = self.gradient(self.x).astype(np.float64)
         self.assertGreater(np.abs(gradient).max(), 0.1)
-        x = self.x.numpy().astype(np.float64)
-        step = 2.0e-5
+        proxies, moved = (wp.zeros(embedding.proxy_count, dtype=wp.vec3, device=DEVICE) for _ in range(2))
+        embedding.embed(self.x, proxies)
+        at_proxies = wp.zeros_like(proxies)
+        SelfContactPenalty(block.detector, radius=CONTACT_RADIUS, stiffness=1000.0).add_gradient(proxies, at_proxies)
+        at_proxies = at_proxies.numpy().astype(np.float64)
         for _ in range(4):
-            direction = rng.normal(0.0, 1.0, x.shape)
-            direction /= np.abs(direction).max()
-            slope = (self.energy(vec3_array(x + step * direction)) - self.energy(vec3_array(x - step * direction))) / (
-                2.0 * step
+            direction = rng.normal(0.0, 1.0, gradient.shape).astype(np.float32)
+            embedding.embed(vec3_array(direction), moved)
+            # The chain rule of E_c(s(q)) for proxies s that are linear in the nodes: <dE/dq, d> = <dE_c/ds, s(d)>.
+            # Each product carries a few FP32 roundings, 1e-7 of its size; a wrong weight changes it whole.
+            terms = at_proxies * moved.numpy()
+            self.assertAlmostEqual(
+                float(np.sum(gradient * direction)), float(terms.sum()), delta=1.0e-5 * float(np.abs(terms).sum())
             )
-            expected = float(np.sum(gradient * direction))
-            # Positions move by 2e-5 m on an FP32 grid of 1.5e-8 m, and the energy is cubic in the distance.
-            self.assertAlmostEqual(slope, expected, delta=0.02 * abs(expected) + 1.0e-3)
         self.assertGreater(block.top.sum(), 0)
 
     def test_the_pieces_push_each_other_apart_with_opposite_forces(self):

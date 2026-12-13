@@ -103,22 +103,11 @@ class TestSelfContactPenalty(unittest.TestCase):
     def setUpClass(cls):
         cls.sheet = _FoldedSheet()
 
-    def test_energy_matches_the_float64_reference(self):
-        sheet = self.sheet
-        energy = wp.zeros(1, dtype=wp.float64, device=DEVICE)
-        sheet.penalty.add_energy(sheet.x, energy)
-        reference = sheet.energy(sheet.positions.astype(np.float64))
-        self.assertGreater(int((sheet.distances(sheet.positions.astype(np.float64)) < RADIUS).sum()), 300)
-        # FP32 positions near 0.2 m are 1.5e-8 m apart, a relative 3e-6 of a penetration of 5 mm and three
-        # times that in its cube; over 853 active pairs the errors average out further (2e-7 observed).
-        self.assertAlmostEqual(float(energy.numpy()[0]), reference, delta=1.0e-5 * reference)
-        sheet.penalty.add_energy(sheet.x, energy)
-        self.assertAlmostEqual(float(energy.numpy()[0]), 2.0 * reference, delta=2.0e-5 * reference)
-
     def test_gradient_matches_finite_differences_of_the_energy(self):
         sheet = self.sheet
         gradient = sheet.gradient()
         base = sheet.positions.astype(np.float64)
+        self.assertGreater(int((sheet.distances(base) < RADIUS).sum()), 300)
         touched = np.unique(np.concatenate((sheet.vt.ravel(), sheet.ee.ravel())))
         expected = np.zeros_like(gradient)
         # The energy is twice differentiable away from changes of the closest feature, with third derivatives of
@@ -162,16 +151,13 @@ class TestSelfContactPenalty(unittest.TestCase):
         np.testing.assert_allclose(gradient.sum(axis=0), 0.0, atol=1.0e-6 * force_scale)
         np.testing.assert_allclose(np.cross(base, gradient).sum(axis=0), 0.0, atol=1.0e-6 * torque_scale)
 
-    def test_a_pair_list_that_is_too_short_changes_neither_energy_nor_gradient(self):
+    def test_a_pair_list_that_is_too_short_does_not_change_the_gradient(self):
         sheet = self.sheet
         total = int(sheet.detector.pair_count.numpy()[0])
         self.assertEqual(total, len(sheet.vt) + len(sheet.ee))
         self.assertGreater(total, 1000)
         self.assertEqual(int(sheet.detector.list_overflow.numpy()[0]), 0)
         expected = sheet.gradient()
-        energy = wp.zeros(1, dtype=wp.float64, device=DEVICE)
-        sheet.penalty.add_energy(sheet.x, energy)
-        expected_energy = float(energy.numpy()[0])
         self.assertGreater(np.abs(expected).max(), 1.0)
         rows = sheet.detector.vt_count.shape[0] + sheet.detector.ee_count.shape[0]
         self.assertEqual(rows, 514)
@@ -186,19 +172,12 @@ class TestSelfContactPenalty(unittest.TestCase):
                 self.assertEqual(short.penalty._threads, max(capacity, rows) if cuda else 1)
                 # Bitwise, although the threads reach a vertex in another order: its pushes are added as integers.
                 np.testing.assert_array_equal(short.gradient(), expected)
-                energy.zero_()
-                short.penalty.add_energy(short.x, energy)
-                self.assertAlmostEqual(float(energy.numpy()[0]), expected_energy, delta=1.0e-12 * expected_energy)
 
     def test_a_list_one_pair_short_is_not_read_by_the_penalty(self):
         sheet = self.sheet
         total = int(sheet.detector.pair_count.numpy()[0])
         expected = sheet.gradient()
         self.assertGreater(int(np.count_nonzero(np.abs(expected).max(axis=1) > 0.0)), 50)
-        energy = wp.zeros(1, dtype=wp.float64, device=DEVICE)
-        sheet.penalty.add_energy(sheet.x, energy)
-        expected_energy = float(energy.numpy()[0])
-        self.assertGreater(expected_energy, 0.0)
         short = _FoldedSheet(pair_capacity=total - 1)
         self.assertEqual(int(short.detector.list_overflow.numpy()[0]), 1)
         # What a list without room for every pair holds must not matter: here one pair in every entry, which
@@ -208,11 +187,8 @@ class TestSelfContactPenalty(unittest.TestCase):
         entries[:] = entries[0]
         short.detector.pairs.assign(entries)
         np.testing.assert_array_equal(short.gradient(), expected)
-        energy.zero_()
-        short.penalty.add_energy(short.x, energy)
-        self.assertAlmostEqual(float(energy.numpy()[0]), expected_energy, delta=1.0e-12 * expected_energy)
 
-    def test_fewer_threads_than_pairs_change_neither_energy_nor_gradient(self):
+    def test_fewer_threads_than_pairs_do_not_change_the_gradient(self):
         sheet = _FoldedSheet()
         total = int(sheet.detector.pair_count.numpy()[0])
         cuda = wp.get_device(DEVICE).is_cuda
@@ -220,17 +196,11 @@ class TestSelfContactPenalty(unittest.TestCase):
         self.assertEqual(sheet.penalty._threads, sheet.detector.pair_capacity if cuda else 1)
         self.assertGreater(sheet.detector.pair_capacity, total)
         expected = sheet.gradient()
-        energy = wp.zeros(1, dtype=wp.float64, device=DEVICE)
-        sheet.penalty.add_energy(sheet.x, energy)
-        expected_energy = float(energy.numpy()[0])
         # As for a list longer than the largest launch: thread k takes the pairs k, k + threads, ...
         for threads in (1, 7, total - 1):
             with self.subTest(threads=threads):
                 sheet.penalty._threads = threads
                 np.testing.assert_array_equal(sheet.gradient(), expected)
-                energy.zero_()
-                sheet.penalty.add_energy(sheet.x, energy)
-                self.assertAlmostEqual(float(energy.numpy()[0]), expected_energy, delta=1.0e-12 * expected_energy)
 
     def test_gradient_does_not_depend_on_the_order_of_the_pairs_and_repeats_bitwise(self):
         sheet = _FoldedSheet()
@@ -332,20 +302,16 @@ class TestSelfContactPenalty(unittest.TestCase):
         sheet.penalty.set_stiffness(STIFFNESS)
         self.assertGreater(np.abs(sheet.gradient()).max(), 1.0)
 
-    def test_stiffness_scales_energy_and_gradient(self):
+    def test_stiffness_scales_the_gradient(self):
         sheet = _FoldedSheet()
         before = sheet.gradient()
         sheet.penalty.set_stiffness(3.0 * STIFFNESS)
-        energy = wp.zeros(1, dtype=wp.float64, device=DEVICE)
-        sheet.penalty.add_energy(sheet.x, energy)
-        reference = 3.0 * sheet.energy(sheet.positions.astype(np.float64))
-        self.assertAlmostEqual(float(energy.numpy()[0]), reference, delta=1.0e-5 * reference)
         # Tripling k triples every pair load up to one rounding; the sums follow to FP32 accuracy.
         np.testing.assert_allclose(sheet.gradient(), 3.0 * before, rtol=1.0e-5, atol=1.0e-5 * np.abs(before).max())
         sheet.penalty.set_stiffness(0.0)
         np.testing.assert_array_equal(sheet.gradient(), 0.0)
 
-    def test_load_and_energy_vanish_continuously_at_the_contact_radius(self):
+    def test_load_vanishes_continuously_at_the_contact_radius(self):
         radius = 0.01
         loads = []
         for fraction in (0.5, 0.1, 0.01, 0.001, 0.0, -0.001):
@@ -358,9 +324,7 @@ class TestSelfContactPenalty(unittest.TestCase):
             self.assertEqual(int(detector.ee_count.numpy().sum()), 0)
             penalty = SelfContactPenalty(detector, radius=radius, stiffness=STIFFNESS)
             gradient = wp.zeros(len(positions), dtype=wp.vec3, device=DEVICE)
-            energy = wp.zeros(1, dtype=wp.float64, device=DEVICE)
             penalty.add_gradient(x, gradient)
-            penalty.add_energy(x, energy)
             # The FP32 height of the apex is the exact distance of the pair, so only the few roundings of the
             # load itself (6e-8 relative each) separate the kernel from this float64 value.
             penetration = max(float(np.float32(radius)) - float(np.float32(positions[4, 2])), 0.0)
@@ -370,15 +334,12 @@ class TestSelfContactPenalty(unittest.TestCase):
             np.testing.assert_allclose(gradient[:3, 2], np.multiply([0.5, 0.25, 0.25], load), rtol=1.0e-5, atol=0.0)
             np.testing.assert_array_equal(gradient[:3, :2], 0.0)
             np.testing.assert_array_equal(gradient[[3, 5, 6, 7]], 0.0)
-            self.assertAlmostEqual(
-                float(energy.numpy()[0]), load * penetration / 3.0, delta=1.0e-5 * load * penetration
-            )
             loads.append(load)
         # k r (1 - d / r)^2: 2.5 N at half the radius, 1e-5 N one thousandth inside it, nothing at and beyond it.
         np.testing.assert_allclose(loads[:4], [2.5, 0.1, 1.0e-3, 1.0e-5], rtol=1.0e-3)
         self.assertEqual(loads[4:], [0.0, 0.0])
 
-    def test_coincident_closest_points_give_energy_but_no_force(self):
+    def test_coincident_closest_points_give_no_force(self):
         radius = 0.01
         positions, tetrahedra = _hovering_tetrahedra(0.0)
         surface = ContactSurface(tetrahedra, positions, filter_rings=2, device=DEVICE)
@@ -389,13 +350,8 @@ class TestSelfContactPenalty(unittest.TestCase):
         self.assertEqual(int(detector.ee_count.numpy().sum()), 0)
         penalty = SelfContactPenalty(detector, radius=radius, stiffness=STIFFNESS)
         gradient = wp.zeros(len(positions), dtype=wp.vec3, device=DEVICE)
-        energy = wp.zeros(1, dtype=wp.float64, device=DEVICE)
         penalty.add_gradient(x, gradient)
-        penalty.add_energy(x, energy)
         np.testing.assert_array_equal(gradient.numpy(), 0.0)
-        self.assertAlmostEqual(
-            float(energy.numpy()[0]), STIFFNESS * radius**2 / 3.0, delta=1.0e-6 * STIFFNESS * radius**2
-        )
 
     def test_a_recorded_gradient_follows_a_later_stiffness(self):
         if not wp.get_device(DEVICE).is_cuda:
@@ -430,10 +386,6 @@ class TestSelfContactPenalty(unittest.TestCase):
         short = wp.zeros(len(self.sheet.positions) - 1, dtype=wp.vec3, device=DEVICE)
         with self.assertRaises(ValueError):
             penalty.add_gradient(self.sheet.x, short)
-        with self.assertRaises(ValueError):
-            penalty.add_energy(self.sheet.x, wp.zeros(1, dtype=wp.float32, device=DEVICE))
-        with self.assertRaises(ValueError):
-            penalty.add_energy(self.sheet.x, wp.zeros(2, dtype=wp.float64, device=DEVICE))
 
     def test_arrays_on_another_device_are_rejected(self):
         other = _other_device()
@@ -443,7 +395,6 @@ class TestSelfContactPenalty(unittest.TestCase):
         count = len(sheet.positions)
         elsewhere = wp.array(sheet.positions, dtype=wp.vec3, device=other)
         gradient = wp.zeros(count, dtype=wp.vec3, device=DEVICE)
-        energy = wp.zeros(1, dtype=wp.float64, device=DEVICE)
         # Each argument alone on the other device, then both: without the check a CPU penalty reads a CUDA
         # pointer as host memory and the process dies.
         for x, output in (
@@ -453,16 +404,8 @@ class TestSelfContactPenalty(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 sheet.penalty.add_gradient(x, output)
-        for x, output in (
-            (elsewhere, energy),
-            (sheet.x, wp.zeros(1, dtype=wp.float64, device=other)),
-            (elsewhere, wp.zeros(1, dtype=wp.float64, device=other)),
-        ):
-            with self.assertRaises(ValueError):
-                sheet.penalty.add_energy(x, output)
         # The refused calls added nothing.
         np.testing.assert_array_equal(gradient.numpy(), 0.0)
-        self.assertEqual(float(energy.numpy()[0]), 0.0)
 
 
 if __name__ == "__main__":

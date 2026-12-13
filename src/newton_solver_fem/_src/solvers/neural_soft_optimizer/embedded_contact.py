@@ -467,7 +467,7 @@ class EmbeddedSelfContactPenalty:
     its proxies in one fixed order. For a proxy bound to one node the gradient of the node is the gradient of
     :class:`SelfContactPenalty` at the proxy.
 
-    Both methods allocate nothing and read nothing back, so they may be recorded in a CUDA graph.
+    ``add_gradient`` allocates nothing and reads nothing back, so it may be recorded in a CUDA graph.
 
     Args:
         embedding: The proxies as functions of the rows of the solver.
@@ -503,8 +503,3 @@ class EmbeddedSelfContactPenalty:
         self._gradient.zero_()
         self._penalty.add_gradient(self._points, self._gradient)
         self.embedding.add_transposed(self._gradient, gradient)
-
-    def add_energy(self, x: wp.array[wp.vec3], energy: wp.array[wp.float64]) -> None:
-        """Add E [J] at the node positions ``x`` [m], shape (R,), to ``energy``, shape (1,); both live on ``device``."""
-        self.embedding.embed(x, self._points)
-        self._penalty.add_energy(self._points, energy)

@@ -1007,8 +1007,7 @@ gradient once. The rounding moves a push by at most half a unit, $2^{-b-1}$
 of the largest load. $b=40$, or less where the rows could hold $2^{21}$ pairs
 or more, so that not even full rows at the largest load on one vertex
 overflow 64 bits: $b=39$, half a unit $9\cdot10^{-13}$ of the largest load,
-for Baymax with the default row capacities. The energy is a float64 sum whose
-last bits depend on the order.
+for Baymax with the default row capacities.
 
 Only recorded pairs contribute, and the rows are frozen between detections.
 An unrecorded pair was at least $r_q$ apart at the last detection. By the
@@ -2458,8 +2457,7 @@ returned, before the body was built.
   pairs and the penalty gradient is summed in integers. Three instances of
   the Baymax drop with self-contact agreed in every array after each of 600
   frames on one CUDA device, and so did a fourth whose pair list was too
-  short. The contact energy, which no step reads, is repeatable to float64
-  rounding only.
+  short.
 - **Cut bodies.** Without a `contact_surface` a cut body has no self-contact:
   the lips of a cut and the parts of the body pass through each other, and
   the momentum of each part is balanced by itself. With self-contact the parts
