@@ -794,6 +794,23 @@ class TestTensorCoreNetwork(unittest.TestCase):
                 # is infinite and every feature of the gradient zero.
                 self.assert_follows(networks, with_entry(episode, "gradient", (vertex, 1), 1.0e30))
 
+    def test_the_threads_past_the_last_vertex_add_nothing_to_the_statistics_of_the_gradient(self):
+        """The launch is whole blocks of threads; behind these 300 vertices lie free ones with a gradient of 1e30."""
+        rng = np.random.default_rng(18)
+        episode = draw_episode(rng, grid_edges((4, 4, 11)), np.zeros(300, dtype=bool))
+        network, _ = bound(TensorCoreNetwork, reference.random_weights(rng, 96, 1), episode)
+        kernel, threads, (_, _, statistics), block = network._launches[0]
+        self.assertEqual(threads, 2 * block)
+        values = np.full((threads, 3), 1.0e30, dtype=np.float32)
+        values[:300] = episode.gradient
+        gradient = wp.array(values, dtype=wp.vec3, device=DEVICE)[:300]
+        free = wp.zeros(threads, dtype=wp.int32, device=DEVICE)[:300]
+        wp.launch(kernel, threads, [gradient, free, statistics], device=DEVICE, block_dim=block)
+        for index, (peak, squares) in enumerate(statistics.numpy()):
+            part = values[:300][block * index : block * (index + 1)].astype(np.float64)
+            self.assertEqual(peak, np.abs(part).max())
+            self.assertAlmostEqual(squares / np.square(part / peak).sum(), 1.0, places=5)
+
     def test_repeated_evaluations_give_the_same_bits(self):
         rng = np.random.default_rng(8)
         # About the size of the Baymax mesh: 579 warps add to the pooled sum at the same time.

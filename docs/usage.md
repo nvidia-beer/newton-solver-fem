@@ -426,8 +426,9 @@ tetrahedron, but they do not make every grab harmless:
 
 On CUDA one frame of physics is one CUDA graph, with either kind of kernels.
 With `--device cpu` the neural solver steps eagerly through the FP32 kernels
-and is far from interactive: 1.8 s per frame at the default budget on the CPU
-of the GB10.
+and is far from interactive: 1.15 s per frame at the default budget on the
+CPU of the GB10 (median of the first 8 frames with Warp 1.20.0, at a load
+average of 8 on its 20 cores).
 
 The panel names the solver, whether the neural solver runs with self-contact,
 and the budget, and shows the live physics time per frame: the wall time from
@@ -481,24 +482,24 @@ after frame 37.
 | --- | --- | --- |
 | `--solver cg` | 167 | not measured |
 | none (2 substeps of 5 iterations) | 151 | 151 |
-| `--substeps 1 --iterations 10` | 172 | 172 |
-| `--substeps 4 --iterations 5` | 156 | 156 to 157 |
+| `--substeps 1 --iterations 10` | 171 | 171 to 172 |
+| `--substeps 4 --iterations 5` | 156 | 156 |
 | `--substeps 2 --iterations 10` | 152 | 152 |
-| `--substeps 1 --iterations 5` | 208 | 201 to 209 |
-| `--no-self-collision` | 212 | 211 to 212 |
-| `--no-self-collision --substeps 1 --iterations 10` | 221 | 220 to 221 |
-| `--no-self-collision --substeps 1 --iterations 5` | 313 | 311 to 313 |
+| `--substeps 1 --iterations 5` | 202 | 202 to 210 |
+| `--no-self-collision` | 211 | 211 to 215 |
+| `--no-self-collision --substeps 1 --iterations 10` | 220 | 220 to 221 |
+| `--no-self-collision --substeps 1 --iterations 5` | 313 | 312 to 313 |
 
 A run of 180 frames is long enough for the first five rows and too short for
 the last four: `--substeps 1 --iterations 5 --num-frames 180 --test` exits
-with status 1 and reports a vertex at 0.363 m/s in the last 60 frames, while
-the fastest vertex after frame 180 itself moves at 0.019 m/s. After a change
+with status 1 and reports a vertex at 0.370 m/s in the last 60 frames, while
+the fastest vertex after frame 180 itself moves at 0.017 m/s. After a change
 of `--substeps`, `--iterations`, the mode or the weights, give `--num-frames`
 a larger value; without the option this example runs 600 frames. More frames
 do not help where the body does not come to rest. With
 `--no-self-collision --substeps 4` the check passed from 168 frames on the
 command line and from frame 168 or 169 in five of the six runs; in the sixth
-a vertex still moved at 0.13 m/s in the last 60 of its 420 frames.
+a vertex still moved at 0.12 m/s in the last 60 of its 420 frames.
 [The method](method.md#predictor-and-network) names the budgets at which runs
 of 900 frames did not come to rest.
 

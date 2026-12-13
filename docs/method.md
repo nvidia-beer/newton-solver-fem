@@ -738,16 +738,19 @@ rely on features of Warp, as found in 1.17.0 and 1.20.0, that Warp marks
 experimental or keeps for its own use, listed in the docstring of
 [native.py](../src/newton_solver_fem/_src/tensor_cores/native.py) of that
 package. The Warp kernels of the module take their sums as Warp tiles
-(`wp.tile`, `wp.tile_sum`, `wp.tile_max`), `_gradient_statistics` over a last
-block that need not be a whole one, which Warp 1.20.0 reduces over the
-threads that are there; they, `warp_max`, `warp_sum` and the step
-`"clear_pool"` were run with Warp 1.20.0 only. Every kernel was run on one
+(`wp.tile`, `wp.tile_sum`, `wp.tile_max`) in launches of whole blocks, as
+Warp asks that every thread of a block reach a tile: a thread past the last
+vertex adds zero in `_gradient_statistics` and writes no update in `_step`;
+they, `warp_max`, `warp_sum` and the step `"clear_pool"` were run with Warp
+1.20.0 only. Every kernel was run on one
 device, an NVIDIA GB10 (sm_121). There one evaluation on the Baymax mesh
 takes 0.056 to 0.057 ms with the tensor-core kernels and 0.79 to 0.87 ms with
 the FP32 kernels (minima of two runs of 3,000 alternating rounds with Warp
 1.20.0, a round replaying a graph of 20 evaluations of the first and a graph
 of 2 of the second, while other jobs used the GPU): the FP32 kernels take 14
-to 15 times as long. On the CPU the FP32 kernels take 0.19 s.
+to 15 times as long. On the CPU of that machine the FP32 kernels take 0.13 s
+(median of 30 evaluations in each of two runs with Warp 1.20.0, the smallest
+samples 0.12 and 0.13 s, at load averages of 10 and 24 on its 20 cores).
 Against the FP32 kernels the outputs differ by the FP16 rounding: over the 6,000
 evaluations of the first 600 frames of
 the Baymax drop example (bundled weights, 8,965 vertices, 2 substeps of 5
@@ -758,7 +761,7 @@ $1.9\cdot10^{-4}$ to $9.6\cdot10^{-3}$ and $u$ by 0.09 % to 1.2 % of its
 Euclidean norm, with medians of $1.6\cdot10^{-4}$, $1.5\cdot10^{-3}$,
 $6.3\cdot10^{-4}$ and 0.32 %. Random inputs understate the difference of
 $\ell^+$, which comes from the FP16 weights: the FP32 kernels given the
-weights that the tensor-core kernels hold are within $1.8\cdot10^{-4}$ of
+weights that the tensor-core kernels hold are within $2.1\cdot10^{-4}$ of
 them in $\ell^+$ over those evaluations. In 15 draws on the same graph with
 200 fixed rows and gradient scales $10^{-3}$, 1 and 50 the difference of
 $\ell^+$ stays below $6\cdot10^{-6}$, while $D$ differs by $4.3\cdot10^{-4}$

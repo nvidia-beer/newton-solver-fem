@@ -674,6 +674,37 @@ class TestSteps(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "launched by the kernel that computes them"):
                 lanes.launch()
 
+    def test_two_stages_of_the_same_steps_run_the_lanes_kernel_each_was_given(self):
+        """Equal steps, parameters, label and kernel name: one source and one Warp module, which holds both kernels."""
+        parameters = example_parameters(np.random.default_rng(17))
+        rest = (("linear", "embed"), ("output", 4))
+        outputs = wp.full((40, 4), 7.0, dtype=wp.float32, device=DEVICE)
+
+        def stage_of(number: float) -> tensor_cores.Stage:
+            def hand_over_number(arrays: tensor_cores.StageArrays):
+                tensor_cores.run_lanes(tensor_cores.vec8(number), arrays, wp.tid())
+
+            network = tensor_cores.Stage((("lanes", 12), *rest), parameters, device=DEVICE, kernel=hand_over_number)
+            network.bind(40, outputs=outputs)
+            return network
+
+        def launch(network) -> None:
+            outputs.fill_(7.0)
+            wp.launch(network.kernel, network.threads(40), [network.arrays], device=DEVICE, block_dim=network.block_dim)
+
+        one, two = (run((("input", 12), *rest), parameters, np.full((40, 12), n, np.float32)) for n in (1.0, 2.0))
+        first = stage_of(1.0)
+        with wp.ScopedCapture(device=DEVICE) as capture:
+            launch(first)
+        second = stage_of(2.0)
+        launch(second)
+        np.testing.assert_array_equal(outputs.numpy(), two)
+        # The first stage still runs its own kernel, from the graph recorded before the second was made and launched.
+        wp.capture_launch(capture.graph)
+        np.testing.assert_array_equal(outputs.numpy(), one)
+        launch(first)
+        np.testing.assert_array_equal(outputs.numpy(), one)
+
     def test_a_recorded_stage_replays_with_new_inputs_like_the_eager_one(self):
         rng = np.random.default_rng(8)
         parameters = example_parameters(rng)
@@ -977,7 +1008,13 @@ class TestRefusals(unittest.TestCase):
         for changed, message in (
             (dict(stored=tensor_cores.stored_rows(rows, 32, 2, DEVICE)), "'stored' must hold at least the 3 slots"),
             (dict(stored=tensor_cores.stored_rows(rows + 16, 32, 3, DEVICE)), "'stored' must hold at least the 3"),
-            (dict(stored=tensor_cores.stored_rows(rows, 64, 3, DEVICE)), None),
+            # Rows of another width: three slots of 64 columns have the size of six slots of 32.
+            (
+                dict(stored=tensor_cores.stored_rows(rows, 64, 3, DEVICE)),
+                r"for 20 rows of 32 columns, 528 words each, as stored_rows makes it; it holds rows of 64 columns\.$",
+            ),
+            (dict(stored=array(3 * 528, wp.uint32)), "as stored_rows makes it; it holds rows of 0 columns"),
+            (dict(stored=[0] * 1584), "as stored_rows makes it; it holds rows of 0 columns"),
             (dict(pool=tensor_cores.pool_sums(64, DEVICE)), r"'pool' must be .* of shape \(513,\)"),
             (dict(neighbours=tensor_cores.neighbour_lists(np.arange(41), np.arange(40), DEVICE)), "'neighbours' must"),
             (dict(neighbours=(lists[0], lists[1], array(31), lists[3])), r"'inverse_degree' must be .* \(32,\)"),
@@ -994,8 +1031,7 @@ class TestRefusals(unittest.TestCase):
         ):
             with self.subTest(message=message, changed=list(changed)):
                 if message is None:
-                    # Six slots of 32 columns are three of 64: the size alone cannot tell them apart. A list of
-                    # the four values is taken like the tuple.
+                    # A list of the four values is taken like the tuple.
                     network.bind(rows, **(good | changed))
                     continue
                 with self.assertRaisesRegex(ValueError, message):

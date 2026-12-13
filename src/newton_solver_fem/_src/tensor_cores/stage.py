@@ -19,12 +19,13 @@ sums, and never leaves the registers of a warp between two steps. The steps are 
     ("add", slot)                      x = x + the row as an earlier stage stored it in ``slot``
     ("store", slot)                    writes x, rounded to float16, to ``slot`` for a later stage; x stays as it is
     ("pool",)                          adds x to the sum over all rows, which ``pooled_mean`` reads
-    ("clear_pool", columns)            sets the sums of the ``"pool"`` of a later stage, over ``columns``, to zero
+    ("clear_pool", columns)            sets the ``columns`` sums of a later stage's ``"pool"`` to zero; x stays as it is
     ("output", columns)                writes the first columns of x to the float32 array ``outputs``
 
 The parameters are a mapping of names to NumPy arrays, named like the state of a torch module. A stage begins
-with one of the first three steps, holds at least one ``"linear"`` and ends with one of the last three, the steps
-that leave it. For example, per row ``y = h + LayerNorm(W2 gelu(W1 h + b1) + b2)`` with ``h = W0 x + b0``::
+with one of the first three steps, holds at least one ``"linear"`` and ends with ``"store"``, ``"pool"`` or
+``"output"``, the steps that leave it. For example, per row ``y = h + LayerNorm(W2 gelu(W1 h + b1) + b2)`` with
+``h = W0 x + b0``::
 
     steps = (
         ("input", 12),
@@ -151,7 +152,7 @@ class StageArrays:
     """The stream of weight records, made by :class:`Stage`."""
     biases: wp.array[wp.float32]
     """The table of column records, made by :class:`Stage`."""
-    stored: wp.array[wp.uint32]
+    stored: wp.array2d[wp.uint32]
     """Steps ``"store"``, ``"add"`` with a slot and ``"neighbour_mean"``: see :func:`stored_rows`."""
     neighbours: wp.array[wp.int32]
     """Step ``"neighbour_mean"``: see :func:`neighbour_lists`, like the next three."""
@@ -206,7 +207,8 @@ def warp_sum(value: float) -> float:
 
     For a number that every thread of a launch needs and that is a sum over a few terms, such as a norm of the
     inputs in the kernel of a ``"lanes"`` stage: lane ``tid & 31`` takes every 32nd term and the warp adds what
-    its lanes hold, in a fixed order, without atomic additions and with nothing to clear::
+    its lanes hold, without atomic additions and with nothing to clear. In five rounds every lane ``l`` adds what
+    lane ``l ^ 16`` holds to what it holds itself, then lane ``l ^ 8``, ``l ^ 4``, ``l ^ 2`` and ``l ^ 1``::
 
         def normalised(x: wp.array2d[float], squares: wp.array[float], arrays: StageArrays):
             tid = wp.tid()
@@ -217,8 +219,9 @@ def warp_sum(value: float) -> float:
             ...
 
     The launch has to consist of whole warps, as that of a stage does: a number of threads and a block size that
-    are multiples of 32, the block size checked when the kernel is compiled; and every lane has to reach the
-    call. On the CPU, where a launch has no warps, the result is ``value``.
+    are multiples of 32. Only the block size is checked, when the kernel is compiled: a number of threads that is
+    no multiple of 32, and a lane that does not reach the call, are the caller's error and can give other numbers
+    without a message. On the CPU, where a launch has no warps, the result is ``value``.
     """
 
 
@@ -670,9 +673,10 @@ def stored_rows(rows: int, columns: int, slots: int, device) -> wp.array:
     """Memory of ``slots`` sets of float16 rows of ``columns`` columns, zero, for the ``stored`` of the stages.
 
     A slot holds the rows up to the last one of the last warp and one more row, which stays zero: unused entries
-    of the neighbour lists name it.
+    of the neighbour lists name it. The array has one row of ``columns / 2`` words per stored row.
     """
-    return _on_device(np.zeros(slots * _row_words(rows, columns), dtype=np.uint32), wp.uint32, device)
+    words = np.zeros(slots * _row_words(rows, columns), dtype=np.uint32)
+    return _on_device(words.reshape(-1, columns // 2), wp.uint32, device)
 
 
 def pool_sums(columns: int, device) -> wp.array:
@@ -808,7 +812,7 @@ class Stage:
             inputs: Step ``"input"``: ``wp.float32`` array of shape (rows, columns).
             outputs: Step ``"output"``: ``wp.float32`` array of shape (rows, columns), sharing no memory with
                 ``inputs``.
-            stored: Steps with a slot: the array of :func:`stored_rows` for these rows and the slots of the steps.
+            stored: Steps with a slot: the array of :func:`stored_rows` for these rows, columns and slots of the steps.
             neighbours: Step ``"neighbour_mean"``: the four values :func:`neighbour_lists` returned for these
                 rows.
             pool: Steps ``"pool"`` and ``"clear_pool"``: the array of :func:`pool_sums` for the columns pooled.
@@ -846,15 +850,11 @@ class Stage:
         if stored is not None:
             slots, columns = self._needs["stored"]
             words = _row_words(rows, columns)
-            if (
-                not isinstance(stored, wp.array)
-                or stored.ndim != 1
-                or stored.size % words
-                or stored.size < slots * words
-            ):
+            made = 2 * stored.shape[1] if isinstance(stored, wp.array) and stored.ndim == 2 else 0
+            if made != columns or stored.size % words or stored.size < slots * words:
                 raise ValueError(
                     f"The array 'stored' must hold at least the {slots} slots of the steps for {rows} rows of "
-                    f"{columns} columns, {words} words each, as stored_rows makes it."
+                    f"{columns} columns, {words} words each, as stored_rows makes it; it holds rows of {made} columns."
                 )
             checked["stored"] = self._checked("stored", stored, wp.uint32, stored.shape)
         if neighbours is not None:

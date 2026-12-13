@@ -26,8 +26,8 @@ the block, the same in every thread and added in the same order in every run. No
 atomically or has to be cleared; the stage ``UPDATE`` adds its rows atomically, to sums that the step
 ``"clear_pool"`` of ``ENCODE`` has set to zero. The forms below were measured per evaluation on an NVIDIA GB10:
 
-* one thread per term and a tile, not a loop over the terms in one thread: a loop costs 40 ns per term, 4 us for a
-  layer of the scale head;
+* one thread per term and a tile, not a loop over the terms in one thread: a loop costs 40 to 50 ns per term, 4 to 5 us
+  for a layer of the scale head;
 * in ``_gradient_rms``, ``tensor_cores.warp_max`` and ``warp_sum`` over the lanes of a warp, not tiles: the launch
   of a stage is whole warps, and a tile of its last block, which need not be a whole one, would miss terms;
 * the scale head in two launches: its last layer needs every unit of the first, and a block of one launch cannot
@@ -132,10 +132,13 @@ def _gradient_statistics(gradient: _Vectors, fixed: _Ints, statistics: _Pairs):
 
     The peak is the largest size of a component of the free vertices of the block; relative to it no component
     exceeds one, whatever float32 the gradient holds. A NaN component is passed over by the peak and makes the
-    sum NaN, an infinite one makes the peak infinite and the sum NaN.
+    sum NaN, an infinite one makes the peak infinite and the sum NaN. The launch is whole blocks, which a tile
+    needs: a thread past the last vertex adds zero.
     """
     i = wp.tid()
-    g = wp.where(fixed[i] == 0, gradient[i], wp.vec3(0.0))
+    g = wp.vec3(0.0)
+    if i < fixed.shape[0]:
+        g = wp.where(fixed[i] == 0, gradient[i], g)
     peak = wp.tile_max(wp.tile(wp.max(wp.abs(g))))[0]
     g = g / wp.where(peak > 0.0, peak, 1.0)
     squares = wp.tile_sum(wp.tile(wp.dot(g, g)))[0]
@@ -335,15 +338,16 @@ class TensorCoreNetwork:
     GB10 with Warp 1.20.0 over the 6,000 evaluations of the first 600 frames of the Baymax drop example (bundled
     weights, 8,965 vertices, 2 substeps of 5 iterations), both networks reading the same inputs: the direction,
     which is the update divided by its step scale, differed by 1.4e-4 to 1.7e-3 in the root mean square over its
-    entries (median 1.7e-4) and by at most 1.5e-2 at its worst entry, the new logarithm of the step scale by at
+    entries (median 1.6e-4) and by at most 1.3e-2 at its worst entry, the new logarithm of the step scale by at
     most 9.6e-3 (median 6.3e-4) and the update by 0.09 % to 1.2 % of its Euclidean norm (median 0.32 %). The sums
     of the Warp kernels are float32 sums per block.
 
-    Non-finite inputs are treated as by ``ReferenceNetwork``. With at least one free vertex, a NaN in the gradient,
-    the last gradient or the last update of a free vertex or in ``log_scale``, and an infinite entry in the
-    gradient of a free vertex, make ``new_log_scale`` NaN on every axis and the update of every free vertex NaN.
-    An infinite entry of the last gradient or of the last update saturates its feature and leaves the outputs
-    finite. The update of a fixed vertex is zero in every case.
+    Non-finite inputs are treated as by ``ReferenceNetwork``, but for the sign of an infinite update where
+    ``log_scale`` is +inf. With at least one free vertex, a NaN in the gradient, the last gradient or the last
+    update of a free vertex or in ``log_scale``, and an infinite entry in the gradient of a free vertex, make
+    ``new_log_scale`` NaN on every axis and the update of every free vertex NaN. An infinite entry of the last
+    gradient or of the last update saturates its feature and leaves the outputs finite. The update of a fixed
+    vertex is zero in every case.
     """
 
     def __init__(self, weights: NetworkWeights, edges: np.ndarray, fixed: np.ndarray, *, device):
@@ -413,7 +417,7 @@ class TensorCoreNetwork:
         hidden_layer = [self._pool, count, self._head_first, self._head_first_bias, hidden]
         step = [hidden, self._head_last, self._head_last_bias, log_scale, fixed, self._direction, update, new_log_scale]
         self._launches = (
-            (_gradient_statistics, count, [gradient, fixed, statistics], VERTEX_BLOCK),
+            (_gradient_statistics, VERTEX_BLOCK * len(statistics), [gradient, fixed, statistics], VERTEX_BLOCK),
             (self._encode.kernel, threads, encode, ROW_BLOCK),
             (self._update.kernel, threads, [self._update.arrays], ROW_BLOCK),
             (_scale_hidden, (WIDTH, WIDTH), hidden_layer, WIDTH),
