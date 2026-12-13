@@ -150,24 +150,6 @@ def _sum_inertial_offsets(
 
 
 @wp.kernel(enable_backward=False)
-def _balancing_translation(
-    partial: wp.array[wp.vec3d], inverse_mass: wp.float64, directions: wp.vec3, translation: wp.array[wp.vec3]
-):
-    total = wp.vec3d()
-    for block in range(partial.shape[0]):
-        total += partial[block]
-    mean = inverse_mass * total
-    translation[0] = -wp.cw_mul(directions, wp.vec3(wp.float32(mean[0]), wp.float32(mean[1]), wp.float32(mean[2])))
-
-
-@wp.kernel(enable_backward=False)
-def _translate(translation: wp.array[wp.vec3], gate: wp.array[wp.int32], x: wp.array[wp.vec3]):
-    i = wp.tid()
-    if gate[0] != 0:
-        x[i] = x[i] + translation[0]
-
-
-@wp.kernel(enable_backward=False)
 def _sum_piece_offsets(
     x: wp.array[wp.vec3],
     start: wp.array[wp.vec3],
@@ -399,7 +381,7 @@ def _pieces(tets: np.ndarray, vertex_count: int) -> np.ndarray:
 
 
 def _piece_balance(piece: np.ndarray, mass: np.ndarray, directions: wp.vec3, device) -> types.SimpleNamespace:
-    """Return the buffers of the momentum balance of several pieces.
+    """Return the buffers of the momentum balance of the pieces.
 
     ``piece`` is the piece of every vertex as :func:`_pieces` numbers them and ``mass`` the single-precision
     masses [kg] of the vertices, both of shape (V,). The offsets are summed piece by piece, in index order
@@ -837,19 +819,8 @@ class SolverNeuralSoftOptimizer(SolverBase):
             # Without self-contact nothing acts between vertices that no tetrahedron connects, so every piece is
             # balanced by itself. With self-contact the pieces push each other through their pairs, and a
             # translation of one piece would move those pairs: there the one translation stays common.
-            piece = _pieces(tets, count) if self_contact is None else None
-            if piece is None or piece.max() == 0:
-                # The masses are those of the construction, as the inertia of the potential and the total are.
-                self._balance = types.SimpleNamespace(
-                    mass=wp.array(mass, dtype=wp.float32, device=device),
-                    partial=wp.zeros(-(-count // _SUM_BLOCK), dtype=wp.vec3d, device=device),
-                    translation=wp.zeros(1, dtype=wp.vec3, device=device),
-                    inverse_mass=1.0 / float(mass.astype(np.float64).sum()),
-                    directions=wp.vec3(*directions),
-                    piece=None,
-                )
-            else:
-                self._balance = _piece_balance(piece, mass, wp.vec3(*directions), device)
+            piece = _pieces(tets, count) if self_contact is None else np.zeros(count, dtype=np.intp)
+            self._balance = _piece_balance(piece, mass, wp.vec3(*directions), device)
 
         edges = np.concatenate([tets[:, pair] for pair in _TET_EDGES])
         self._network = network_class(weights, edges, fixed, device=device)
@@ -938,17 +909,15 @@ class SolverNeuralSoftOptimizer(SolverBase):
             balance = self._balance
             blocks, translation = balance.partial.shape[0], balance.translation
             inputs = [x, potential.start, potential.inertial_displacement, balance.mass]
-            if balance.piece is None:
+            if translation.shape[0] == 1:
+                # One piece: its blocks are the rows in index order, which this kernel sums without their list.
                 wp.launch(_sum_inertial_offsets, blocks, inputs, [balance.partial], device=device)
-                inputs = [balance.partial, balance.inverse_mass, balance.directions]
-                wp.launch(_balancing_translation, 1, inputs, [translation], device=device)
-                wp.launch(_translate, count, [translation, self.balance_gate], [x], device=device)
             else:
                 inputs += [balance.order, balance.block_start]
                 wp.launch(_sum_piece_offsets, blocks, inputs, [balance.partial], device=device)
-                inputs = [balance.partial, balance.piece_blocks, balance.inverse_mass, balance.directions]
-                wp.launch(_piece_translations, translation.shape[0], inputs, [translation], device=device)
-                wp.launch(_translate_pieces, count, [translation, balance.piece, self.balance_gate], [x], device=device)
+            inputs = [balance.partial, balance.piece_blocks, balance.inverse_mass, balance.directions]
+            wp.launch(_piece_translations, translation.shape[0], inputs, [translation], device=device)
+            wp.launch(_translate_pieces, count, [translation, balance.piece, self.balance_gate], [x], device=device)
 
         if particles is None:
             potential.finish_step(x, state_out.particle_qd)

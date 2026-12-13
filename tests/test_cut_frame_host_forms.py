@@ -258,15 +258,15 @@ def reachable_arrays(root, out=None, path="solver", seen=None):
 
 
 def defined_part(arrays):
-    """``arrays`` of :func:`reachable_arrays` without what a detection leaves undefined, and without clocks.
+    """``arrays`` of :func:`reachable_arrays` without what a detection leaves undefined.
 
     A detector fills each row up to its count and lists the tracked pairs in the order its threads arrive: the
     entries of a row behind its count and of the list behind the pair count are never read, and the list is
     compared sorted. The boxes that a row keeps from its traversal are scratch of the detection, allocated without
-    a value and written before they are read. The times that the proxy surface took to build are no result.
+    a value and written before they are read.
     """
     scratch = ("._vt_boxes", "._ee_boxes")
-    out = {k: v for k, v in arrays.items() if "build_seconds" not in k and not k.endswith(scratch)}
+    out = {k: v for k, v in arrays.items() if not k.endswith(scratch)}
     for key in arrays:
         base = key[: -len(".pair_count")]
         if not key.endswith(".pair_count") or f"{base}.vt_pairs" not in arrays:

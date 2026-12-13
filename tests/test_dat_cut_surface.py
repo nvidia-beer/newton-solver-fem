@@ -489,7 +489,6 @@ class TestWelding(unittest.TestCase):
         ):
             np.testing.assert_array_equal(getattr(first, name).numpy(), getattr(second, name).numpy(), err_msg=name)
         np.testing.assert_array_equal(first.vertex_classes, second.vertex_classes)
-        np.testing.assert_array_equal(second.face_triangles, np.argsort(order)[first.face_triangles])
 
 
 def _proxy_rest(surface, body):
@@ -528,7 +527,6 @@ class TestUncutSurface(unittest.TestCase):
         count = len(vertices)
         self.assertEqual(surface.vertex_count, count)
         np.testing.assert_array_equal(surface.vertices.numpy(), np.arange(count))
-        np.testing.assert_array_equal(surface.is_surface.numpy(), np.ones(count))
         np.testing.assert_array_equal(surface.proxy_nodes.numpy(), np.repeat(vertices[:, None], 4, axis=1))
         np.testing.assert_array_equal(surface.surface_nodes.numpy(), surface.proxy_nodes.numpy())
         np.testing.assert_array_equal(surface.proxy_weights.numpy(), np.tile((0.0, 0.0, 0.0, 1.0), (count, 1)))

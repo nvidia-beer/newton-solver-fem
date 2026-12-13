@@ -29,7 +29,7 @@ def _row_offsets(rows, row_count):
 
 
 def _follow(rows, columns, offsets, targets):
-    """Return every pair (rows[k], t) with t in the compressed row ``columns[k]`` of ``targets``."""
+    """Return every pair (rows[k], t) with t in the compressed row ``columns[k]`` of ``targets``, grouped by k."""
     counts = offsets[columns + 1] - offsets[columns]
     shift = np.repeat(offsets[columns] - (np.cumsum(counts) - counts), counts)
     return np.repeat(rows, counts), targets[shift + np.arange(counts.sum())]

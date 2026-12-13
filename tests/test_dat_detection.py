@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """The surface contact detector records exactly the unfiltered pairs closer than its query radius."""
 
+import importlib.util
 import itertools
 import math
 import os
 import time
 import types
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
@@ -23,6 +25,12 @@ from newton_solver_fem._src.solvers.neural_soft_optimizer.detection import (
 )
 from newton_solver_fem._src.solvers.neural_soft_optimizer.surface import ContactSurface
 
+_SPEC = importlib.util.spec_from_file_location("dat_fixture", Path(__file__).with_name("dat_fixture.py"))
+fixture = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(fixture)
+_point_triangle_distance, _segment_segment_distance = fixture.point_triangle_distance, fixture.segment_segment_distance
+_block, _folded, SPACING = fixture.block, fixture.folded, fixture.SPACING
+
 DEVICE = os.environ.get("NEWTON_TEST_DEVICE", "cpu")
 
 # The detector measures in FP32 and the reference in float64, both at the same FP32 positions. The detector
@@ -30,86 +38,6 @@ DEVICE = os.environ.get("NEWTON_TEST_DEVICE", "cpu")
 # (a few 1e-9 m for edges of 0.02 m) and not with the distance from the origin; a pair this close to the radius
 # may fall on either side.
 DISTANCE_TOLERANCE = 5.0e-7
-
-SPACING = 0.02
-GAP = 0.005
-
-
-def _dot(a, b):
-    return np.einsum("...i,...i->...", a, b)
-
-
-def _point_segment_distance(p, a, b):
-    side = b - a
-    t = np.clip(_dot(p - a, side) / _dot(side, side), 0.0, 1.0)
-    return np.linalg.norm(p - a - t[..., None] * side, axis=-1)
-
-
-def _point_triangle_distance(p, a, b, c):
-    """Float64 distance: the height above the plane where the foot lies inside the triangle, else the nearest side."""
-    normal = np.cross(b - a, c - a)
-    area = _dot(normal, normal)
-    u = _dot(np.cross(b - p, c - p), normal) / area
-    v = _dot(np.cross(c - p, a - p), normal) / area
-    height = np.abs(_dot(p - a, normal)) / np.sqrt(area)
-    sides = np.minimum(
-        np.minimum(_point_segment_distance(p, a, b), _point_segment_distance(p, b, c)),
-        _point_segment_distance(p, c, a),
-    )
-    return np.where((u >= 0.0) & (v >= 0.0) & (u + v <= 1.0), np.minimum(height, sides), sides)
-
-
-def _segment_segment_distance(a0, a1, b0, b1):
-    """Float64 distance: the distance of the lines where both feet lie inside the segments, else the nearest end."""
-    da, db, r = a1 - a0, b1 - b0, a0 - b0
-    normal = np.cross(da, db)
-    area = _dot(normal, normal)
-    skew = area > 1.0e-12 * _dot(da, da) * _dot(db, db)
-    safe = np.where(skew, area, 1.0)
-    s = -_dot(np.cross(r, db), normal) / safe
-    t = -_dot(np.cross(r, da), normal) / safe
-    lines = np.abs(_dot(r, normal)) / np.sqrt(safe)
-    ends = np.minimum(
-        np.minimum(_point_segment_distance(a0, b0, b1), _point_segment_distance(a1, b0, b1)),
-        np.minimum(_point_segment_distance(b0, a0, a1), _point_segment_distance(b1, a0, a1)),
-    )
-    return np.where(skew & (s >= 0.0) & (s <= 1.0) & (t >= 0.0) & (t <= 1.0), np.minimum(lines, ends), ends)
-
-
-def _block(cells):
-    """Return (positions, tetrahedra) of a block of cubes of side SPACING, each split into six positive tetrahedra."""
-    index = np.arange(np.prod(np.add(cells, 1))).reshape(np.add(cells, 1))
-    positions = SPACING * np.stack(np.unravel_index(index.ravel(), index.shape), axis=1).astype(np.float64)
-    tetrahedra = []
-    for cube in np.ndindex(*cells):
-        for order in itertools.permutations(range(3)):
-            corner = np.array(cube)
-            path = [index[tuple(corner)]]
-            for axis in order:
-                corner[axis] += 1
-                path.append(index[tuple(corner)])
-            if np.linalg.det(positions[path[1:]] - positions[path[0]]) < 0.0:
-                path[2], path[3] = path[3], path[2]
-            tetrahedra.append(path)
-    return positions, np.array(tetrahedra, dtype=np.int32)
-
-
-def _folded(positions, fold_at):
-    """Fold a sheet lying in z in [0, SPACING] back over itself about a line parallel to y at x = ``fold_at``.
-
-    The bottom keeps its length and turns on a half circle of radius SPACING + GAP / 2; beyond the turn the sheet
-    runs back above its first part, top surfaces facing each other at distance GAP.
-    """
-    radius = SPACING + 0.5 * GAP
-    along = positions[:, 0] - fold_at
-    angle = np.clip(along / radius, 0.0, np.pi)
-    beyond = np.maximum(along - np.pi * radius, 0.0)
-    reach = radius - positions[:, 2]
-    turned = along > 0.0
-    out = positions.copy()
-    out[turned, 0] = fold_at + reach[turned] * np.sin(angle[turned]) - beyond[turned]
-    out[turned, 2] = radius - reach[turned] * np.cos(angle[turned])
-    return out
 
 
 def _sheet():

@@ -19,7 +19,7 @@ import types
 import numpy as np
 import warp as wp
 
-from .detection import SurfaceContactDetector, pair_threads
+from .detection import SurfaceContactDetector
 from .embedded_surface import EmbeddedContactSurface
 from .self_contact import SelfContactPenalty
 from .separators import ee_division_plane, plane_truncation_t, vt_division_plane
@@ -368,12 +368,9 @@ class EmbeddedDivideAndTruncate(DivideAndTruncate):
     ``2 eps``, 2e-6 m, has no room, and a node keeps the smallest fraction of all its planes. The nodes of pairs
     that lie micrometres apart therefore stay where they are relative to ``a`` while their piece moves, and ``a``
     is the mean over all rows: where two pieces move differently, such nodes of either piece travel with the
-    mean of both and stretch their fragments. A cut leaves such pairs. Measured on Baymax sliced through its
-    middle, of 371,000 listed pairs 3 lay closer than 2e-6 m and 182 closer than 1e-5 m, in clumps within one
-    piece; when a hold then lifted the upper piece, the nodes at those clumps kept 0 to 6 % of their updates,
-    the piece without a hold was carried 17 to 113 mm up, and in 5 of 13 runs the body left the scene. The rest
-    exclusion of the surface leaves such pairs out, ``EmbeddedContactSurface(rest_exclusion_radius=...)``: with
-    5e-4 m none of 48 runs with a hold showed either. A pair that it leaves out is not guarded.
+    mean of both and stretch their fragments. A cut leaves such pairs, and the rest exclusion of the surface
+    leaves them out, ``EmbeddedContactSurface(rest_exclusion_radius=...)``; a pair that it leaves out is not
+    guarded. docs/method.md gives what was measured on a sliced Baymax with and without it.
 
     Both methods allocate nothing and read nothing back, so they may be recorded in a CUDA graph.
 
@@ -405,43 +402,27 @@ class EmbeddedDivideAndTruncate(DivideAndTruncate):
             raise ValueError("The truncation of an embedded surface needs a ProxyEmbedding.")
         if not isinstance(detector, SurfaceContactDetector) or detector.surface is not embedding.surface:
             raise ValueError("The detector of the truncation must be a SurfaceContactDetector of the embedded surface.")
-        device = embedding.device
-
-        def empty(dtype, *shape):
-            return wp.zeros(shape or 0, dtype=dtype, device=device)
-
-        # The base class works on the rows: it has no surface pairs of its own, bounds the travel of the rows
-        # that support a proxy and guards the tetrahedra.
+        surface = embedding.surface
+        # The base class works on the rows: it bounds the travel of the rows that support a proxy and guards the
+        # tetrahedra. It is given the primitives of the proxies for its checks of the detector and its launch
+        # dimension over the pairs; their planes are placed here, between proxies.
         rows = types.SimpleNamespace(
             vertex_count=embedding.row_count,
-            faces=empty(wp.vec3i),
-            edges=empty(wp.vec2i),
-            vertices=empty(wp.int32),
+            faces=surface.faces,
+            edges=surface.edges,
+            vertices=surface.vertices,
             is_surface=embedding.supports,
         )
-        no_pairs = types.SimpleNamespace(
-            query_radius=detector.query_radius,
-            vt_pairs=empty(wp.int32, 0, 1),
-            vt_count=empty(wp.int32),
-            ee_pairs=empty(wp.int32, 0, 1),
-            ee_count=empty(wp.int32),
-        )
-        super().__init__(rows, no_pairs, tet_indices, gamma=gamma, prevent_inversion=prevent_inversion, fixed=fixed)
+        super().__init__(rows, detector, tet_indices, gamma=gamma, prevent_inversion=prevent_inversion, fixed=fixed)
         self.embedding = embedding
         self.detector = detector
-        surface = embedding.surface
-        # Launch dimension over the pairs, as in the base class: for the list or for the rows, whichever are more.
-        primitives = surface.vertex_count + surface.edges.shape[0]
-        self._proxy_threads = pair_threads(max(detector.pair_capacity, primitives), device)
-        self._points = wp.zeros(embedding.proxy_count, dtype=wp.vec3, device=device)
-        self._moves = wp.zeros(embedding.proxy_count, dtype=wp.vec3, device=device)
+        self._points = wp.zeros(embedding.proxy_count, dtype=wp.vec3, device=self.device)
+        self._moves = wp.zeros(embedding.proxy_count, dtype=wp.vec3, device=self.device)
 
     def detect(self, x: wp.array[wp.vec3]) -> None:
         """Detect the pairs of the proxies of the node positions ``x`` [m], shape (R,), and restart the travel."""
         self.embedding.embed(x, self._points)
-        self.detector.detect(self._points)
-        self._travel.zero_()
-        self.refresh.zero_()
+        super().detect(self._points)
 
     def _truncate_surface_pairs(self, current: wp.array[wp.vec3]) -> None:
         """Lower ``_fraction`` by the planes of the proxy pairs at the node positions ``current`` [m], shape (R,)."""
@@ -451,7 +432,7 @@ class EmbeddedDivideAndTruncate(DivideAndTruncate):
         embedding.embed(self._relative, self._moves)
         wp.launch(
             _truncate_proxy_pairs,
-            self._proxy_threads,
+            self._pair_threads,
             [
                 self._points,
                 self._moves,
@@ -466,7 +447,7 @@ class EmbeddedDivideAndTruncate(DivideAndTruncate):
                 detector.ee_count,
                 detector.pairs,
                 detector.pair_count,
-                self._proxy_threads,
+                self._pair_threads,
                 self.gamma,
                 self._fraction,
             ],
@@ -515,10 +496,6 @@ class EmbeddedSelfContactPenalty:
         self.stiffness = self._penalty.stiffness
         self._points = wp.zeros(embedding.proxy_count, dtype=wp.vec3, device=self.device)
         self._gradient = wp.zeros(embedding.proxy_count, dtype=wp.vec3, device=self.device)
-
-    def set_stiffness(self, stiffness: float) -> None:
-        """Set the stiffness k [N/m]; call it between graph launches, not while a graph is recorded."""
-        self._penalty.set_stiffness(stiffness)
 
     def add_gradient(self, x: wp.array[wp.vec3], gradient: wp.array[wp.vec3]) -> None:
         """Add dE/dq [N] at the node positions ``x`` [m] to ``gradient``; both have shape (R,) and live on ``device``."""

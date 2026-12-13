@@ -527,12 +527,10 @@ class SurfaceContactDetector:
     recorded pair. ``list_overflow`` counts the detections that ended so.
 
     Two ``wp.Bvh`` hold the triangle and edge boxes. Their topology is built
-    once at ``surface.rest_positions``, by ``bvh_constructor`` on every
-    device, and every detection refits the boxes:
+    once at ``surface.rest_positions`` and every detection refits the boxes:
     a refit is one counter reset and one kernel, it allocates nothing, and a
     hierarchy grouped by material neighbourhood stays tight while the solid
-    deforms. An in-place rebuild also replays correctly but costs more per
-    detection without shortening the queries. All buffers are allocated here,
+    deforms. All buffers are allocated here,
     so ``detect`` can be recorded in a CUDA graph and replayed; among them are
     256 box ids, 1 KiB, for every row, which a detection uses as scratch.
 

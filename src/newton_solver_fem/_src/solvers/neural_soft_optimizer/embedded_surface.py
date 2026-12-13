@@ -18,22 +18,26 @@ state of the proxies for crossings run on the device.
 
 import dataclasses
 import math
-import time
 import types
 
 import numpy as np
 import warp as wp
 
-from .detection import SurfaceContactDetector, edge_edge_separation, positive_integer, vertex_triangle_separation
+from .detection import (
+    SurfaceContactDetector,
+    _row_contains,
+    edge_edge_separation,
+    positive_integer,
+    vertex_triangle_separation,
+)
 from .separators import ee_division_plane, vt_division_plane
+from .surface import _TET_EDGES, _follow, _row_offsets
 
 # Weights within this distance are one binding, as in the cutting code (cutting/contact_topology.py).
 _WELD_TOLERANCE = 1.0e-6
 
 # Fixed direction on which bindings of one support are sorted before neighbours are compared.
 _WELD_PROJECTION = np.array((0.6180339887498949, 0.7548776662466927, 0.8191725133961645, 0.8566748838545029))
-
-_TET_EDGES = np.array(((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)))
 
 # Kind of a published triangle that lies on a cut face; original boundary triangles have kind 0.
 _CUT_KIND = 2
@@ -154,11 +158,6 @@ def _among(keys, members):
     return members[slot] == keys
 
 
-def _row_offsets(rows, row_count):
-    """Return the compressed-row offsets, shape (row_count + 1,), of ascending row ids."""
-    return np.searchsorted(rows, np.arange(row_count + 1))
-
-
 def _relation(sources, targets, width, row_count):
     """Return the distinct (source, target) pairs as compressed rows: offsets (row_count + 1,) and targets.
 
@@ -168,13 +167,6 @@ def _relation(sources, targets, width, row_count):
     offsets = np.searchsorted(keys, np.arange(row_count + 1) * width)
     rows = np.repeat(np.arange(row_count), np.diff(offsets))
     return offsets, keys - rows * width
-
-
-def _follow(rows, columns, offsets, targets):
-    """Return every pair (rows[k], t) with t in the compressed row ``columns[k]`` of ``targets``, grouped by k."""
-    counts = offsets[columns + 1] - offsets[columns]
-    shift = np.repeat(offsets[columns] - (np.cumsum(counts) - counts), counts)
-    return np.repeat(rows, counts), targets[shift + np.arange(counts.sum())]
 
 
 def _runs(sorted_values):
@@ -397,16 +389,6 @@ def same_material_ee(nodes, weights):
     return result
 
 
-@wp.func
-def _row_holds(offsets: wp.array[wp.int32], entries: wp.array[wp.int32], row: int, value: int) -> bool:
-    """Return whether the ascending compressed row holds ``value``."""
-    last = offsets[row + 1]
-    slot = wp.lower_bound(entries, offsets[row], last, value)
-    if slot < last:
-        return entries[slot] == value
-    return False
-
-
 @wp.kernel(enable_backward=False)
 def _embed(
     q: wp.array[wp.vec3],
@@ -548,7 +530,7 @@ def _audit_crossings(
             and v / total * area > distance * wp.length(a - c)
             and w / total * area > distance * wp.length(b - a)
         ):
-            if _row_holds(vt_filter_offsets, vt_filter, ends[0], face) or _row_holds(
+            if _row_contains(vt_filter_offsets, vt_filter, ends[0], face) or _row_contains(
                 vt_filter_offsets, vt_filter, ends[1], face
             ):
                 wp.atomic_add(counts, 1, 1)
@@ -648,9 +630,10 @@ class SurfaceAudit:
 class EmbeddedContactSurface:
     """The surface of a cut body as the primitives, pair filters and node embedding of self-contact.
 
-    The contact modules work on an array of surface-vertex positions. This class offers them what they read from
-    ``ContactSurface``, with one difference: every vertex is a surface vertex, so ``vertices`` is the identity and
-    the positions they take have shape (S,), filled by :meth:`embed` from the node positions.
+    The contact modules work on an array of surface-vertex positions. This class offers the detector and the
+    penalty what they read from ``ContactSurface``, with one difference: every vertex is a surface vertex, so
+    ``vertices`` is the identity and the positions they take have shape (S,), filled from the node positions by
+    ``ProxyEmbedding.embed`` in a step and by :meth:`embed` in the audit.
 
     **Welding.** Corners of the published triangles are one vertex when they have one binding, see
     :func:`weld_bindings`. The two lips of a cut have different node copies and stay apart; where they share all
@@ -800,10 +783,9 @@ class EmbeddedContactSurface:
         vertex_count: Number S of surface vertices.
         rest_positions: Rest positions [m] of the proxies, ``wp.vec3`` of shape (S,).
         faces: Outward triangles as surface vertex ids, ``wp.vec3i`` of shape (F,), least id first, in
-            lexicographic order.
+            lexicographic order; a published triangle with two equal vertices is no face.
         edges: Edges as surface vertex ids, ``wp.vec2i`` of shape (E,), lower id first, in lexicographic order.
         vertices: The ids 0 to S - 1, ``wp.int32`` of shape (S,).
-        is_surface: Ones, ``wp.int32`` of shape (S,).
         vt_filter_offsets: Compressed-row offsets over the vertices, ``wp.int32`` of shape (S + 1,).
         vt_filter: Triangle ids excluded for each vertex, ``wp.int32``, ascending in a row.
         ee_filter_offsets: Compressed-row offsets over the edges, ``wp.int32`` of shape (E + 1,).
@@ -815,8 +797,6 @@ class EmbeddedContactSurface:
         surface_weights: Weights of the binding of every published vertex, ``wp.vec4`` of shape (S,).
         surface_rest_positions: Rest positions [m] of the published vertices, ``wp.vec3`` of shape (S,).
         vertex_ids: Surface vertex of every published triangle corner, host int32 of shape (3 T,).
-        face_triangles: Published triangle of every face, host int32 of shape (F,); a published triangle with two
-            equal vertices is no face.
         face_kinds: Kind of every face, host int32 of shape (F,).
         face_fragments: Fragment of every face, host int32 of shape (F,).
         vertex_classes: Class of every vertex, host int8 of shape (S,): ``VERTEX_EXTERIOR``,
@@ -831,10 +811,6 @@ class EmbeddedContactSurface:
         material_pairs: Numbers (vertex-triangle, edge-edge) of pairs excluded only because they share a material
             point.
         rest_excluded: Numbers (vertex-triangle, edge-edge) of pairs excluded only by the rest exclusion.
-        build_seconds: Host wall time [s] of the construction by part: ``"welding"`` (reading the arrays,
-            welding, triangles and edges), ``"proxy"``, ``"rings"`` (hops and the ring filter), ``"filters"``
-            (touching pairs, rest exclusion and the device arrays), ``"untangling"`` (the test of the rest state
-            of the proxies, one crossing test and one detection on the device per round, and the shortening).
     """
 
     def __init__(
@@ -857,7 +833,6 @@ class EmbeddedContactSurface:
         clone_sources=None,
         device=None,
     ):
-        started = time.perf_counter()
         triangle_count = positive_integer(triangle_count, "An embedded contact surface needs at least one triangle.")
         fragment_count = positive_integer(fragment_count, "An embedded contact surface needs at least one fragment.")
         filter_rings = positive_integer(
@@ -923,13 +898,11 @@ class EmbeddedContactSurface:
 
         self.vertex_count = count
         self.vertex_ids = ids.astype(np.int32)
-        self.face_triangles = triangles.astype(np.int32)
         self.face_kinds = face_kinds
         self.face_fragments = face_fragments.astype(np.int32)
         self._key_nodes, self._key_weights = key_nodes, key_weights
         self._faces, self._edges, self._edge_keys = faces, edges, edge_keys
         self._rest, self._tets = rest, tets
-        welded = time.perf_counter()
 
         # Rest geometry of the published surface.
         true_rest = np.einsum("nk,nki->ni", key_weights, rest[np.maximum(key_nodes, 0)])
@@ -947,10 +920,8 @@ class EmbeddedContactSurface:
             cut_face,
         )
         self._recess(previous, clone_sources)
-        proxied = time.perf_counter()
 
         vt_keys, ee_keys = self._ring_filter(fractions)
-        ringed = time.perf_counter()
 
         # Device arrays and the pairs found by a detection at rest.
         on = {"device": self.device}
@@ -958,7 +929,6 @@ class EmbeddedContactSurface:
         self.faces = wp.array(faces, dtype=wp.vec3i, **on)
         self.edges = wp.array(edges, dtype=wp.vec2i, **on)
         self.vertices = wp.array(np.arange(count), dtype=wp.int32, **on)
-        self.is_surface = wp.array(np.ones(count), dtype=wp.int32, **on)
         self.proxy_nodes = wp.array(self._proxy_nodes, dtype=wp.int32, **on)
         self.proxy_weights = wp.array(self._proxy_weights, dtype=wp.vec4, **on)
         used = np.where(key_nodes >= 0, key_nodes, key_nodes[:, 3:])
@@ -974,15 +944,9 @@ class EmbeddedContactSurface:
         if len(vt_material) or len(ee_material):
             vt_keys, ee_keys = _merged(vt_keys, vt_material), _merged(ee_keys, ee_material)
             self._set_filters(vt_keys, ee_keys)
-        if self.device.is_cuda:
-            wp.synchronize_device(self.device)
-        filtered = time.perf_counter()
 
         self._untangle(vt_touching[~vt_same], ee_touching[~ee_same])
         self._classify()
-        if self.device.is_cuda:
-            wp.synchronize_device(self.device)
-        untangled = time.perf_counter()
 
         self._lip_pairs_filtered = None
         self.rest_excluded = (0, 0)
@@ -990,16 +954,6 @@ class EmbeddedContactSurface:
             vt_close, ee_close = self._close_pairs(self.rest_positions, rest_exclusion_radius)
             self.rest_excluded = (len(vt_close), len(ee_close))
             self._set_filters(_merged(vt_keys, vt_close), _merged(ee_keys, ee_close))
-        if self.device.is_cuda:
-            wp.synchronize_device(self.device)
-        finished = time.perf_counter()
-        self.build_seconds = {
-            "welding": welded - started,
-            "proxy": proxied - welded,
-            "rings": ringed - proxied,
-            "filters": filtered - ringed + finished - untangled,
-            "untangling": untangled - filtered,
-        }
 
     def _constraints(self):
         """Collect the planes at every cut-face vertex and find the vertices that carry both lips of a cut.
@@ -1033,9 +987,8 @@ class EmbeddedContactSurface:
 
         # Two cut faces at one vertex are the two lips of one cut when they face each other in one rest plane.
         entries = np.flatnonzero(is_cut)
-        entry_starts, entry_run = _runs(run[entries])
-        offsets = np.append(entry_starts, len(entries))
-        first, second = _follow(np.arange(len(entries)), entry_run, offsets, np.arange(len(entries)))
+        cut_offsets = _row_offsets(run[entries], len(starts))
+        first, second = _follow(np.arange(len(entries)), run[entries], cut_offsets, np.arange(len(entries)))
         first, second = entries[first], entries[second]
         opposed = np.einsum("ni,ni->n", normal[first], normal[second]) < 0.0
         first, second = first[opposed], second[opposed]
@@ -1061,10 +1014,7 @@ class EmbeddedContactSurface:
 
         # The cut faces that pass a vertex without holding it give rows of their own.
         self._candidates()
-        cut_entries = np.flatnonzero(is_cut)
-        runs, walls, behind = self._nearby_walls(
-            rows[starts], np.searchsorted(run[cut_entries], np.arange(len(starts) + 1)), normal[cut_entries]
-        )
+        runs, walls, behind = self._nearby_walls(rows[starts], cut_offsets, normal[entries])
         own = len(rows)
         rows = np.concatenate((rows, rows[starts][runs]))
         order = np.argsort(rows, kind="stable")
@@ -1683,11 +1633,9 @@ class EmbeddedContactSurface:
         the first kind.
         """
         on = {"device": self.device}
-        lower = wp.zeros(self.faces.shape[0], dtype=wp.vec3, **on)
-        upper = wp.zeros(self.faces.shape[0], dtype=wp.vec3, **on)
         corners = x.numpy()[self._faces]
-        lower.assign(corners.min(axis=1))
-        upper.assign(corners.max(axis=1))
+        lower = wp.array(corners.min(axis=1), dtype=wp.vec3, **on)
+        upper = wp.array(corners.max(axis=1), dtype=wp.vec3, **on)
         bvh = wp.Bvh(lower, upper)
         counts = wp.zeros(2, dtype=wp.int32, **on)
         crossed = wp.zeros(self.vertex_count, dtype=wp.int32, **on)

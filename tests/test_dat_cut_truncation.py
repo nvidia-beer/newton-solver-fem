@@ -642,16 +642,6 @@ class TestProxyPenalty(unittest.TestCase):
         for _ in range(5):
             self.assertEqual(self.gradient(self.x).tobytes(), first.tobytes())
 
-    def test_the_stiffness_scales_the_gradient_and_can_be_changed(self):
-        base = self.gradient(self.x).astype(np.float64)
-        self.penalty.set_stiffness(2000.0)
-        try:
-            np.testing.assert_allclose(self.gradient(self.x), 2.0 * base, rtol=1.0e-5, atol=1.0e-7)
-        finally:
-            self.penalty.set_stiffness(1000.0)
-        self.assertEqual(self.penalty.radius, CONTACT_RADIUS)
-        self.assertIs(self.penalty.detector, self.block.detector)
-
 
 if __name__ == "__main__":
     unittest.main()

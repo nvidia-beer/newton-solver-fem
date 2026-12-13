@@ -17,6 +17,12 @@ from newton_solver_fem._src.solvers.neural_soft_optimizer.self_contact import Se
 from newton_solver_fem._src.solvers.neural_soft_optimizer.surface import ContactSurface
 from newton_solver_fem._src.solvers.neural_soft_optimizer.truncation import DivideAndTruncate
 
+_SPEC = importlib.util.spec_from_file_location("dat_fixture", Path(__file__).with_name("dat_fixture.py"))
+fixture = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(fixture)
+_point_triangle_distance, _segment_segment_distance = fixture.point_triangle_distance, fixture.segment_segment_distance
+_dot = fixture.dot
+
 DEVICE = os.environ.get("NEWTON_TEST_DEVICE", "cpu")
 BAYMAX = Path(__file__).resolve().parents[1] / "src/newton_solver_fem/examples/assets/tet_baymax.usda"
 GAMMA = 0.85
@@ -26,47 +32,6 @@ STIFFNESS = 1000.0
 # The detector decides "closer than the query radius" in FP32 and the checks here measure in float64. The
 # coordinates stay below 1 m, where FP32 numbers are 6e-8 m apart, and a distance combines a handful of them.
 DISTANCE_TOLERANCE = 1.0e-6
-
-
-def _dot(a, b):
-    return np.einsum("...i,...i->...", a, b)
-
-
-def _point_segment_distance(p, a, b):
-    side = b - a
-    t = np.clip(_dot(p - a, side) / _dot(side, side), 0.0, 1.0)
-    return np.linalg.norm(p - a - t[..., None] * side, axis=-1)
-
-
-def _point_triangle_distance(p, a, b, c):
-    """Float64 distance: the height above the plane where the foot lies inside the triangle, else the nearest side."""
-    normal = np.cross(b - a, c - a)
-    area = _dot(normal, normal)
-    u = _dot(np.cross(b - p, c - p), normal) / area
-    v = _dot(np.cross(c - p, a - p), normal) / area
-    height = np.abs(_dot(p - a, normal)) / np.sqrt(area)
-    sides = np.minimum(
-        np.minimum(_point_segment_distance(p, a, b), _point_segment_distance(p, b, c)),
-        _point_segment_distance(p, c, a),
-    )
-    return np.where((u >= 0.0) & (v >= 0.0) & (u + v <= 1.0), np.minimum(height, sides), sides)
-
-
-def _segment_segment_distance(a0, a1, b0, b1):
-    """Float64 distance: the distance of the lines where both feet lie inside the segments, else the nearest end."""
-    da, db, r = a1 - a0, b1 - b0, a0 - b0
-    normal = np.cross(da, db)
-    area = _dot(normal, normal)
-    skew = area > 1.0e-12 * _dot(da, da) * _dot(db, db)
-    safe = np.where(skew, area, 1.0)
-    s = -_dot(np.cross(r, db), normal) / safe
-    t = -_dot(np.cross(r, da), normal) / safe
-    lines = np.abs(_dot(r, normal)) / np.sqrt(safe)
-    ends = np.minimum(
-        np.minimum(_point_segment_distance(a0, b0, b1), _point_segment_distance(a1, b0, b1)),
-        np.minimum(_point_segment_distance(b0, a0, a1), _point_segment_distance(b1, a0, a1)),
-    )
-    return np.where(skew & (s >= 0.0) & (s <= 1.0) & (t >= 0.0) & (t <= 1.0), np.minimum(lines, ends), ends)
 
 
 def _signed_volumes(x, tets):

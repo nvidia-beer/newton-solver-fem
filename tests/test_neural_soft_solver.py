@@ -1413,18 +1413,17 @@ class TestMomentumBalance(unittest.TestCase):
         displacement = rng.normal(scale=1.0e-3, size=(count, 3)).astype(np.float32)
         mass = rng.uniform(0.5, 2.0, size=count).astype(np.float32)
         total = float(mass.astype(np.float64).sum())
+        balance = solver_module._piece_balance(np.zeros(count, dtype=np.intp), mass, wp.vec3(1.0, 1.0, 0.0), DEVICE)
         arrays = [wp.array(a, dtype=wp.vec3, device=DEVICE) for a in (x, start, displacement)]
-        arrays.append(wp.array(mass, dtype=wp.float32, device=DEVICE))
-        blocks = -(-count // solver_module._SUM_BLOCK)
+        arrays.append(balance.mass)
+        blocks, partial, translation = balance.partial.shape[0], balance.partial, balance.translation
         self.assertGreater(blocks * solver_module._SUM_BLOCK, count)
-        partial = wp.zeros(blocks, dtype=wp.vec3d, device=DEVICE)
-        translation = wp.zeros(1, dtype=wp.vec3, device=DEVICE)
         seen = set()
         for _ in range(50):
             partial.zero_()
             wp.launch(solver_module._sum_inertial_offsets, blocks, arrays, [partial], device=DEVICE)
-            inputs = [partial, wp.float64(1.0 / total), wp.vec3(1.0, 1.0, 0.0)]
-            wp.launch(solver_module._balancing_translation, 1, inputs, [translation], device=DEVICE)
+            inputs = [partial, balance.piece_blocks, balance.inverse_mass, balance.directions]
+            wp.launch(solver_module._piece_translations, 1, inputs, [translation], device=DEVICE)
             seen.add(translation.numpy().tobytes())
         self.assertEqual(len(seen), 1)
         # The offsets are single precision, as the kernel forms them; their weighted sum is double precision.
