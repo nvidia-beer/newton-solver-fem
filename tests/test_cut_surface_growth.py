@@ -20,7 +20,8 @@ from test_cut_pipeline import (
     _surface_faces,
 )
 
-from newton_solver_fem.examples import example_linear_fem_baymax_cut as cutting
+from newton_solver_fem.examples import _soft_baymax
+from newton_solver_fem.examples import example_soft_baymax_cg as cutting
 
 
 @contextmanager
@@ -44,7 +45,7 @@ def _growth_example():
         ]
     )
     device = os.environ.get("NEWTON_TEST_DEVICE", "cpu")
-    with wp.ScopedDevice(device), patch.object(cutting, "load_baymax", side_effect=_cube):
+    with wp.ScopedDevice(device), patch.object(_soft_baymax, "load_baymax", side_effect=_cube):
         viewer = ViewerNull()
         try:
             yield cutting.Example(viewer, args)

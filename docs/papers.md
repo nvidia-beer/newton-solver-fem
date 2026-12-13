@@ -165,7 +165,7 @@ All modules are in `src/newton_solver_fem/_src/solvers/neural_soft_optimizer/`.
   by the transposed embedding. The rest exclusion of NeDO has a second use
   on such a surface: a cut leaves proxies of one piece micrometres apart,
   the planes of §3.3 leave such a pair no room, and its nodes then stay
-  behind their piece, so the cutting example excludes pairs closer than
+  behind their piece, so `soft_baymax_neural` excludes pairs closer than
   0.5 mm at rest, which are then not kept apart
   ([limits](method.md#self-contact-of-a-cut-body)). Taken from the DAT paper
   as for an uncut body:
@@ -193,8 +193,9 @@ All modules are in `src/newton_solver_fem/_src/solvers/neural_soft_optimizer/`.
   to eight times. The gravity drop of the solver is multiplied by
   $\min(1,s/0.5)$, where $s$ is the share of the gravity acceleration that
   the previous step added to the damped inertia of the vertex. In VBD and in
-  NeDO the drop follows the measured acceleration down to zero; at the two
-  substeps per frame of five iterations each of the Baymax drop example that
+  NeDO the drop follows the measured acceleration down to zero; at two
+  substeps per frame of five iterations each, the default of
+  `soft_baymax_neural`, that
   drop repeated from step to step what the iterations had moved the lightest
   vertices and kept the body from coming to rest in 10 of 33 runs with
   self-contact. With the factor all 33 came to rest; at some other numbers of

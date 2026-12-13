@@ -17,9 +17,11 @@ weights, for 140,000 steps with the scene ranges, mesh pool and schedule of
 (seed 317), on the bundled tetrahedral meshes and on blocks that the tool
 generates. That run used the torch trainer of an earlier version; the present
 tool trains in Warp kernels from other initial weights and does not repeat
-it. These ranges are centred on the Baymax example, and five of the
+it. These ranges are centred on the Baymax examples, and five of the
 twelve mesh slots are its mesh: the weights are specialised to that scene and
-were not tested on others. They are licensed Apache-2.0 like the code.
+were not tested on others. `soft_baymax_neural --train-steps` trains them
+further on its own body and leaves this file as it is. They are licensed
+Apache-2.0 like the code.
 
 This package bundles only the generic FEM showcase meshes, the numerical-test
 meshes and these weights.

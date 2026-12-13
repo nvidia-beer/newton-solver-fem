@@ -44,7 +44,9 @@ from newton_solver_fem._src.cutting import tetrahedral_cut
 from newton_solver_fem._src.cutting.tetrahedral_cut import LinearCutSurface
 from newton_solver_fem._src.solvers.neural_soft_optimizer import energy, network
 from newton_solver_fem._src.solvers.neural_soft_optimizer import solver as solver_module
-from newton_solver_fem.examples import example_linear_fem_baymax_cut as cutting
+from newton_solver_fem.examples import _soft_baymax
+from newton_solver_fem.examples import example_soft_baymax_cg as cg
+from newton_solver_fem.examples import example_soft_baymax_neural as neural_example
 
 _SPEC = importlib.util.spec_from_file_location("dat_cut_fixture", Path(__file__).with_name("dat_cut_fixture.py"))
 fixture = importlib.util.module_from_spec(_SPEC)
@@ -1060,8 +1062,8 @@ class ExampleScenario:
     # The number, from 0, of the stroke that goes through the last tetrahedron of the body, or None.
     through_last_parent = None
 
-    def example(self, *arguments):
-        """A context whose value is the cutting example started with ``arguments``."""
+    def example(self, module, *arguments):
+        """A context whose value is the example of ``module`` started with ``arguments``."""
         raise NotImplementedError
 
     def check_stage(self, example, calls, stage):
@@ -1077,8 +1079,8 @@ class ExampleScenario:
         self.assertIs(floor.__func__, EmbeddedPlaneContact.add_gradient)
         self.check_floor(floor.__self__, example.cutter.surface, example.state_0.particle_q, stiffness)
 
-    def run_scenario(self, *arguments, finish=None):
-        """Step the example through its strokes with every check on; return the number of cuts.
+    def run_scenario(self, module, *arguments, finish=None):
+        """Step the example of ``module`` through its strokes with every check on; return the number of cuts.
 
         ``finish`` is called with the example after the last frame, before the example is let go.
         """
@@ -1086,8 +1088,8 @@ class ExampleScenario:
             seen = stack.enter_context(checked_diagnostics(self))
             adopted = stack.enter_context(checked_adoptions(self))
             calls = stack.enter_context(recorded_calls())
-            example = stack.enter_context(self.example(*arguments))
-            neural = example.neural
+            example = stack.enter_context(self.example(module, *arguments))
+            neural = module is neural_example
             stages = 0
             if neural:
                 self.check_stage(example, calls, 0)
@@ -1118,7 +1120,7 @@ class ExampleScenario:
         return stages
 
     def test_every_rebuild_of_the_scenario_gives_the_arrays_of_the_forms_before(self):
-        self.assertEqual(self.run_scenario("--solver", "neural"), len(self.strokes))
+        self.assertEqual(self.run_scenario(neural_example), len(self.strokes))
 
     def test_with_self_contact_the_solver_built_at_the_state_is_the_solver_reset_at_it(self):
         found, pairs, states, resets = [], [], [], []
@@ -1148,9 +1150,9 @@ class ExampleScenario:
                 self.assertIs(state, example.state_0)
 
         with ExitStack() as stack:
-            stack.enter_context(patch.object(cutting, "SolverNeuralSoftOptimizer", both))
+            stack.enter_context(patch.object(neural_example, "SolverNeuralSoftOptimizer", both))
             stack.enter_context(patch.object(SolverNeuralSoftOptimizer, "reset", counted_reset))
-            self.run_scenario("--solver", "neural", "--self-collision", finish=finish)
+            self.run_scenario(neural_example, "--self-collision", finish=finish)
         self.assertEqual(len(found), 1 + len(self.strokes))
         for entries, differing in found:
             self.assertGreater(entries, 300)
@@ -1162,7 +1164,7 @@ class ExampleScenario:
         self.assertGreater(max(pairs), 0)
 
     def test_the_cuts_of_the_conjugate_gradient_path_report_what_nine_read_backs_did(self):
-        self.assertEqual(self.run_scenario("--solver", "cg"), len(self.strokes))
+        self.assertEqual(self.run_scenario(cg), len(self.strokes))
 
 
 @unittest.skipUnless(ON_CUDA, "the scripted Baymax scenarios take seconds per frame on the CPU")
@@ -1172,12 +1174,12 @@ class TestCutFrameOnBaymax(ExampleScenario, HostFormChecks):
     strokes = STROKES
 
     @contextmanager
-    def example(self, *arguments):
-        args = cutting.Example.create_parser().parse_args(list(arguments))
+    def example(self, module, *arguments):
+        args = module.Example.create_parser().parse_args(list(arguments))
         with wp.ScopedDevice(DEVICE):
             viewer = ViewerNull()
             try:
-                yield cutting.Example(viewer, args)
+                yield module.Example(viewer, args)
             finally:
                 viewer.close()
 
@@ -1193,17 +1195,17 @@ class TestCutFrameOfTheExampleOnABlock(ExampleScenario, HostFormChecks):
     through_last_parent = 2
 
     @contextmanager
-    def example(self, *arguments):
+    def example(self, module, *arguments):
         points, elements = fixture.block(cells=BLOCK_CELLS, size=BLOCK_SIZE)
         points[:, 2] -= points[:, 2].min()
         options = ["--drop_height", "0.02", "--node_copies", "8", *arguments]
-        args = cutting.Example.create_parser().parse_args(options)
+        args = module.Example.create_parser().parse_args(options)
         with ExitStack() as stack:
             stack.enter_context(wp.ScopedDevice(DEVICE))
-            stack.enter_context(patch.object(cutting, "load_baymax", lambda: (points.copy(), elements.copy())))
+            stack.enter_context(patch.object(_soft_baymax, "load_baymax", lambda: (points.copy(), elements.copy())))
             viewer = ViewerNull()
             try:
-                yield cutting.Example(viewer, args)
+                yield module.Example(viewer, args)
             finally:
                 viewer.close()
 

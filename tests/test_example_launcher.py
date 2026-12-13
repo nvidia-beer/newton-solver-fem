@@ -67,12 +67,13 @@ class TestExampleLauncher(unittest.TestCase):
         )
         self.assertEqual(
             [line.split(")", 1)[1].split()[0] for line in result.stdout.splitlines()],
-            ["diffsim_bear", "linear_fem", "linear_fem_baymax_cut", "neural_soft_optimizer", "tensor_core_mlp"],
+            ["diffsim_bear", "linear_fem", "soft_baymax_cg", "soft_baymax_neural", "tensor_core_mlp"],
         )
 
     def test_removed_examples_are_rejected_before_loading_simulation(self):
         functions = runpy.run_path(str(self.root / "src/newton_solver_fem/examples/__main__.py"))
-        for name in ("pad", "baymax", "learned_fem_pad", "learned_fem_baymax"):
+        removed = ("pad", "baymax", "learned_fem_pad", "learned_fem_baymax", "linear_fem_baymax_cut")
+        for name in (*removed, "neural_soft_optimizer"):
             with self.subTest(name=name), contextlib.redirect_stderr(io.StringIO()), patch("runpy.run_module") as run:
                 with self.assertRaises(SystemExit) as error:
                     functions["main"]([name])
@@ -110,6 +111,34 @@ class TestExampleLauncher(unittest.TestCase):
             self.assertEqual(sys.argv, ["launcher_fixture.examples.example_gamma"])
         self.assertIn("Select example (1-3", output.getvalue())
         self.assertEqual(output.getvalue().count("Select "), 1)
+
+    def test_the_menu_asks_the_questions_of_the_chosen_example_and_forwards_the_answers(self):
+        (self.examples / "example_gamma.py").write_text(
+            '"""Example gamma."""\n'
+            'MENU_QUESTIONS = (("With extra", ["--extra"], []), ("With tools", [], ["--tools", "none"]))\n'
+            'if __name__ == "__main__":\n    pass\n'
+        )
+        functions = runpy.run_path(str(self.launcher))
+        cases = (("y\nn\n", ["--extra", "--tools", "none"]), ("\n\n", []), ("n\ny\n", []))
+        for answers, expected in cases:
+            stdin = io.StringIO("3\n" + answers)
+            stdin.isatty = lambda: True
+            output = io.StringIO()
+            with (
+                self.subTest(answers=answers),
+                patch.object(sys, "stdin", stdin),
+                patch.object(sys, "argv", ["launcher"]),
+                contextlib.redirect_stderr(output),
+                patch("runpy.run_module"),
+            ):
+                functions["main"]([])
+                self.assertEqual(sys.argv[1:], expected)
+                self.assertIn("With extra (y/N): ", output.getvalue())
+                self.assertIn("With tools (Y/n): ", output.getvalue())
+        # An example chosen by name is asked nothing.
+        with patch.object(sys, "argv", ["launcher"]), patch("runpy.run_module"):
+            functions["main"](["gamma", "--viewer", "null"])
+            self.assertEqual(sys.argv[1:], ["--viewer", "null"])
 
     def test_named_and_numeric_examples_forward_arguments_exactly(self):
         functions = runpy.run_path(str(self.launcher))

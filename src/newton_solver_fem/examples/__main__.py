@@ -61,6 +61,28 @@ def choose(examples):
         print("Invalid selection.", file=sys.stderr)
 
 
+def menu_arguments(module):
+    """Ask the yes/no questions an example lists in ``MENU_QUESTIONS`` and return the arguments of the answers.
+
+    ``MENU_QUESTIONS`` is a literal tuple of ``(question, arguments if yes, arguments if no)``. Enter takes the
+    answer without arguments, which is the example's default.
+    """
+    path = Path(__file__).parent.joinpath(*module.split(".")).with_suffix(".py")
+    questions = ()
+    for node in ast.parse(path.read_text(encoding="utf-8")).body:
+        if isinstance(node, ast.Assign) and any(
+            getattr(target, "id", None) == "MENU_QUESTIONS" for target in node.targets
+        ):
+            questions = ast.literal_eval(node.value)
+    arguments = []
+    for question, if_yes, if_no in questions:
+        default = "n" if if_yes else "y"
+        print(f"{question} ({'Y/n' if default == 'y' else 'y/N'}): ", end="", file=sys.stderr, flush=True)
+        answer = sys.stdin.readline().strip().lower()[:1] or default
+        arguments += if_yes if answer == "y" else if_no
+    return arguments
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__,
@@ -83,7 +105,8 @@ def main(argv=None):
     if args.example is None and not sys.stdin.isatty():
         show(examples, file=sys.stderr)
         parser.error("Select an example by name, or run in a terminal for the menu.")
-    name = args.example if args.example is not None else choose(examples)
+    chosen_in_menu = args.example is None
+    name = choose(examples) if chosen_in_menu else args.example
     if name.isdigit() and 1 <= int(name) <= len(examples):
         name = list(examples)[int(name) - 1]
     if name not in examples:
@@ -94,8 +117,9 @@ def main(argv=None):
         print(name, "headless" if headless else "viewer")
         return
     package = __package__ or Path(__file__).parent.parent.name + ".examples"
+    asked = menu_arguments(module) if chosen_in_menu else []
     module = f"{package}.{module}"
-    sys.argv = [module, *args.arguments]
+    sys.argv = [module, *asked, *args.arguments]
     runpy.run_module(module, run_name="__main__")
 
 

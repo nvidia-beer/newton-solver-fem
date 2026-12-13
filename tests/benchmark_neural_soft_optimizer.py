@@ -31,7 +31,7 @@ A configuration ``<substeps>:<iterations>`` gives the substeps per frame and the
   iterations to solve the implicit Euler step, one row per substep count of the neural rows. Its error is the
   error of the scheme at that step size. A neural row with a smaller error than the solved step of its
   substep count is under-converged, not more accurate: its lag cancels part of the error of the scheme.
-- ``cg-shipped`` (``--shipped``) is the physics of the cutting example itself with its defaults. It is another
+- ``cg-shipped`` (``--shipped``) is the physics of the example soft_baymax_cg itself with its defaults. It is another
   model of the same drop: its floor is the projected surface contact of the example, and it has a stretch
   clamp and viscous material damping. Its distance to the reference is therefore not a solver error alone.
 
@@ -71,7 +71,7 @@ from newton_solver_fem import (
     load_asset,
     load_weights,
 )
-from newton_solver_fem.examples import example_linear_fem_baymax_cut
+from newton_solver_fem.examples import example_soft_baymax_cg
 
 ASSETS = Path(__file__).resolve().parents[1] / "src/newton_solver_fem/examples/assets"
 
@@ -517,16 +517,16 @@ def run_neural(
 
 
 def run_shipped(scene: Scene, device, frames: int) -> tuple[Run, int, int]:
-    """Run the physics of the cutting example itself: uncut, its defaults, self-collision off.
+    """Run the physics of the example soft_baymax_cg itself: uncut, its defaults, self-collision off.
 
     The example holds several copies of every node for later cuts; the first copies are the nodes of the scene.
     Raises ``RuntimeError`` if the defaults of the example are no longer the drop of this benchmark.
 
     Returns the run of those nodes and the substeps per frame and CG iterations per substep of the example.
     """
-    options = example_linear_fem_baymax_cut.Example.create_parser().parse_args([])
+    options = example_soft_baymax_cg.Example.create_parser().parse_args([])
     with wp.ScopedDevice(device):
-        example = example_linear_fem_baymax_cut.Example(ViewerNull(), options)
+        example = example_soft_baymax_cg.Example(ViewerNull(), options)
     positions = example.state_0.particle_q[: len(scene.positions)]
     drop = (options.young_modulus, options.density, options.linear_damping, options.gravity, options.ground_stiffness)
     if drop != (YOUNG_MODULUS, DENSITY, MASS_DAMPING, GRAVITY, FLOOR_STIFFNESS) or not np.array_equal(

@@ -19,11 +19,12 @@ import warp as wp
 from newton.viewer import ViewerNull
 
 from newton_solver_fem import EmbeddedContactSurface
-from newton_solver_fem.examples import example_linear_fem_baymax_cut as cutting
+from newton_solver_fem.examples import _soft_baymax
+from newton_solver_fem.examples import example_soft_baymax_neural as cutting
 
 DEVICE = os.environ.get("NEWTON_TEST_DEVICE", "cpu")
 ON_CUDA = wp.get_device(DEVICE).is_cuda
-SETTINGS = cutting.NEURAL_SELF_CONTACT
+SETTINGS = cutting.SELF_CONTACT
 # The cube starts with its lower face this far above the floor [m].
 DROP = 0.01
 
@@ -45,12 +46,12 @@ def cube():
 def cube_example(*arguments, settings=SETTINGS):
     """Yield the example on the cube with the neural solver; ``settings`` replace its self-contact settings."""
     args = cutting.Example.create_parser().parse_args(
-        ["--solver", "neural", "--drop_height", str(DROP), "--fragment_capacity", "64", *arguments]
+        ["--drop_height", str(DROP), "--fragment_capacity", "64", *arguments]
     )
     with (
         wp.ScopedDevice(DEVICE),
-        patch.object(cutting, "load_baymax", side_effect=cube),
-        patch.object(cutting, "NEURAL_SELF_CONTACT", settings),
+        patch.object(_soft_baymax, "load_baymax", side_effect=cube),
+        patch.object(cutting, "SELF_CONTACT", settings),
     ):
         viewer = ViewerNull()
         try:
@@ -226,7 +227,7 @@ class TestHoldOnSlicedBaymax(unittest.TestCase):
     LIFT = 0.15
 
     def test_a_lifted_hold_leaves_the_piece_it_does_not_grip_on_the_floor(self):
-        args = cutting.Example.create_parser().parse_args(["--solver", "neural", "--self-collision"])
+        args = cutting.Example.create_parser().parse_args(["--self-collision"])
         with wp.ScopedDevice(DEVICE):
             viewer = ViewerNull()
             try:

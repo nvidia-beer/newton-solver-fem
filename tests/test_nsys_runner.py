@@ -91,7 +91,7 @@ class TestNsightRunner(unittest.TestCase):
 
     def test_metadata_is_not_required_during_warmup_or_measured_frames(self):
         example = types.SimpleNamespace(running=False, sim_time=0.0, step=lambda: None, render=lambda: None)
-        for name, final_test in (("linear_fem", False), ("linear_fem_baymax_cut", True)):
+        for name, final_test in (("linear_fem", False), ("soft_baymax_cg", True)):
             with self.subTest(name=name):
                 result = RUNNER.run_frames(
                     example,

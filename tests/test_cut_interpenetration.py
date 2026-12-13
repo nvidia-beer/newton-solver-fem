@@ -12,7 +12,8 @@ import numpy as np
 import warp as wp
 from newton.viewer import ViewerNull
 
-from newton_solver_fem.examples.example_linear_fem_baymax_cut import Example
+from newton_solver_fem.examples import example_soft_baymax_cg as cg
+from newton_solver_fem.examples import example_soft_baymax_neural as neural
 
 DEVICE = os.environ.get("NEWTON_TEST_DEVICE", "cpu")
 
@@ -64,11 +65,11 @@ def _halves(example):
 
 
 class TestCutInterpenetration(unittest.TestCase):
-    def check_known_states(self, solver):
+    def check_known_states(self, module):
         """Slice the resting Baymax in two and move one half by hand: the measurement returns the motion."""
         with wp.ScopedDevice(DEVICE):
             viewer = ViewerNull()
-            example = Example(viewer, Example.create_parser().parse_args(["--solver", solver, "--gravity", "0"]))
+            example = module.Example(viewer, module.Example.create_parser().parse_args(["--gravity", "0"]))
             self.addCleanup(viewer.close)
             cache = interpenetration.FragmentGeometry()
 
@@ -137,14 +138,14 @@ class TestCutInterpenetration(unittest.TestCase):
                 self.assertFalse(turned["piercing"]["buffer_overflow"])
 
     def test_known_states_of_the_body_of_solverfem(self):
-        self.check_known_states("cg")
+        self.check_known_states(cg)
 
     def test_known_states_of_the_body_of_the_neural_solver(self):
-        self.check_known_states("neural")
+        self.check_known_states(neural)
 
-    def check_known_states_of_the_cube(self, solver):
+    def check_known_states_of_the_cube(self, module):
         """Cut the cube at x = 3 mm and set states by hand whose depths and classes are known in closed form."""
-        with cube._cube_example("--solver", solver, "--gravity", "0") as example:
+        with cube._cube_example("--gravity", "0", module=module) as example:
             cache = interpenetration.FragmentGeometry()
             self.assertTrue(example.cut(cube._vertical_blade()), example.cut_error)
             q = example.state_0.particle_q.numpy().copy()
@@ -221,10 +222,10 @@ class TestCutInterpenetration(unittest.TestCase):
                 self.assertEqual(pushed["piercing"]["within_one_piece"], 0)
 
     def test_known_states_of_the_cube_of_solverfem(self):
-        self.check_known_states_of_the_cube("cg")
+        self.check_known_states_of_the_cube(cg)
 
     def test_known_states_of_the_cube_of_the_neural_solver(self):
-        self.check_known_states_of_the_cube("neural")
+        self.check_known_states_of_the_cube(neural)
 
 
 if __name__ == "__main__":

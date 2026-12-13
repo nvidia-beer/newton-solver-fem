@@ -230,7 +230,7 @@ use mass scaling; a bounded volume guard limits distortion.
 
 ### Embedded surface self-contact
 
-The Baymax cutting example disables self-contact by default. Pass
+`soft_baymax_cg` disables self-contact by default. Pass
 `--self-collision` to enable the response and displacement guard described below;
 floor contact and the volume safeguard remain active in either mode.
 
@@ -492,7 +492,7 @@ $$
 That is the whole gravity drop $h^2\lvert g\rvert$ only without damping, or
 while the vertex rises. While it falls, the drop is smaller by
 $h(1-e^{-ch})\,v^-\cdot\hat g$, the damped part of the previous velocity:
-with the $c=5$ 1/s of the Baymax drop example and $h=1/120$ s a vertex that
+with the $c=5$ 1/s of `soft_baymax_neural` and $h=1/120$ s a vertex that
 falls at 1 m/s takes 50 % of $h^2\lvert g\rvert$, and one that falls at
 2.0032 m/s or faster takes none: damping balances gravity at 2.00316 m/s.
 Fixed vertices stay at $x$.
@@ -525,7 +525,7 @@ $(1-\sqrt{1-8\bar u})/4\le2\bar u$, and the drop under one that tends to at
 most $8\bar u^2h^2\lvert g\rvert$. The condition $\bar u<1/8$ says that a
 step moves the vertex less than $h^2\lvert g\rvert/8$ along gravity beyond
 its predictor. That length shrinks with the square of the step: at the 60
-frames per second of the example it is 85 µm with 2 substeps per frame
+frames per second of `soft_baymax_neural` it is 85 µm with 2 substeps per frame
 ($h=1/120$ s), 21 µm with 4 and 5.3 µm with 8. $U$ sums the updates of all
 iterations of the step, each bounded per component by the step scale that
 the network sets, so whether the condition holds depends on the step size,
@@ -535,17 +535,20 @@ that moved against gravity, or a share above $\kappa$, where the drop is that
 of VBD. The factor therefore limits the feedback of the drop and does not
 remove it.
 
-The measurements are of the Baymax drop of the example (8,965 vertices, CUDA,
-the bundled weights) over 900 frames; the runs of the distances to the
-reference further down are 180 frames long. In a set of runs the first is the
-example as it is, and every other run differs from it by one FP32 unit in one
+The measurements are of a drop of the uncut Baymax from 0.2 m as a plain
+tetrahedral model, without the cutter, with the floor as `PlaneContact` and
+the momentum balance on (8,965 vertices, CUDA, the bundled weights) over 900
+frames; the runs of the distances to the reference further down are 180
+frames long. In a set of runs the first is that drop
+as it is, and every other run differs from it by one FP32 unit in one
 coordinate of one vertex, changed after frame 9, in the free fall, or after
 frame 37, after the landing; in the runs of the distances it is always after
 frame 9. A run of 900 frames counts as settled when no vertex is faster than
 5 mm/s after any of its last 150 frames. There are three modes: with
-self-contact, as in the example; self-contact with a penalty stiffness of 0;
-and the inversion guard alone (`--no-self-collision`). $2\times5$ stands for
-2 substeps per frame of 5 iterations each, the default of the example.
+self-contact; self-contact with a penalty stiffness of 0;
+and the inversion guard alone, without self-contact. $2\times5$ stands for
+2 substeps per frame of 5 iterations each, the default of
+`soft_baymax_neural`.
 
 At $2\times5$ all 33 runs settled with the factor in each of the three modes,
 and none had a vertex faster than 0.2 mm/s in the last 150 frames. Without
@@ -753,7 +756,7 @@ to 15 times as long. On the CPU of that machine the FP32 kernels take 0.13 s
 samples 0.12 and 0.13 s, at load averages of 10 and 24 on its 20 cores).
 Against the FP32 kernels the outputs differ by the FP16 rounding: over the 6,000
 evaluations of the first 600 frames of
-the Baymax drop example (bundled weights, 8,965 vertices, 2 substeps of 5
+that drop of the uncut Baymax (bundled weights, 8,965 vertices, 2 substeps of 5
 iterations) $D$, taken as $u_{ia}e^{-\ell_a^+}$, differs by
 $1.4\cdot10^{-4}$ to $1.7\cdot10^{-3}$ in the root mean square and by
 $0.6\cdot10^{-3}$ to $1.3\cdot10^{-2}$ at the worst entry, $\ell^+$ by
@@ -782,17 +785,17 @@ fixed inputs on the GB10
 evaluation is not equal in every bit, because the scale head, whose FP32
 sums are tiles of 96 threads, rounds differently in the last place of an
 FP32 number: over the 6,000 evaluations of the first 600 frames of the
-Baymax drop example, 1,235 differed from the old kernels in some bit,
+Baymax drop, 1,235 differed from the old kernels in some bit,
 $\ell^+$ by at most $1.9\cdot10^{-6}$ and $u$ by at most 0.0001 % of its
 norm. An evaluation takes 1.3 to 1.4 % longer than with the old kernels when
 it is replayed from a graph (56.7 against 55.9 and 56.5 against 55.8 µs by
 the smallest sample, the mean of three instances of each, in two runs that
 alternated them in one process while other jobs held the GPU at 75 to 96 %)
 and 8 to 9 % shorter when its kernels are launched one by one, five launches
-against four. A frame of the drop example takes the same time with both
+against four. A frame of the drop takes the same time with both
 within 0.5 % (1.529 against 1.521 ms by the smallest and 1.652 against 1.653
-ms by the median of the frames of 49 passes of 300 frames, one example of
-each stepped in turn while other jobs used the GPU; two examples with the
+ms by the median of the frames of 49 passes of 300 frames, one body of
+each stepped in turn while other jobs used the GPU; two bodies with the
 same kernels differed by 0.1 % and 0.5 %). The sums of the Warp kernels are
 tiles with one thread per term because a loop over the terms in one thread
 costs 39 to 53 ns per term (from the times of loops of 0, 96, 192 and 384
@@ -1094,7 +1097,7 @@ of the truncation. The sum of a piece is formed in double precision over
 blocks of 128 of its vertices, which one thread adds in index order, so that a
 step keeps the same bits in every run. The assumption is that the potential
 does not change under these translations: the option is refused with a fixed
-particle. It is off by default; the example switches it on.
+particle. It is off by default; `soft_baymax_neural` switches it on.
 
 Measured with the bundled weights and five iterations per step: of two boxes
 0.22 m apart, one at rest on the floor and one landing, the resting one
@@ -1345,7 +1348,7 @@ residual above 0.1 N between two strokes occurred in 52 of 166 runs without
 the two steps (11 of 12 cut while falling, 7 of 12 at the landing, 12 of 12
 with the incision moved sideways, 21 of 21 shifted, 1 of 10 at two substeps of
 ten iterations) and in 14 of 238 with them, all 14 among the 38 shifted runs;
-through the cutting example the shifted strokes gave 6 of 8 with the steps
+through `soft_baymax_neural` the shifted strokes gave 6 of 8 with the steps
 and 8 of 8 without, and none of 8 with `--self-collision`. In such a run the
 held elements are whole tetrahedra and fragments above a half beside the
 closing incision, at $\det F$ of $4\cdot10^{-5}$ to $10^{-4}$, on rows that
@@ -1436,7 +1439,7 @@ $p = 0.03$).
 
 Building the solver is work on the host: the rows, the edges of the network
 and the pieces of the balance are found with NumPy. For the Baymax of about
-40,000 fragments after a cut, the example builds the floor term and the
+40,000 fragments after a cut, `soft_baymax_neural` builds the floor term and the
 solver, hands over the history and records the frame in 32 to 39 ms (minimum
 to median of 12 such rebuilds for each of three cuts on CUDA, under a load
 average of 7 to 8 while three to six processes used the device; the pieces
@@ -1454,8 +1457,8 @@ with `bvh_constructor="lbvh"` against 10.9 ms with the default `"sah"`.
 `EmbeddedPlaneContact` adds the pushes of its samples on a node as whole
 numbers of a fixed unit, and `CutModel` adds the node masses the same way, so
 neither depends on the order of the CUDA threads or of the cutter's lists: two
-solvers of one body step to equal bits, and two instances of the cutting
-example, in one process and in two, agree in every position and velocity for
+solvers of one body step to equal bits, and two instances of
+`soft_baymax_neural`, in one process and in two, agree in every position and velocity for
 300 frames on `cuda:0`, with self-contact as without, while nothing is cut and
 no hold is held
 ([test_neural_cut_model.py](../tests/test_neural_cut_model.py),
@@ -1701,7 +1704,7 @@ $\varepsilon/2$.
   self-contact the momentum balance holds the centre of all pieces only,
   because a translation of one piece would move its pairs, so the impulse
   that the iterations leave on one piece against another stays as well. And
-  while the caller gates the balance off, as the cutting example does while
+  while the caller gates the balance off, as `soft_baymax_neural` does while
   a hold exists, no piece is balanced at all. Measured there on Baymax,
   sliced through its middle under a hold at its top: once the held piece was
   lifted off, the piece on the floor crept along it by 16 to 29 mm in 2 s, at
@@ -1727,7 +1730,7 @@ the upper half settled 0.12 mm under its height at the cut, the pair forces
 on it summed to 1.0002 of its weight on the CPU and 0.99994 on CUDA, and to
 0.2 % of it along the floor, where nothing opposes them: at a mass damping
 of 60 /s each half slid at 0.5 mm/s, away from the other. At 5 /s, the
-damping of the cutting example, the centre of the upper half was 4.8, 14.4
+damping of `soft_baymax_neural`, the centre of the upper half was 4.8, 14.4
 and 78 mm off that of the lower one along the floor after 40, 120 and 240
 steps of 1/120 s, at 6.5, 9.5 and 88 mm/s, and no pair acted between the
 halves from step 320 on: the upper one had slid off. No update was
@@ -1737,7 +1740,7 @@ iterations the rest, in the same direction
 (`TestSlidingPieces` bounds the way of the first second). Dropped from 5 cm
 the halves showed no crossing, tracked or filtered, in 60 frames.
 
-**Measured in the cutting example.** `linear_fem_baymax_cut --solver neural
+**Measured in the example.** `soft_baymax_neural
 --self-collision` builds the surface from the surface that the cutter
 publishes, at the start and at every accepted cut, with the surface of the
 solver in use as `previous` and the node copies of the cut, for
@@ -1844,9 +1847,9 @@ cutter refused the fifth and the sixth stroke for want of node copies.
 
 ### Cutting example
 
-`linear_fem_baymax_cut --solver neural` steps the pool model of the cutter
-with this solver in place of `SolverFEM`; the cutter, `CutModel`, the holds
-and the drawing are those of that pipeline. A frame is `--substeps` steps of
+`soft_baymax_neural` steps the pool model of the cutter with this solver;
+the cutter, `CutModel`, the holds and the drawing are those of the cutting
+pipeline, which `soft_baymax_cg` steps with `SolverFEM`. A frame is `--substeps` steps of
 `--solver_iterations` network iterations, two of five by default, and on CUDA
 one recorded graph. Two gradient terms act beside the potential of the
 fragments:
@@ -1872,7 +1875,7 @@ fragments:
   $F_{\max}$. The step then moves the grip: at the end of a frame the springs
   were up to 1.17 times that long, measured in eleven runs with the head of the
   body asked 1 m under the floor, a request that threw the body without the
-  limit ([usage](usage.md#cutting-and-material-holds)). The holds of
+  limit ([usage](usage.md#holds-of-the-neural-soft-optimizer)). The holds of
   `SolverFEM` keep no limit.
 - While a hold exists the example keeps `balance_gate` at 0, because the
   balance would cancel the pull of the hold along the floor, and sets it to 1
@@ -2266,6 +2269,38 @@ of $-1.07$ on the CPU and $-1.16$ on CUDA with Warp 1.20.0 (three and six
 runs), and of $-1.17$ on CUDA with Warp 1.17.0. Another GPU or driver was not
 tried.
 
+**Further training in the example.** `soft_baymax_neural --train-steps N`
+continues given weights with this trainer
+([usage](usage.md#training-the-weights-further)). The loss and the two
+optimizers are those above; the schedule and the scenes are not those of a
+run from initial weights:
+
+- The pool is twelve slots of the Baymax of the example, all with
+  self-contact, and the one budget is the `--solver_iterations` of the run.
+- The material, the damping, the gravity, the floor stiffness and the time
+  step are those of the options of the run, each a single value; the pose,
+  the start velocity, the stretched start and the springs are drawn from the
+  ranges of `SceneDistribution`, with a spring in every fifth episode and
+  without weightless, tilted, floorless, fixed or heterogeneous episodes.
+- Every horizon is unlocked within the first seven steps
+  (`horizon_unlock_steps=1`), and the floor and contact stiffness are not
+  ramped (`ramp_start=1`). An episode of the longest horizon, 128 time steps,
+  lasts about 960 training steps at five iterations, so a run of 200 steps
+  trains on the first 27 time steps of its episodes.
+- The learning rate falls from $3\cdot10^{-5}$ to $10^{-7}$ along half a
+  cosine over the N steps. A weights file holds the network alone, so Muon
+  and AdamW start with zero moments.
+
+Measured on `cuda:0` at the default options, one run per N from the bundled
+weights ([the numbers](usage.md#training-the-weights-further)): after 200 and
+after 2,000 steps the uncut Baymax lands and comes to rest as with the bundled
+weights, with a residual at rest within 8 % of theirs, and after 20,000 steps
+that residual is 14 to 21 % lower. After a cut the pieces move for a time that
+changes widely from cut to cut with any weights, and the measurements do not
+tell the trained weights from the bundled ones. The trainer held 1.8 GiB of
+Warp's memory pool during the training and nothing of it once the weights were
+returned, before the body was built.
+
 ### Limits
 
 - **Filtered pairs.** Pairs within two rings of each other, the default
@@ -2301,8 +2336,8 @@ tried.
   about 30 nodes, does not come to rest at cells of 1 cm and more and is
   thrown off the floor at cells of 5 cm; its mechanical energy grows. Every
   update is accepted, and on such a body the bundled weights raise the step
-  scale to its cap. Dropped from 0.2 m with the settings of the cutting
-  example, over 720 steps of 1/120 s on `cuda:0`, the kinetic, gravitational,
+  scale to its cap. Dropped from 0.2 m with the settings of
+  `soft_baymax_neural`, over 720 steps of 1/120 s on `cuda:0`, the kinetic, gravitational,
   elastic and floor energy of one tetrahedron of 5 cm rose to 47 times its
   start and its centre to 2.1 m, and that of a cube of 5 cm in six tetrahedra
   to 1,014 times and 1.1 m. The size of the growth is no constant of the
@@ -2370,8 +2405,8 @@ tried.
   (Baymax dropped from 0.2 m, an incision at frame 30 and slices at frames 90
   and 150, 300 frames of two substeps with five iterations, the balance on)
   the smallest $\det F$ among the fragments below a hundredth of their
-  tetrahedron was $10^{-5}$ to $4\cdot10^{-2}$ at the end of 16 runs; the cutting
-  example with `SolverFEM`, its stretch clamp and its volume guard keeps every
+  tetrahedron was $10^{-5}$ to $4\cdot10^{-2}$ at the end of 16 runs;
+  `soft_baymax_cg` with `SolverFEM`, its stretch clamp and its volume guard keeps every
   fragment above 0.12 through the same strokes. In 17 of 122 runs of that drop
   with the incision, with or without the slices, some elements were held at
   $10^{-4}$ and kept the median of the residual over sixty frames or more at

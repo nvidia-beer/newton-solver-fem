@@ -9,7 +9,7 @@ import numpy as np
 import warp as wp
 from newton.viewer import ViewerNull
 
-from newton_solver_fem.examples.example_linear_fem_baymax_cut import Example
+from newton_solver_fem.examples.example_soft_baymax_cg import Example
 
 
 @unittest.skipUnless(os.environ.get("NEWTON_TEST_FULL_RESOLUTION") == "1", "opt-in full-resolution contact test")

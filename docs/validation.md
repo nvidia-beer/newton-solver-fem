@@ -17,7 +17,7 @@ All three complete demonstration recipes passed their checks:
 | Example | Workload and result |
 | --- | --- |
 | `linear_fem` | 240 frames of the Tet4/Hex8 showcase |
-| `linear_fem_baymax_cut` | 540 frames; six accepted cuts and ten material components |
+| `linear_fem_baymax_cut` of that package, the Baymax cutting with `SolverFEM` | 540 frames; six accepted cuts and ten material components |
 | `diffsim_bear` | One Adam update over 300 training frames, followed by 240 newly simulated inference frames; objective 227.4442749 → 197.6306458 |
 
 The wheel contains 82 entries and is 852,200 bytes; its contents match the
@@ -30,8 +30,8 @@ separate from these fresh package checks.
 
 ## Neural soft optimizer against SolverFEM (2026-12-10)
 
-`tests/benchmark_neural_soft_optimizer.py` steps the Baymax drop of
-`neural_soft_optimizer` (8,965 vertices, 38,730 tetrahedra, 180 frames of
+`tests/benchmark_neural_soft_optimizer.py` steps a drop of the uncut Baymax
+from 0.2 m (8,965 vertices, 38,730 tetrahedra, 180 frames of
 1/60 s) with both solvers on an NVIDIA GB10 with Warp 1.17.0 and Newton 1.7.0;
 no other job used the GPU. The network runs as Warp kernels on tensor cores
 (FP16). The weights are the bundled ones, SHA-256 `ca530fbcb289…`.
@@ -43,7 +43,7 @@ no other job used the GPU. The network runs as Warp kernels on tensor cores
 - The time is the mean wall time of one frame of physics as a captured graph
   with a device synchronization; the best of three runs.
 - `SolverFEM` refreshes its tangent once per frame and leaves its iterations
-  early, as the example runs it. It becomes more accurate with more substeps:
+  early, as `soft_baymax_cg` runs it. It becomes more accurate with more substeps:
   172 / 97 / 45.4 / 26.5 / 16.7 / 9.94 / 5.47 / 2.87 mm in 1.61 / 2.00 / 2.55 /
   3.10 / 4.19 / 6.38 / 10.68 / 19.26 ms at 1 / 2 / 4 / 8 / 16 / 32 / 64 / 128
   substeps.
@@ -77,37 +77,40 @@ Limits of this result:
   drop. No other mesh or scene was measured.
 - The reference has no self-contact and passes through itself after the landing
   (up to 1,118 of 4,943 surface vertices inside a tetrahedron they do not
-  belong to), and 25 of its tetrahedra invert. The modes that the example runs
-  forbid both, so their error against this reference is not a solver error
+  belong to), and 25 of its tetrahedra invert. The modes of the neural soft
+  optimizer forbid both, so their error against this reference is not a solver error
   alone and they are not compared:
 
 | Substeps × iterations | Inversion guard: error [mm], time [ms] | Guard and self-contact: error [mm], time [ms] |
 | --- | ---: | ---: |
 | 1 × 10 | 103, 1.24 | 51.0, 1.83 |
-| 2 × 5, the example's default | 96.2, 1.33 | 33.9, 1.98 |
+| 2 × 5, the default of `soft_baymax_neural` | 96.2, 1.33 | 33.9, 1.98 |
 | 2 × 10 | 41.4, 2.49 | 23.0, 3.35 |
 | 4 × 5 | 43.1, 2.73 | 21.8, 3.60 |
 | 4 × 10 | 19.0, 4.90 | 21.2, 6.17 |
 | 8 × 5 | 28.8, 5.27 | 16.8, 6.78 |
 
-  `SolverFEM` with 4 × 30, which the example runs, took 2.45 ms in that run
+  `SolverFEM` with 4 × 30, which `soft_baymax_cg` runs, took 2.45 ms in that run
   (45.4 mm).
 
-The example itself, over 600 frames, most of them at rest: three instances were
+The example `neural_soft_optimizer` of the package of that date, which dropped
+the uncut Baymax as a plain model with either solver, over 600 frames, most of
+them at rest: three instances were
 stepped in turn in one process, in an order that rotates from frame to frame;
-the time is the example's `physics_ms`. Mean per frame: the neural default with
+the time is that example's `physics_ms`. Mean per frame: the neural default with
 guard and self-contact 1.79 ms, the guard alone 1.41 ms, `SolverFEM` with
 4 × 30 2.41 ms. Median during the landing (frames 26 to 120): 2.05, 1.42 and
 2.52 ms. Median at rest (frames 301 to 600): 1.64, 1.40 and 2.23 ms. All three
-passed the example's final check.
+passed that example's final check, which asked for a body at rest.
 
 ### Cutting example
 
-`tests/benchmark_cut.py --frames 300 --warmup 10` steps the body of
-`linear_fem_baymax_cut` headless through its three line strokes, on the same
+`tests/benchmark_cut.py --frames 300 --warmup 10` steps the body of the
+Baymax examples headless through its three line strokes, on the same
 idle GPU, one pipeline per process: `SolverFEM` with 4 × 30 and without its
-self-collision (`--solver cg`), the neural solver with 2 × 5 without
-self-contact (`--solver neural`) and with it (`--self_collision`). The time is
+self-collision (`--solver cg`, the physics of `soft_baymax_cg`), the neural
+solver with 2 × 5 without self-contact (`--solver neural`, the physics of
+`soft_baymax_neural`) and with it (`--self_collision`). The time is
 one frame of physics with a device synchronization, over the frames after the
 warm-up; a frame with a cut is counted apart.
 
@@ -122,7 +125,7 @@ surface vertices that lie inside material they do not belong to:
 | Neural 2 × 5 | 2.57 / 3.85 / 5.32 | 1,021 | 110.6 |
 | Neural 2 × 5 with self-contact | 4.35 / 11.41 / 16.21 | 5 | 0.15 |
 
-With the strokes at frames 30, 90 and 150, as in the example:
+With the strokes at frames 30, 90 and 150:
 
 | Pipeline | Frame without a cut, median / 95th percentile / max [ms] | Frames with a cut [ms] |
 | --- | ---: | ---: |

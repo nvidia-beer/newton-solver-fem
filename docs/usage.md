@@ -8,9 +8,9 @@ for recorded demonstrations. Movie playback rate is not live simulation speed.
 | Example | What it demonstrates | Source |
 | --- | --- | --- |
 | `linear_fem` | Six Tet4/Hex8 solids deform under gravity and floor contact. | [Example and options](../src/newton_solver_fem/examples/example_linear_fem.py) |
-| `linear_fem_baymax_cut` | Drill, slice or carve material and lift separated pieces with spring holds. | [Example and controls](../src/newton_solver_fem/examples/example_linear_fem_baymax_cut.py) |
+| `soft_baymax_neural` | A learned optimizer steps a soft Baymax that the mouse cuts, lifts and holds; its weights can be trained further before the run. | [Example and options](../src/newton_solver_fem/examples/example_soft_baymax_neural.py) |
+| `soft_baymax_cg` | `SolverFEM` with conjugate gradients steps the same Baymax with the same tools and holds; nothing is trained. | [Example and options](../src/newton_solver_fem/examples/example_soft_baymax_cg.py) |
 | `diffsim_bear` | Optimize tetrahedral activation through the fixed-matrix adjoint, then simulate the controller. | [Example and training options](../src/newton_solver_fem/examples/diffsim/example_diffsim_bear.py) |
-| `neural_soft_optimizer` | A learned optimizer steps a dropped Baymax with self-contact, and the mouse lifts the body; conjugate gradients are selectable for comparison. | [Example and options](../src/newton_solver_fem/examples/example_neural_soft_optimizer.py) |
 | `tensor_core_mlp` | A multi-layer perceptron (MLP) evaluated on tensor cores inside the step gives 262,144 particles their force; the plain float32 kernels are selectable for comparison. | [Example and options](../src/newton_solver_fem/examples/example_tensor_core_mlp.py) |
 
 ## Setup
@@ -23,6 +23,9 @@ uv sync --locked --extra examples
 ```
 
 Use `./run.sh --list` to list examples, or `./run.sh <example>` to select one directly.
+After `soft_baymax_neural` or `soft_baymax_cg` is chosen in the menu, it asks whether to run with
+self-collision and with cutting tools; Enter keeps the defaults (no self-collision, cutting tools).
+An example named on the command line is asked nothing and takes its options from there.
 
 For Docker, use `./docker/build.sh`, then `./docker/run.sh --list` or
 `./docker/run.sh <example>`. Visual Docker runs require a local X11 display and
@@ -46,9 +49,41 @@ The ordinary viewer controls handle camera movement and pause.
 uv run --locked python -m newton_solver_fem.examples linear_fem --mode hex
 ```
 
-## Cutting and material holds
+## Soft Baymax
 
-The Baymax example starts with the cylinder tool. Left-click to drill through
+`soft_baymax_neural` and `soft_baymax_cg` drop the tetrahedral Baymax (8,965
+vertices, 38,730 tetrahedra) from 0.2 m onto a penalty floor without friction
+and let the mouse cut, lift and hold it. The
+[neural soft optimizer](method.md#neural-soft-optimizer) steps the body of the
+first, with network weights that the example can train further before it
+runs; `SolverFEM` with conjugate gradients steps the body of the second, and
+nothing is trained there. The body, the cutter, the tools, the holds, the
+drawing and the panel are the same code for both
+([_soft_baymax.py](../src/newton_solver_fem/examples/_soft_baymax.py)), and
+the cutter builds the body whether or not a cut is ever made:
+
+```bash
+uv run --locked python -m newton_solver_fem.examples soft_baymax_neural
+uv run --locked python -m newton_solver_fem.examples soft_baymax_cg
+uv run --locked python -m newton_solver_fem.examples soft_baymax_neural --cutter_mode none
+```
+
+In both examples the uncut body lands on its feet, topples and comes to rest
+lying on the floor. Measured on `cuda:0` at the default budgets, one run of
+300 frames each: no vertex was faster than 0.1 m/s after frame
+150 in `soft_baymax_neural` and after frame 107 in
+`soft_baymax_cg`, and the centre of mass ended 0.002 mm and
+0.014 mm beside where it started. The neural soft optimizer leaves the
+lowest vertex 0.23 mm under the floor; `SolverFEM` at its default
+budget lets the body sink 32.3 mm into the penalty floor.
+[test_example_soft_baymax.py](../tests/test_example_soft_baymax.py) asserts
+for both examples that the body falls as backward Euler prescribes, comes to
+rest where it fell and is lifted by the mouse.
+
+### Cutting tools
+
+Both examples start with the cylinder tool; `--cutter_mode line` or
+`--cutter_mode sphere` starts with another. Left-click to drill through
 the body. Choose **Line**, left-drag and release for an incision; choose
 **Sphere** and hold the left button to carve along the initial viewing
 direction. Right-drag to lift material. Releasing creates a spring hold at a
@@ -58,82 +93,140 @@ marker; a grip that is being dragged then ends without one.
 **Reset body and cuts** restores the initial body. The connectivity debug view
 can display the separated material pieces and grip connections.
 
+`--cutter_mode none` leaves the cutting tools out: the left button stays
+with the camera, the panel offers no cutter, and the mouse only lifts, holds
+and releases. The body is built in the same way, without the fragments that
+are kept in reserve for cuts and without the prepared edits. After
+construction Warp's memory pool on `cuda:0` then holds 2.63 GiB in
+place of 3.55 GiB in `soft_baymax_neural` and 2.94 GiB in place
+of 3.89 GiB in `soft_baymax_cg` (one run each). The neural soft
+optimizer steps such a body to the same bits as a body whose tools are never
+used ([test_example_soft_baymax.py](../tests/test_example_soft_baymax.py)).
+
 Cuts retain the parent Tet4 affine fields with duplicated disconnected nodes,
 volume weights and sparse topology updates. Capacity and distortion checks can
 reject an operation, and an edit that would remove all material of the body is
-rejected with either solver (**Reset body and cuts** starts anew).
-**Self-collision is disabled by default** to avoid its
-additional simulation cost. Cutting, material holds, floor contact and the
-volume safeguard remain active; deformable surfaces and cut pieces can pass
-through each other in this mode. `--no-self-collision` selects it explicitly.
+rejected in both examples (**Reset body and cuts** starts anew).
+**Self-collision is disabled by default** in both, to avoid its additional
+simulation cost: deformable surfaces and cut pieces can then pass through
+each other, and `--no-self-collision` selects that explicitly.
+`--self-collision` enables the self-contact of the solver of the example,
+described in its section below.
 
 The sphere and the cylinder clip the fragments that their surface crosses on a
 work list of 256 entries, which doubles when a tool crosses more and is kept
 until **Reset body and cuts**; a fragment that lies wholly inside the tool is
 removed without an entry. Each entry takes 1.2 MiB of device memory: a sphere
-of 150 mm radius at the centre of the Baymax of the example leaves a list of
+of 150 mm radius at the centre of the Baymax leaves a list of
 4,096 entries, 4.7 GiB, one of 300 mm 2,048 entries, 2.3 GiB (one sphere on a
 fresh body each, `cuda:0`, with either solver; the device memory in use grew
-from 3.6 GiB to 8.0 GiB and to 5.6 GiB with the neural solver, and from
-3.9 GiB to 8.3 GiB and to 5.9 GiB with `SolverFEM`). A tool whose longer list
-the free memory of the device does not hold is rejected.
+from 3.6 GiB to 8.0 GiB and to 5.6 GiB with the neural soft optimizer, and
+from 3.9 GiB to 8.3 GiB and to 5.9 GiB with `SolverFEM`). A tool whose longer
+list the free memory of the device does not hold is rejected.
 
-Enable self-contact with:
+### Holds
+
+Right-drag the body to lift it. Releasing the button leaves a spring hold at
+a green marker; middle-click the marker or choose **Clear holds** to release
+it. Esc cancels the grab in progress. Up to 16 holds can be placed, and the
+panel shows how many there are. A middle-drag still moves the camera, and the
+other viewer controls handle camera movement and pause. The pick tool takes a
+middle click only without a modifier, and on X11 pyglet reports NumLock and
+CapsLock as modifiers of a mouse click: a click sent with either bit left the
+hold in place, so with one of them on use **Clear holds**. This was read in
+pyglet and sent to the tool, not tried in a window.
+
+A hold is a `MaterialHolds` grip: it joins a patch of the surface of 0.08 m
+radius by springs of 10,000 N/m in total to a target. Its request is the
+point that the pointer asks for, in the plane through the grabbed point that
+faces the camera; the green marker of a released hold is drawn there. Its
+target is the point that the springs pull towards; it follows the request at
+no more than 1 m/s. Its grip is where the patch is: the mean of the patch
+points, weighted by area, each less its offset from the grabbed point at the
+press. The patch keeps the shape it had when it was grabbed and does not
+turn. `SolverFEM` takes the springs and their dampers into its matrix and its
+forces. For the neural soft optimizer the energy of the springs is one more
+term of the potential, without the dampers. Grabbing and releasing write
+arrays that the recorded frame reads; the CUDA graph is not recorded again. A
+body that hangs from one hold has its grip m g / k = 7.4 mm below the marker:
+[test_example_soft_baymax.py](../tests/test_example_soft_baymax.py) lifts the
+body by 0.15 m and finds the grip 150 frames later within 0.2 mm of that
+point in `soft_baymax_cg` and, on a body that still swings, within 2.5 mm in
+`soft_baymax_neural`.
+
+`--test` checks the state at the end of a run of either example: it is finite
+and no fragment is inverted. `soft_baymax_neural` also asks that no particle
+is farther than 5 m from the origin and that no surface pair was dropped from
+a full contact row, and `soft_baymax_cg --self-collision` that no
+self-contact was left unresolved.
+
+### Cutting benchmark
+
+`tests/benchmark_cut.py` runs three line strokes on the body of
+`soft_baymax_cg`, and with `--solver neural` on that of `soft_baymax_neural`,
+whose residual it reports in place of the matrix of `SolverFEM`.
+For either `--cuts_at_start` applies the three strokes before the first
+frame, on the undeformed body, `--interpenetration` adds to every sample
+how far the surface has passed through the body, and `--self_collision` runs
+the example with `--self-collision`; for the neural soft optimizer every
+sample then holds the tracked pairs, the fullest rows, the dropped pairs and
+the overflow count of the pair list of its self-contact.
+
+## Soft Baymax with the neural soft optimizer
+
+`soft_baymax_neural` steps the body with `SolverNeuralSoftOptimizer`. It
+evaluates its network with Warp kernels and needs nothing beyond the packages
+of the other examples:
 
 ```bash
-uv run --locked python -m newton_solver_fem.examples linear_fem_baymax_cut --self-collision
+uv sync --locked --extra examples
+./run.sh soft_baymax_neural
+./run.sh soft_baymax_neural --self-collision
+./run.sh soft_baymax_neural --train-steps 2000 --save-weights trained.npz
 ```
 
-When enabled, self-contact includes connected flaps and detached pieces,
-with vertex/triangle and edge/edge checks on the actual cut boundary. A mass-weighted
-contact correction follows the FEM solve, and a displacement guard runs after the
-volume update. `--contact_thickness` sets the desired
-surface separation (default 0.0005 m); `--piece_contact_stiffness` controls both
-self-contact and piece-contact response when `--self-collision` is enabled.
-Setting that stiffness to zero disables the response and displacement guard.
+`--substeps` and `--solver_iterations` default to two substeps of five
+network iterations per 1/60 s frame. `--weights` names the network weights
+and defaults to the bundled file; [training them further](#training-the-weights-further)
+is described below. `--ground_stiffness` is the floor penalty and
+`--linear_damping` the mass damping coefficient c, which scales the potential
+by exp(-c h) over a step h. Every accepted cut builds the solver anew and
+records its frame again, as [the method](method.md#cutting-example)
+describes.
 
-Try a Line incision, lift one side with a hold, then release it against the body
-or another cut piece. The conservative guard can slow or stop a blocked step;
-it is not a general repair of already intersecting geometry or a converged
-frictional contact solver. See [the method](method.md) for its scope.
+On a CUDA device for which Warp compiles sm_80 or newer, weights of width 96
+and depth 1, as bundled, run as tensor-core kernels in FP16. Warp compiles
+them with its other kernels at the first run and keeps them in its kernel
+cache. Other weights, older CUDA devices and the CPU run the network as FP32
+Warp kernels, and so does a device on which the native code of the
+tensor-core kernels does not build or load: the solver then gives a
+`RuntimeWarning` with Warp's message. `SolverNeuralSoftOptimizer` takes
+`network="float32"` or `network="tensor_core"` to ask for one of the two,
+the latter raising where it cannot run, and its attribute `network` names
+the kernels in use. On a machine with several CUDA devices Warp, where it
+emits PTX, compiles for the oldest of them that is sm_75 or newer, so beside
+an sm_75 card a newer one runs the FP32 kernels unless
+`wp.config.ptx_target_arch` is set to 80 or more before the first kernel is
+compiled; this is read from Warp 1.20.0 and was not run. The tensor-core
+kernels were run on one device, an NVIDIA GB10 (sm_121).
 
-The opt-in full-resolution regression slices the bundled Baymax, replays the
-captured simulation through contact, and checks that a common tangential impulse
-can still move the cut body:
+On CUDA one frame of physics is one CUDA graph. With `--device cpu` the
+solver steps eagerly through the FP32 kernels and is far from interactive:
+1.1 s per frame at the default budget on the CPU of the GB10
+(five frames of the falling body after the first, 1.08 to 1.09 s each, while other jobs ran on the machine).
 
-```bash
-NEWTON_TEST_FULL_RESOLUTION=1 NEWTON_TEST_DEVICE=cuda:0 uv run --locked python -m unittest discover \
-  -s tests -p test_cut_contact_full_resolution.py -v
-```
+The scripted strokes of `tools/video_scenarios.py` are timed on the body that
+`SolverFEM` moves. The last of them, the plane z = 0.22 m at frame 255, meets
+only the top of the body of the neural soft optimizer, which was at 0.222 to
+0.229 m in the 12 runs in which it was read. A stroke that passes above the
+body stops that script: the last one was accepted in all 22 runs with the
+solver as [the method](method.md#cutting-example) measures it, and passed
+above the body in 2 of 17 runs before the last iteration of a step treated
+the small fragments of a cut.
 
-`--solver neural` steps the cut body with the
-[neural soft optimizer](#neural-soft-optimizer) in place of `SolverFEM`; the
-cutter, the tools, the holds and the drawing stay the same:
+### Holds of the neural soft optimizer
 
-```bash
-uv run --locked python -m newton_solver_fem.examples linear_fem_baymax_cut --solver neural
-```
-
-`--substeps` and `--solver_iterations` then default to two substeps of five
-network iterations per frame; with `--solver cg`, the default, they are four
-substeps of up to 30 CG iterations. `--weights` names the network weights and
-defaults to the bundled file. `--ground_stiffness` is the floor penalty of
-either solver, `--linear_damping` the mass damping of either, and a hold pulls
-with the same springs; `--material_damping` belongs to `SolverFEM` and has no
-effect on the neural solver. Without `--self-collision` cut surfaces pass
-through each other with either solver. Every accepted cut builds the neural
-solver anew and records its frame again, as
-[the method](method.md#cutting-example) describes. The scripted strokes of
-`tools/video_scenarios.py` are timed on the body that `SolverFEM` moves. The
-last of them, the plane z = 0.22 m at frame 255, meets only the top of the
-body of the neural solver, which was at 0.222 to 0.229 m in the 12 runs in
-which it was read. A stroke that passes above the body stops that script: the
-last one was accepted in all 22 runs with the solver as
-[the method](method.md#cutting-example) measures it, and passed above the body
-in 2 of 17 runs before the last iteration of a step treated the small
-fragments of a cut.
-
-A hold of the neural solver pulls with a limited force: the weight of the
+A hold pulls with a limited force: the weight of the
 uncut body plus the force that accelerates it at 9.81 m/s^2, 147 N in the
 default scene. In every substep its target is drawn back to within 14.7 mm of
 the grip, the limit over the 10,000 N/m of the springs, at the positions that
@@ -150,10 +243,10 @@ than 0.5, fails in such a run. On the CPU, in one run of a shorter request
 (one second under the floor, 40 frames after the release), the body recovered
 to det F 0.69. Without the limit that
 request pushed the body up to 116 mm through the floor and threw it 23 m up in
-one run of two. The holds of `SolverFEM`, whose springs are in its matrix,
-keep no limit.
+one run of two. The holds of `soft_baymax_cg`, whose springs are in the
+matrix of `SolverFEM`, keep no limit.
 
-While a hold exists the neural solver balances the momentum of no piece, and
+While a hold exists the solver balances the momentum of no piece, and
 the example balances that of every piece that no hold grips, so that such a
 piece keeps its own momentum along the floor. Measured in eight runs: a hold
 that dragged the body 0.1 m in two seconds left the two arms that had been cut
@@ -163,11 +256,12 @@ body by 84 to 90 mm. A piece that is held is not balanced, and with
 (see the [limits](method.md#limits)): in four runs of that drag with
 `--self-collision` the arms moved 7 to 27 mm.
 
-With `--self-collision` the neural solver keeps the cut body apart from
-itself:
+### Self-contact of the neural soft optimizer
+
+With `--self-collision` the solver keeps the cut body apart from itself:
 
 ```bash
-uv run --locked python -m newton_solver_fem.examples linear_fem_baymax_cut --solver neural --self-collision
+uv run --locked python -m newton_solver_fem.examples soft_baymax_neural --self-collision
 ```
 
 Its self-contact acts on a contact surface that lies 0.75 mm, half the contact
@@ -195,29 +289,146 @@ hold on the upper half of a sliced Baymax the lower half slid 0.19 m in two
 seconds while the held half rested on it, and crept 16 to 29 mm in two
 seconds once the held half was lifted off.
 
-`--contact_thickness` and `--piece_contact_stiffness` belong to the
-self-contact of `SolverFEM` and have no effect here. Every accepted cut builds
-the contact surface anew beside the solver: a cut takes 0.16 to 0.22 s,
-against 0.04 to 0.08 s without self-contact (9 and 12 cuts of the cutting
-benchmark on `cuda:0`, while one or two other processes used the device). The
-panel reports pairs that the detector
+Every accepted cut builds the contact surface anew beside the solver: a cut
+takes 0.16 to 0.22 s, against 0.04 to 0.08 s without self-contact (9 and 12
+cuts of the cutting benchmark on `cuda:0`, while one or two other processes
+used the device). The panel reports pairs that the detector
 dropped from full rows, where the surface is then not guarded, and
-`test_final` fails on them, as it does when a particle of the body is farther
-than 5 m from the origin; with the rows of the example none were dropped in
+`--test` fails on them; with the rows of the example none were dropped in
 ten runs of the scripted strokes. The pieces lie beside each other with
 `--self-collision`, and the strokes of `tools/video_scenarios.py` meet them
 differently from run to run: in twelve runs the last stroke was accepted in 6
 and passed above the body in 5, and in 1 the cutter refused the fifth and the
 sixth stroke for want of node copies (`--node_copies`).
 
-`tests/benchmark_cut.py --solver neural` runs the benchmark strokes with the
-neural solver and reports its residual in place of the matrix of `SolverFEM`.
-For either solver `--cuts_at_start` applies the three strokes before the first
-frame, on the undeformed body, `--interpenetration` adds to every sample
-how far the surface has passed through the body, and `--self_collision` runs
-the example with `--self-collision`; for the neural solver every sample then
-holds the tracked pairs, the fullest rows, the dropped pairs and the overflow
-count of the pair list of its self-contact.
+### Training the weights further
+
+`--train-steps N` trains the weights of `--weights` further for N steps
+before the body runs, and before the window opens; the body then steps with
+the result. `--save-weights FILE` writes the weights that step the body, in
+the format that `--weights` reads; without `--train-steps` those are the
+weights that were loaded. The default, `--train-steps 0`, trains nothing and
+builds no trainer:
+
+```bash
+./run.sh soft_baymax_neural --train-steps 2000 --save-weights trained.npz
+./run.sh soft_baymax_neural --weights trained.npz
+```
+
+The training is the self-supervised one of `Trainer`
+([the method](method.md#training)): it needs no data and no reference solver.
+Its pool holds twelve episodes of the Baymax of the example, all with
+self-contact, with the material, the damping, the gravity, the floor and the
+substep of the options of the run. An episode starts up to 0.5 m above the
+floor in a random pose, half of them turned about the vertical only, moving
+at up to 4 m/s downwards and 3 m/s sideways and turning at up to 10 rad/s;
+three in ten start stretched and bent, and every fifth has a spring that
+pulls at a patch of the surface. Each time step of an episode takes
+`--solver_iterations` network iterations. The schedule is the end of a run:
+every horizon from the first step, the contact stiffness in full, and a
+learning rate that falls from 3e-5 to 1e-7 along half a cosine over the N
+steps. A weights file holds the network alone, so the optimizer starts
+without the moments of the run that made the file. The same options on the
+same device give the same weights bit for bit: two processes on `cuda:0`
+wrote the same bytes after 200 steps. While it trains the trainer holds
+1.8 GiB of Warp's memory pool on `cuda:0`, and nothing of it once the
+weights are returned, before the body is built.
+
+Five console lines report the progress: the step, the steps per second, the
+seconds left and the convergence figure of the trainer, the running mean of
+log10 of the residual at the end of a time step over that at its start,
+which is `nan` until the first time step of an episode has ended. A
+negative number of steps, a weights file that cannot be read and a folder of
+`--save-weights` that does not exist are refused before any training, and so
+is `--ground_stiffness 0`: the trainer has no episode on a floor without
+stiffness.
+
+Measured on an NVIDIA GB10 (`cuda:0`) with the default options, one training
+run per N from the bundled weights, while other jobs used the same GPU. The
+training took 21 s, 95 s and 886 s of the process for 200, 2,000 and 20,000
+steps, at 23 to 27 steps per second. The uncut body was then dropped from
+0.2 m and run for 3,000 frames. The residual is that of the last step of a
+frame; within one run it scatters by about 3 % from frame to frame at rest.
+A damped free fall reaches the floor in frame 14.
+
+| Training steps | Residual at frames 300 / 1,000 / 3,000 [1e-5 N] | The same with `--self-collision` | Lowest vertex within 1 mm of the floor | Last frame with a vertex above 0.1 m/s, without / with self-contact |
+|---:|---:|---:|---:|---:|
+| 0 (bundled) | 1.21 / 1.16 / 1.16 | 1.15 / 1.15 / 1.15 | frame 15 | 150 / 91 |
+| 200 | 1.14 / 1.15 / 1.16 | 1.13 / 1.07 / 1.10 | frame 15 | 142 / 88 |
+| 2,000 | 1.11 / 1.15 / 1.15 | 1.11 / 1.11 / 1.11 | frame 14 | 140 / 87 |
+| 20,000 | 0.96 / 0.96 / 0.96 | 0.96 / 0.98 / 0.99 | frame 15 | 136 / 87 |
+
+After 200 and after 2,000 steps the uncut body behaves as with the bundled
+weights: the residual at rest is within 8 % of theirs, and the body comes to
+rest 3 to 10 frames sooner. After 20,000 steps the residual at rest is 17 to
+21 % lower without self-contact and 14 to 17 % lower with it, and the body
+comes to rest 14 and 4 frames sooner. The final check of `--test` after 360
+frames passes for all four, with and without `--self-collision`.
+
+After a cut the measurements do not tell the four apart. The pieces of a cut
+Baymax move for a time that changes widely from cut to cut with any weights.
+One horizontal cut at each of five heights of the body at rest, 300 frames
+each, left a vertex above 0.1 m/s for 300 (still moving), 300, 244, 53 and
+300 frames with the bundled weights, for 108, 40, 136, 300 and 65 frames
+after 200 steps, for 277, 224, 91, 94 and 300 after 2,000 and for 300, 43,
+82, 240 and 109 after 20,000. The six strokes of the demonstration clip all
+cut the body with the bundled weights; with each of the three trained files
+the pieces lay elsewhere by the sixth stroke, which then met no material. The
+convergence figure of the console lines does not order the runs either: it
+was -0.87, -0.83 and -0.93 at the end of the three runs and between -0.77
+and -1.00 along them, and in the first steps of a run, when every episode is
+at its start, it is higher (-0.62 after 40 steps).
+
+Use `--train-steps` to continue given weights on this body with the options
+of the run, in minutes. Use
+[the training tool](#training-the-neural-soft-optimizer) for weights from
+random initial values, for other meshes or ranges of materials, and for long
+runs: it draws from a pool of several meshes, ramps the contact stiffness and
+unlocks the horizons over the run, writes checkpoints and resumes from them.
+
+## Soft Baymax with SolverFEM
+
+`soft_baymax_cg` steps the body with `SolverFEM`: one linearised step of
+backward Euler per substep, solved by preconditioned conjugate gradients.
+The solver has no weights, so the example has no `--weights`, no
+`--train-steps` and no `--save-weights`:
+
+```bash
+./run.sh soft_baymax_cg
+./run.sh soft_baymax_cg --self-collision
+```
+
+`--substeps` and `--solver_iterations` default to four substeps of up to 30
+CG iterations per 1/60 s frame. `--ground_stiffness` is the floor penalty and
+`--linear_damping` the mass damping coefficient c, by which `SolverFEM`
+scales the velocity by 1 - c h over a step h; `--material_damping` is the
+viscous damping of the material. After an accepted cut the matrix entries of
+the changed elements are updated in place; `--no-streaming_topology` rebuilds
+the sparse matrix for comparison. With `--device cpu` a frame takes
+0.15 s at the default budget on the CPU of the GB10 (20 frames of the falling body after the first, 0.146 to 0.201 s each, while other jobs ran on the machine).
+
+With `--self-collision` the self-contact includes connected flaps and
+detached pieces, with vertex/triangle and edge/edge checks on the actual cut
+boundary. A mass-weighted contact correction follows the FEM solve, and a
+displacement guard runs after the volume update. `--contact_thickness` sets
+the desired surface separation (default 0.0005 m); `--piece_contact_stiffness`
+controls both self-contact and piece-contact response. Setting that stiffness
+to zero disables the response and displacement guard.
+
+Try a Line incision, lift one side with a hold, then release it against the body
+or another cut piece. The conservative guard can slow or stop a blocked step;
+it is not a general repair of already intersecting geometry or a converged
+frictional contact solver. See [the method](method.md) for its scope.
+
+The opt-in full-resolution regression slices the bundled Baymax of
+`soft_baymax_cg --self-collision`, replays the
+captured simulation through contact, and checks that a common tangential impulse
+can still move the cut body:
+
+```bash
+NEWTON_TEST_FULL_RESOLUTION=1 NEWTON_TEST_DEVICE=cuda:0 uv run --locked python -m unittest discover \
+  -s tests -p test_cut_contact_full_resolution.py -v
+```
 
 ## Differentiable bear
 
@@ -240,273 +451,11 @@ to the documented fixed-matrix contract; it does not include topology creation.
 The [validation guide](validation.md) separates forward simulation, training,
 rendering and historical timing results.
 
-## Neural soft optimizer
-
-`neural_soft_optimizer` drops the uncut Baymax from 0.2 m onto a penalty floor
-without friction. By default the neural soft optimizer steps it and keeps its
-surface from passing through itself. `--solver cg` steps the same mesh, masses,
-material and penalty floor with `SolverFEM`, the reference solver, which has no
-self-contact in this example; with it the body lands on its feet, topples and
-comes to rest lying on the floor. Whether the neural solver brings the body to
-the same rest depends on the weights and the budget, and `--test`, described
-below, is the check. Both solvers get the same damping coefficient c; over a
-step h `SolverFEM` scales the velocity by 1 - c h and the potential of the
-neural solver by exp(-c h).
-
-The neural solver evaluates its network with Warp kernels and needs nothing
-beyond the packages of the other examples:
-
-```bash
-uv sync --locked --extra examples
-./run.sh neural_soft_optimizer
-./run.sh neural_soft_optimizer --solver cg
-```
-
-On a CUDA device for which Warp compiles sm_80 or newer, weights of width 96
-and depth 1, as bundled, run as tensor-core kernels in FP16. Warp compiles
-them with its other kernels at the first run and keeps them in its kernel
-cache. Other weights, older CUDA devices and the CPU run the network as FP32
-Warp kernels, and so does a device on which the native code of the
-tensor-core kernels does not build or load: the solver then gives a
-`RuntimeWarning` with Warp's message. `SolverNeuralSoftOptimizer` takes
-`network="float32"` or `network="tensor_core"` to ask for one of the two,
-the latter raising where it cannot run, and its attribute `network` names
-the kernels in use. On a machine with several CUDA devices Warp, where it
-emits PTX, compiles for the oldest of them that is sm_75 or newer, so beside
-an sm_75 card a newer one runs the FP32 kernels unless
-`wp.config.ptx_target_arch` is set to 80 or more before the first kernel is
-compiled; this is read from Warp 1.20.0 and was not run. The tensor-core
-kernels were run on one device, an NVIDIA GB10 (sm_121).
-The Docker image is built as for the other examples; the neural solver needs
-no package of its own.
-
-`--substeps` sets the substeps per 1/60 s frame and `--iterations` the network
-iterations per substep, or with `--solver cg` the cap of CG iterations; zero
-selects the default of the solver. `--self-collision` is the default of the
-neural solver; `--no-self-collision` lets the surface pass through itself, and
-tetrahedra are still kept from inverting. `--solver cg` has no self-contact and
-ignores the option and `--weights`, which loads another file written by
-`save_weights` for the neural solver. `--young_modulus`, `--density`,
-`--linear_damping`, `--drop_height`, `--gravity` and `--ground_stiffness` are
-those of the cutting example.
-
-Right-drag the body to lift it, with either solver. Releasing the button leaves
-a spring hold at a green marker; middle-click the marker or choose **Clear
-holds** to release it. Esc cancels the grab in progress. Up to 16 holds can be
-placed, and the panel shows how many there are. A hold that the body overloads
-lets go by itself, as described below, and the panel counts those holds. A
-middle-drag still moves the
-camera, and the other viewer controls handle camera movement and pause. The
-pick tool takes a middle click only without a modifier, and on X11 pyglet
-reports NumLock and CapsLock as modifiers of a mouse click: a click sent with
-either bit left the hold in place, so with one of them on use **Clear holds**.
-This was read in pyglet and sent to the tool, not tried in a window.
-
-The holds are the `MaterialHolds` of the cutting example. A hold joins a patch
-of the surface, here of 0.03 m radius, by springs of 10,000 N/m in total to a
-target. Three points describe a hold. Its request is the point that the
-pointer asks for, in the plane through the grabbed point that faces the
-camera; the green marker of a released hold is drawn there. Its target is the
-point that the springs pull towards; it follows the request at no more than
-0.5 m/s. Its grip is where the patch is: the mean of the patch points,
-weighted by area, each less its offset from the grabbed point at the press.
-The springs pull with 10,000 N/m times the distance from the grip to the
-target. The patch keeps the shape it had when it
-was grabbed and does not turn. `SolverFEM` takes the springs and their dampers
-into its matrix and its forces. For the neural solver the energy of the springs
-is one more term of the potential, without the dampers. While a hold exists the
-example switches the momentum balance of the neural solver off, because the
-balance would cancel the pull of a hold along the floor. Grabbing and releasing
-write arrays that the recorded frame reads; the CUDA graph is not recorded
-again. A body that hangs at rest from one hold has its grip m g / k = 7.4 mm
-below the marker.
-
-Below, det F is the determinant of the deformation gradient of a tetrahedron,
-its volume divided by its rest volume: 1 in the rest shape, 0 for a flat
-tetrahedron and negative for an inverted one. The body lying at rest has a
-smallest det F of 0.65 to 0.69, depending on how it came to lie.
-
-Five settings limit what a request does that the body cannot follow. They come
-from runs at the default budgets in which the head, an arm, a foot or the belly
-of the body was grabbed, and they leave the cases listed after them:
-
-- In every substep the target is drawn back to within 14.7 mm of the grip, at
-  the positions that the substep starts from. There the springs of a hold pull
-  with at most 147 N in the default scene, the weight of the body plus the
-  force that accelerates it at 9.81 m/s^2. The step then moves the body, so
-  the bound does not hold at the end of a frame: up to 203 N, 1.4 times the
-  limit, were measured there with the neural solver and 0.6 times the limit
-  with `SolverFEM`. Without this limit a request 0.6 m below the floor sent
-  the body of the neural solver off at 45 to 51 m/s.
-- A hold lets go when the body has drawn its target more than 0.05 m away from
-  its request, or, while the target is on its way there, more than 0.05 m
-  back from where it had come to: a grab in progress ends, a released hold
-  disappears with its marker, and the panel counts the holds that let go. The
-  example checks this after every frame. The limit above makes
-  the target follow a body that the hold cannot keep, and this rule ends that.
-  A hold pressed on a foot of the falling body is such a case with the neural
-  solver. Without the rule the body left with the target in three of four
-  runs, more than 2 m from the marker within five seconds, and in all four a
-  tetrahedron was below det F 0.1 in 93 to 98 % of the frames of the hold.
-  With it the hold let go after 19 or 20 frames, a tetrahedron was below 0.1
-  in 15 to 18 frames, and the body came to rest on the floor with det F 0.65.
-  A released hold cannot be removed during a grab; it lets go when that grab
-  has ended.
-- The request of a grab goes down by no more than the height of the lowest
-  vertex of the body above the floor at the moment of the grab, and the marker
-  of a hold that is released lower is drawn where the request was kept. A body
-  that lies on the floor when it is grabbed is therefore dragged along it and
-  cannot be pressed into it. With the force limit alone such a press left
-  tetrahedra of the neural solver almost flat, det F between 1e-5 and 3e-4,
-  and inverted tetrahedra of `SolverFEM` for as long as it lasted. The height
-  is taken once, at the grab, so a body that was grabbed in the air can be
-  lowered by it also after it has stretched, turned or landed under the hold.
-  Held by the belly from its first frame, the body of the neural solver hung
-  with its feet on the floor; the request then went down the 0.2 m of the
-  grab, and the body was pressed onto its legs with det F down to 0.06.
-- The patch has a radius of 0.03 m, against 0.08 m in the cutting example. With
-  0.08 m, lifting the lying body by the head by 0.3 m inverted tetrahedra of
-  `SolverFEM`, and they stayed inverted while the body hung at rest; with
-  0.04 m they still inverted for 14 frames when the request then jumped 0.3 m
-  sideways. With 0.03 m the smallest det F of that lift and jump, in three
-  directions, was 0.20 with `SolverFEM` and 0.09 with the neural solver, and
-  0.35 with the body hanging at rest. The targets of these runs followed at
-  1 m/s.
-- The target follows the pointer at no more than 0.5 m/s, against 1 m/s in the
-  cutting example. At 1 m/s a drag of the lying head by 0.125 m along the
-  floor inverted tetrahedra of `SolverFEM` for up to 7 frames in three of four
-  directions; at 0.5 m/s the smallest det F of those four drags was 0.30.
-
-With these settings no measured run of the neural solver inverted a
-tetrahedron, but they do not make every grab harmless:
-
-- The patch of a hold does not turn, so a body that turns under its hold
-  twists the material at the grip. The lying body, dragged 2 m by the head
-  along its own axis and away from its feet, turned 2 degrees and kept det F
-  at 0.68 with both solvers. Dragged 2 m across its axis it turned to trail
-  behind its head, by up to 75 degrees with the neural solver and 77 with
-  `SolverFEM`. At 60 degrees the smallest det F was 0.11 to 0.12 with either
-  solver. From 67 to 69 degrees on, after 1 to 1.25 m of the drag, the
-  neural solver had a tetrahedron below 0.03, below 0.1 in 177 of the 270
-  frames and never inverted, and `SolverFEM` had an inverted one, in 124 of
-  the 270 frames with det F down to -0.37. A mouse drag of the head 2 m to
-  the right of the default camera is such a drag: a tetrahedron was
-  below 0.1 in 212 of 270 frames with the neural solver and inverted in 183
-  with `SolverFEM`, with det F down to -0.83, and one second after the
-  release both solvers were back at 0.69. With the pointer kept at the end of
-  that drag, the twisted body of the neural solver went on after the target
-  had arrived and drew it along, and the hold let go 0.6 to 1.1 s after the
-  arrival; without the rule by which a hold lets go, the body was still flat
-  and moving ten seconds after it, the target 0.27 to 0.32 m from the
-  request. `SolverFEM`
-  kept the hold and its inverted tetrahedra, with det F -0.63 three seconds
-  after the arrival. A body that is grabbed upright and
-  comes to lie has turned a quarter turn under its hold: lowered to the floor
-  by a hold on its arm, the body of the neural solver had a tetrahedron below
-  0.1 in 96 of 120 frames, at a quarter of the force limit.
-- An arm of the falling body carries it with the neural solver: the hold
-  stayed, with a tetrahedron below 0.1 in 18 to 36 of the frames in which the
-  body swung. After that hold was released, the falling body had a
-  tetrahedron below 0.1 in 107 of the next 120 frames. A foot does not carry
-  the body: the hold lets go as described above.
-- `SolverFEM` has no guard against inversion, and its hold forces stayed
-  below the limit, so no hold of it let go. It inverted tetrahedra in the
-  drags across the body above; under a hold on a foot of the falling body, in
-  285 of 300 frames and still at rest, with det F -0.25; under a hold on an
-  arm, in 18 of 300 frames; and after that hold was released, in 107 of the
-  next 120 frames, when no hold existed.
-- A second hold pushed 0.6 m through the lying body past another one squeezes
-  it between the two. `SolverFEM` inverted tetrahedra in 107 of the 120 frames
-  of the push, with det F down to -0.52, and they stayed inverted until a hold
-  was released. The neural solver kept every tetrahedron positive but almost
-  flat, with a smallest det F of 3e-5 and a tetrahedron below 0.1 in 108 of
-  the 120 frames; the pushed body drew the target of the first hold along,
-  that hold let go when the button went up, and 6 frames later no tetrahedron
-  was below 0.1.
-
-On CUDA one frame of physics is one CUDA graph, with either kind of kernels.
-With `--device cpu` the neural solver steps eagerly through the FP32 kernels
-and is far from interactive: 1.15 s per frame at the default budget on the
-CPU of the GB10 (median of the first 8 frames with Warp 1.20.0, at a load
-average of 8 on its 20 cores).
-
-The panel names the solver, whether the neural solver runs with self-contact,
-and the budget, and shows the live physics time per frame: the wall time from
-the launch of the frame's graph to the end of a device synchronisation,
-averaged over the last 60 frames. The device is synchronised before the timer
-starts, so rendering is not part of it, and it is not the playback rate of a
-recording.
-
-For both solvers the panel also shows the residual of the frame's last substep:
-the root mean square over the free vertices of the gradient of the incremental
-potential [N] at the state the substep ended in. It is read four times per
-second, outside the timed step. The neural solver reports it with its
-self-contact penalty. For `--solver cg` the example evaluates the same
-potential, without self-contact, between the states before and after the
-substep. The two damping factors differ; with that, the tolerance of CG and
-rounding, about 1e-4 N remain in free fall at the default four substeps. For
-both solvers the potential includes the energy of the springs of the holds,
-with their targets where the last substep left them; the dampers that the
-holds have with `SolverFEM` are not part of it. For
-the neural solver the panel also shows the number of surface pairs that were
-dropped because a contact row was full, and the number of detections whose
-pairs did not fit the detector's pair list. Such a detection drops no pair and
-only slows the contact kernels; `--test` prints the number and does not fail
-on it.
-
-`--test` is the acceptance check of a solver, a budget or new weights. At the
-end of the run it asks for a finite state, no inverted tetrahedron, a centre of
-mass that is within 0.01 m horizontally of where it started and, for the neural
-solver, no dropped surface pair; these apply with any arguments. The floor has no
-friction and gravity is vertical, so no force moves the centre of mass
-sideways: with `--solver cg` it is 0.05 mm from its start after 180 frames. The
-neural solver meets the bound through its `balance_momentum` option, which the
-example switches on: with it the centre stays within 0.1 mm over six seconds
-at every budget tried, without it the same budgets drifted 2 to 96 mm. The
-check also asks that the body of the default scene lies at rest: no vertex
-faster than 0.1 m/s after any of the last 60 frames, the lowest vertex within
-2 mm of the floor and the lying body between 0.295 m and 0.326 m high.
-
-The run must therefore last until the body has lain still for 60 frames, and
-how long that takes depends on the solver, the mode and the budget. The table
-gives the smallest `--num-frames` with which `--viewer null --test` exited
-with status 0 on CUDA with the bundled weights; with one frame less it exited
-with status 1. Judged by the same conditions after every frame, each of these
-runs also passed at every later frame up to 600, and up to 300 with
-`--solver cg`. The last column is the range of the first passing frame over
-six runs of 420 frames: the example as it is and five runs that differ from
-it by one FP32 unit in one coordinate of one vertex, changed after frame 9 or
-after frame 37.
-
-| Arguments | Smallest passing `--num-frames` | In six runs |
-| --- | --- | --- |
-| `--solver cg` | 167 | not measured |
-| none (2 substeps of 5 iterations) | 151 | 151 |
-| `--substeps 1 --iterations 10` | 171 | 171 to 172 |
-| `--substeps 4 --iterations 5` | 156 | 156 |
-| `--substeps 2 --iterations 10` | 152 | 152 |
-| `--substeps 1 --iterations 5` | 202 | 202 to 210 |
-| `--no-self-collision` | 211 | 211 to 215 |
-| `--no-self-collision --substeps 1 --iterations 10` | 220 | 220 to 221 |
-| `--no-self-collision --substeps 1 --iterations 5` | 313 | 312 to 313 |
-
-A run of 180 frames is long enough for the first five rows and too short for
-the last four: `--substeps 1 --iterations 5 --num-frames 180 --test` exits
-with status 1 and reports a vertex at 0.370 m/s in the last 60 frames, while
-the fastest vertex after frame 180 itself moves at 0.017 m/s. After a change
-of `--substeps`, `--iterations`, the mode or the weights, give `--num-frames`
-a larger value; without the option this example runs 600 frames. More frames
-do not help where the body does not come to rest. With
-`--no-self-collision --substeps 4` the check passed from 168 frames on the
-command line and from frame 168 or 169 in five of the six runs; in the sixth
-a vertex still moved at 0.12 m/s in the last 60 of its 420 frames.
-[The method](method.md#predictor-and-network) names the budgets at which runs
-of 900 frames did not come to rest.
-
 ## Training the neural soft optimizer
 
 `tools/train_neural_soft_optimizer.py` trains the network weights that
-`neural_soft_optimizer` loads. Training is self-supervised: it needs no data
+`soft_baymax_neural` loads, from random initial values; the example itself
+[trains given weights further](#training-the-weights-further). Training is self-supervised: it needs no data
 set and no reference solver, only the bundled meshes. It runs in Warp kernels
 and needs no torch. Install the extra `examples`, for USD loading; a CUDA
 device is needed for a practical rate:
@@ -523,7 +472,7 @@ uv run --locked python tools/train_neural_soft_optimizer.py \
 | `--checkpoint` | required | Resume file (`.npz`) that holds the whole run. If it exists, the run continues from it. |
 | `--steps` | 500000 | Training steps of the whole schedule. One more horizon is unlocked every 1 % of them and the stiffness ramp covers the first 20 %. |
 | `--budgets` | 10 20 30 | Network iterations per time step; every episode draws one of them. |
-| `--scenes` | `broad` | Ranges of material, loads and start state. `broad` is the distribution of `SceneDistribution`; `baymax` narrows it around the Baymax example. |
+| `--scenes` | `broad` | Ranges of material, loads and start state. `broad` is the distribution of `SceneDistribution`; `baymax` narrows it around the Baymax examples. |
 | `--seed` | 20261210 | Seed of the random blocks, the initial weights and every draw. |
 | `--width` | 96 | Channels of the network, a positive multiple of 8. |
 | `--depth` | 1 | Graph blocks of the network. |
@@ -610,16 +559,16 @@ To make a weights file the example's bundled asset, try it first and then
 copy it over the asset:
 
 ```bash
-uv run --locked python -m newton_solver_fem.examples neural_soft_optimizer \
+uv run --locked python -m newton_solver_fem.examples soft_baymax_neural \
   --weights weights.npz --viewer null --num-frames 360 --test
 cp weights.npz src/newton_solver_fem/examples/assets/neural_soft_optimizer.npz
 NEWTON_TEST_DEVICE=cuda:0 uv run --locked python -m unittest \
-  tests.test_example_neural_soft_optimizer -v
+  tests.test_example_soft_baymax -v
 ```
 
-`--test` checks that the body comes to rest as described under
-[Neural soft optimizer](#neural-soft-optimizer); the example's tests also
-compare its free fall with backward Euler. Record in
+`--test` checks the state at the end of the run as described under
+[Soft Baymax](#holds); the example's tests check that the body comes to
+rest where it fell and compare its free fall with backward Euler. Record in
 `src/newton_solver_fem/examples/assets/README.md` what the bundled weights
 were trained with.
 

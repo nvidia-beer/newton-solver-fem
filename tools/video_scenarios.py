@@ -10,12 +10,13 @@ _CUT_STROKES = {
     210: (0, 0.0, (-1.0, -0.05), (1.0, 1.0)),
     255: (2, 0.22, (-1.0, -1.0), (1.0, 1.0)),
 }
+_SOFT_BAYMAX = ("soft_baymax_cg", "soft_baymax_neural")
 
 
 def configure(name, example):
     if name == "linear_fem":
         example.viewer.set_camera(pos=(4.2, 0.0, 2.2), pitch=-15.0, yaw=180.0)
-    elif name == "linear_fem_baymax_cut":
+    elif name in _SOFT_BAYMAX:
         example.viewer.set_camera(pos=(0.0, -1.6, 0.7), pitch=-13.0, yaw=90.0)
     elif name == "diffsim_bear":
         example.viewer.set_camera(pos=(13.0, -10.0, 8.0), pitch=-17.0, yaw=142.5)
@@ -31,7 +32,7 @@ def finite_incision(axis, coordinate, lower, upper):
 
 
 def before_frame(name, example, frame):
-    if name != "linear_fem_baymax_cut":
+    if name not in _SOFT_BAYMAX:
         return
     if frame in _CUT_STROKES:
         if not example.cut(finite_incision(*_CUT_STROKES[frame])):
@@ -52,7 +53,7 @@ def before_frame(name, example, frame):
 
 
 def frame_label(name, example):
-    if name == "linear_fem_baymax_cut":
+    if name in _SOFT_BAYMAX:
         debug = example.connection_debug.connections
         if debug.enabled:
             return f"Debug view | {debug.component_count} material pieces | skin hidden"
@@ -62,10 +63,6 @@ def frame_label(name, example):
         if losses:
             return f"Live inference after Adam | objective: {losses[0]:.2f} to {losses[-1]:.2f}"
         return "Live controller inference"
-    if name == "neural_soft_optimizer":
-        if example.neural:
-            return f"Neural soft optimizer | {example.substeps} substeps of {example.iterations} network iterations"
-        return f"SolverFEM | {example.substeps} substeps of up to {example.iterations} CG iterations"
     if name == "tensor_core_mlp":
         sizes = "-".join(map(str, example.mlp.sizes))
         return f"{type(example.mlp).__name__} {sizes} | {example.model.particle_count:,} particles"

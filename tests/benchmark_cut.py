@@ -6,10 +6,10 @@
 Run: python tests/benchmark_cut.py --frames 300 --output /tmp/fem_cut.json
      python tests/benchmark_cut.py --solver neural --frames 300 --output /tmp/neural_cut.json
 
-With --solver neural the cut body is stepped by the neural soft optimizer at its own default budget. The two
-solvers have different floors and budgets, and the scripted strokes are fixed in space while the body moves, so
-they cut different material: --cuts_at_start applies the strokes before the first frame, where both solvers
-hold the same undeformed body. --interpenetration adds to every sample how far the surface has passed through
+--solver cg measures the example soft_baymax_cg and --solver neural the example soft_baymax_neural, each at
+its own default budget. The two solvers have different floors and budgets, and the scripted strokes are fixed
+in space while the body moves, so they cut different material: --cuts_at_start applies the strokes before the
+first frame, where both solvers hold the same undeformed body. --interpenetration adds to every sample how far the surface has passed through
 the body. --self_collision runs the example with --self-collision; for the neural solver every sample then
 holds the tracked and the dropped pairs of its self-contact.
 """
@@ -26,9 +26,9 @@ import numpy as np
 import warp as wp
 from newton.viewer import ViewerNull
 
-from newton_solver_fem.examples import example_linear_fem_baymax_cut as cutting
+from newton_solver_fem.examples import _soft_baymax, example_soft_baymax_cg, example_soft_baymax_neural
 
-Example = cutting.Example
+EXAMPLES = {"cg": example_soft_baymax_cg.Example, "neural": example_soft_baymax_neural.Example}
 
 
 def _stroke(axis, coordinate, lower, upper):
@@ -132,7 +132,7 @@ class _SphereReplay:
         # The controller clock is synthetic, but geometry/publication timing
         # must retain real wall time inside the example's transaction.
         began = perf_counter()
-        with patch.object(cutting, "perf_counter", perf_counter):
+        with patch.object(_soft_baymax, "perf_counter", perf_counter):
             with wp.ScopedTimer("spherical_cut", print=False, use_nvtx=False):
                 accepted = self.original_cut(start, end, radius)
                 wp.synchronize_device(self.example.device)
@@ -169,7 +169,7 @@ class _SphereReplay:
             tool.gesture_id += 1
             tool._pressed = True
         synthetic_time = frame * self.example.frame_dt
-        with patch.object(cutting, "perf_counter", lambda: synthetic_time):
+        with patch.object(_soft_baymax, "perf_counter", lambda: synthetic_time):
             self.example._advance_sphere()
         if release and tool.active:
             tool.on_mouse_release(0, 0, tool._left, 0)
@@ -181,9 +181,9 @@ def main(argv=None):
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument(
         "--solver",
-        choices=tuple(cutting.DEFAULT_BUDGETS),
+        choices=tuple(EXAMPLES),
         default="cg",
-        help="Time stepper of the example: SolverFEM with conjugate gradients, or the neural soft optimizer.",
+        help="The example that is measured: soft_baymax_cg or soft_baymax_neural.",
     )
     parser.add_argument(
         "--substeps", type=int, default=None, help="Substeps per frame; left out, the default of the solver."
@@ -234,7 +234,7 @@ def main(argv=None):
         parser.error("--cuts_at_start applies the line strokes: it needs --cutter line and no --no_cuts")
     wp.init()
     viewer = ViewerNull()
-    arguments = ["--solver", args.solver]
+    Example, neural, arguments = EXAMPLES[args.solver], args.solver == "neural", []
     if args.substeps is not None:
         arguments += ["--substeps", str(args.substeps)]
     if args.solver_iterations is not None:
@@ -250,7 +250,7 @@ def main(argv=None):
     wp.synchronize_device(example.device)
     setup_ms = (perf_counter() - started) * 1000
     # The sparse matrix belongs to SolverFEM; the neural solver has none.
-    initial_matrix = None if example.neural else matrix_info(example.solver)
+    initial_matrix = None if neural else matrix_info(example.solver)
     interpenetration = _load_interpenetration() if args.interpenetration else None
     fragment_geometry = None if interpenetration is None else interpenetration.FragmentGeometry()
     times, cuts, samples, epochs = [], [], [], {}
@@ -302,7 +302,7 @@ def main(argv=None):
                         "physics_graph_reused": example.graph is initial_graph,
                     }
                 )
-                if not example.neural:
+                if not neural:
                     cuts[-1]["matrix"] = matrix_info(example.solver)
                 control_ms += cuts[-1]["wall_ms"]
                 print(json.dumps({"cut": cuts[-1]}), flush=True)
@@ -365,7 +365,7 @@ def main(argv=None):
                         "surface_triangles": example._surface_count,
                     }
                 )
-                if example.neural:
+                if neural:
                     # Root mean square over the active particles of the gradient [N] of the last step's potential.
                     samples[-1]["residual"] = example.solver.residual()
                     if example.solver.contact is not None:
@@ -428,7 +428,7 @@ def main(argv=None):
             "substeps": options.substeps,
             "solver_iterations": options.solver_iterations,
             "cg_iterations": options.solver_iterations,
-            "streaming_topology": bool(options.streaming_topology),
+            "streaming_topology": None if neural else bool(options.streaming_topology),
             "cuts_at_start": args.cuts_at_start,
             "cutter": args.cutter,
             "gravity": options.gravity,
@@ -481,7 +481,7 @@ def main(argv=None):
                 else "Synchronized headless physics; cut wall times include geometry and publication into the existing physics graph."
             ),
         }
-        if example.neural:
+        if neural:
             # The cap of CG iterations and the sparse matrix belong to SolverFEM.
             for key in ("cg_iterations", "streaming_topology", "initial_matrix"):
                 del report[key]

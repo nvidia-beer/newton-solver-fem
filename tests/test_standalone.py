@@ -30,7 +30,7 @@ class StandalonePackageTests(unittest.TestCase):
         examples = discover()
         self.assertEqual(
             set(examples),
-            {"linear_fem", "linear_fem_baymax_cut", "diffsim_bear", "neural_soft_optimizer", "tensor_core_mlp"},
+            {"linear_fem", "soft_baymax_cg", "diffsim_bear", "soft_baymax_neural", "tensor_core_mlp"},
         )
         for description, _headless, module in examples.values():
             with self.subTest(module=module):
@@ -112,7 +112,7 @@ import newton_solver_fem as package
 import newton_solver_fem._src as runtime
 from pxr import Usd, UsdGeom
 from newton_solver_fem.examples.example_linear_fem import _resolve_path
-from newton_solver_fem.examples.example_linear_fem_baymax_cut import load_baymax
+from newton_solver_fem.examples._soft_baymax import load_baymax
 from newton_solver_fem.examples.diffsim._bear_training import ASSET_PATH
 
 for module in pkgutil.walk_packages(runtime.__path__, runtime.__name__ + "."):

@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
-"""Measure how far the cut body of ``example_linear_fem_baymax_cut`` has passed through itself.
+"""Measure how far the cut body of the soft Baymax examples has passed through itself.
 
-``measure(example, cache)`` downloads the state of an ``Example``, stepped by either of its solvers, and
+``measure(example, cache)`` downloads the state of an ``Example`` of either of them and
 measures three things on the host in float64:
 
 ``material``
@@ -231,7 +231,7 @@ def measure(example, cache, *, cell_tolerance=1.0e-6, side_tolerance=5.0e-7, hit
     """Return the interpenetration of ``example.state_0`` as plain numbers; depths in millimetres.
 
     Args:
-        example: An ``Example`` of ``example_linear_fem_baymax_cut``, with either solver.
+        example: An ``Example`` of ``example_soft_baymax_neural`` or of ``example_soft_baymax_cg``.
         cache: The ``FragmentGeometry`` of this run of the example.
         cell_tolerance: A vertex is inside a fragment when it is this far [m] inside all its faces.
         side_tolerance: The ends of a piercing edge are farther than this [m] from the plane of the triangle.

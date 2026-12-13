@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import numpy as np
 from test_cut_surface_growth import _growth_example, _mechanical_pointers
 
-from newton_solver_fem.examples import example_linear_fem_baymax_cut as cutting
+from newton_solver_fem.examples import example_soft_baymax_cg as cutting
 
 
 class TestLinearFEMCylinderCut(unittest.TestCase):

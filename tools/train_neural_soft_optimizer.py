@@ -23,7 +23,7 @@ from newton_solver_fem._src.solvers.neural_soft_optimizer.weights import save_we
 ASSETS = Path(__file__).resolve().parents[1] / "src/newton_solver_fem/examples/assets"
 
 # Scene ranges by the name given to --scenes. "broad" is the trainer's default distribution. "baymax" narrows the
-# material, the loads and the start state around the Baymax example: a Young's modulus of 25 kPa, a Poisson ratio
+# material, the loads and the start state around the Baymax examples: a Young's modulus of 25 kPa, a Poisson ratio
 # of 0.3, a density of 200 kg/m^3, a mass damping of 5 1/s, a floor stiffness of 2e7 N/m^3 and time steps of 1/60
 # to 1/240 s. Its episodes always have gravity and a floor, a uniform material and no fixed patch.
 SCENES = {
@@ -78,7 +78,7 @@ def random_block(rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
 def default_meshes(rng: np.random.Generator) -> tuple[list[tuple[np.ndarray, np.ndarray]], list[bool]]:
     """Return the twelve meshes of the pool and, per slot, whether its episodes include self-contact.
 
-    Four slots hold Baymax turned from y-up to z-up as in the Baymax example, one holds it at half size, five hold
+    Four slots hold Baymax turned from y-up to z-up as in the Baymax examples, one holds it at half size, five hold
     random blocks and one each the bundled sphere and box. Self-contact acts in the Baymax slots and in every
     second block slot.
     """
@@ -202,7 +202,7 @@ def main(arguments: list[str] | None = None) -> int:
         "--scenes",
         choices=tuple(SCENES),
         default="broad",
-        help="Ranges of material, loads and start state: wide ones, or those around the Baymax example.",
+        help="Ranges of material, loads and start state: wide ones, or those around the Baymax examples.",
     )
     parser.add_argument("--log-every", type=int, default=100, help="Training steps between progress records.")
     parser.add_argument("--checkpoint-every", type=int, default=10_000, help="Training steps between checkpoints.")

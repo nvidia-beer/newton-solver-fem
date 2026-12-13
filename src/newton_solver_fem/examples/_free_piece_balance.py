@@ -3,7 +3,7 @@
 
 """Balance the momentum of the pieces of a cut body that no hold grips, around a step of the neural soft optimizer.
 
-The solver balances every piece or none: its ``balance_gate`` is one switch, which the cutting example sets to 0
+The solver balances every piece or none: its ``balance_gate`` is one switch, which soft_baymax_neural sets to 0
 while a hold exists, because the balance would cancel the pull of the hold on the piece it grips. The pieces
 without a hold would then keep the impulse that the fixed number of iterations leaves, and follow the held one.
 ``FreePieceBalance`` gives those pieces the translation that the solver gives every piece while its gate is 1.

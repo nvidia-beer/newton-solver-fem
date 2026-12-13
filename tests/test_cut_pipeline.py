@@ -14,7 +14,8 @@ import warp as wp
 from newton.viewer import ViewerNull
 
 from newton_solver_fem import SolverLinearFEM
-from newton_solver_fem.examples import example_linear_fem_baymax_cut as cutting
+from newton_solver_fem.examples import _soft_baymax
+from newton_solver_fem.examples import example_soft_baymax_cg as cutting
 
 
 def _cube():
@@ -48,7 +49,7 @@ def _example(device=None):
         ]
     )
     device = os.environ.get("NEWTON_TEST_DEVICE", "cpu") if device is None else device
-    with wp.ScopedDevice(device), patch.object(cutting, "load_baymax", side_effect=_cube):
+    with wp.ScopedDevice(device), patch.object(_soft_baymax, "load_baymax", side_effect=_cube):
         viewer = ViewerNull()
         try:
             yield cutting.Example(viewer, args)
