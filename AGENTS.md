@@ -12,7 +12,7 @@ Keep materials, quadrature, interpolation and differentiation in solver code. Pr
 
 Examples consume only the solver API exported from the package `__init__.py`; do not import solver `_src` modules or access private solver members. Keep shared rendering helpers inside `examples`.
 
-Document the implemented equations and gradient assumptions in `docs/method.md`. Map paper equations and pseudocode to actual functions in `docs/papers.md`. Keep `docs/usage.md` for example-specific prerequisites. Regenerate the root README with `python3 tools/build_readme.py`; do not edit generated text. Keep one actual demonstration video per discovered example, recorded with `tools/record_examples.py`. Preserve required copyright and license notices.
+Document the implemented equations and gradient assumptions in `docs/method.md`. Map paper equations and pseudocode to actual functions in `docs/papers.md`. Keep `docs/usage.md` for example-specific prerequisites. The root README shows the examples and the short `docs/overview.md` and links the other documents; keep the overview brief. Regenerate the root README with `python3 tools/build_readme.py`; do not edit generated text. Keep one actual demonstration video per discovered example, recorded with `tools/record_examples.py`. Preserve required copyright and license notices.
 
 Use `uv`, Warp kernels, and `unittest`. Keep ordinary modules and direct calls; add abstractions only when an actual solver needs them. Preserve physical accuracy during optimization, and measure live simulation separately from rendering or replay.
 

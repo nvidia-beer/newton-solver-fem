@@ -620,6 +620,8 @@ class TestNeuralCutPipeline(unittest.TestCase):
                     np.testing.assert_array_equal(qd.numpy()[kept], left_qd[kept])
 
     def test_a_hold_asked_under_the_floor_presses_with_its_limited_force(self):
+        # KNOWN FAILURE (2026-12-13, cuda:0 and CPU): a lone small body is not stepped well by the neural solver;
+        # see "Open points of the Baymax examples" in docs/validation.md.
         with _cube_example(*FLOOR_CUBE) as example:
             holds = example.holds
             weight = 6.25 * 1.0e-3 * example.args.gravity

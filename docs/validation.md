@@ -153,6 +153,30 @@ Limits of this result:
   and were taken on a GPU that other jobs shared, so they are not set in
   these tables.
 
+### Open points of the Baymax examples (2026-12-13)
+
+What does not work yet in `soft_baymax_neural`, so that nobody has to find it
+again:
+
+- Small pieces that a stroke cuts off do not fall as they should with the
+  neural solver: they hover, settle slowly or land late, and a lone small
+  body can be thrown; see
+  [Cutting example](method.md#cutting-example). `soft_baymax_cg` lands them
+  as free fall does. The planned repair is a conjugate-gradient step for the
+  small pieces; it is not in the package.
+- One test fails for that reason on `cuda:0` and on the CPU:
+  `tests.test_cut_example_neural.TestNeuralCutPipeline.test_a_hold_asked_under_the_floor_presses_with_its_limited_force`.
+- The bundled weights were trained on uncut bodies only. `--train-steps`
+  trains further on uncut Baymax episodes; 200 and 2,000 steps left the
+  resting body and the behaviour after cuts as with the bundled weights, and
+  longer training was not measured.
+- The two examples and their shared module `_soft_baymax.py` replaced
+  `neural_soft_optimizer` and `linear_fem_baymax_cut` without an independent
+  review; their runs were not compared bit for bit with the examples they
+  replace.
+- The questions about self-collision and cutting tools are asked by
+  `./run.sh` only; the menu of `./docker/run.sh` does not ask them.
+
 ## Historical measurements
 
 The following retained measurements were collected on 2026-10-28 with Newton 1.7.0,

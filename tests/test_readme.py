@@ -66,6 +66,15 @@ class TestReadme(unittest.TestCase):
         self.assertEqual(self.build().returncode, 0)
         self.assertIn("$$M a = f$$", (self.root / "README.md").read_text())
 
+    def test_an_overview_stands_in_the_readme_in_place_of_the_method(self):
+        (self.root / "docs/method.md").write_text("## Method\n\n$$M a = f$$\n")
+        (self.root / "docs/overview.md").write_text("# Overview\n\nShort. See the [method](method.md).\n")
+        self.assertEqual(self.build().returncode, 0)
+        text = (self.root / "README.md").read_text()
+        self.assertIn("## Overview\n\nShort. See the [method](docs/method.md).", text)
+        self.assertNotIn("$$M a = f$$", text)
+        self.assertLess(text.index("## Examples"), text.index("## Overview"))
+
 
 if __name__ == "__main__":
     unittest.main()
