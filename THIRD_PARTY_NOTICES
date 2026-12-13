@@ -20,7 +20,7 @@ Developers and were adapted from Newton
 (https://github.com/newton-physics/newton), Apache License 2.0; detection.py is
 adapted from Newton as well. Its tensor-core kernels are written by
 src/newton_solver_fem/_src/tensor_cores/ from the steps that
-tensor_core_network.py declares, and these parts of that package are adapted
+declaration.py declares, and these parts of that package are adapted
 from NeDO too: in tensor_cores.cuh the LayerNorm, the stored float16 rows, the
 neighbour mean and the sum over all rows; in stage.py the wide layer computed
 in chunks; in native.py the float16 padding and rounding of weights. Every

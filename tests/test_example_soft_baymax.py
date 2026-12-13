@@ -514,7 +514,7 @@ class TestFurtherTraining(unittest.TestCase):
         bundled = load_weights(neural.WEIGHTS)
         saved = self.folder / "trained.npz"
         trained = self.weights("--train-steps", "3", "--save-weights", str(saved))
-        self.assertEqual((trained.width, trained.depth), (bundled.width, bundled.depth))
+        self.assertEqual(trained.declaration.stages, bundled.declaration.stages)
         self.assertTrue(all(np.isfinite(array).all() for array in trained.arrays.values()))
         self.assertTrue(any((array != bundled.arrays[name]).any() for name, array in trained.arrays.items()))
         self.assert_same_arrays(load_weights(saved), trained)

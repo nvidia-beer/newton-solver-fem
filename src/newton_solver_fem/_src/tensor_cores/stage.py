@@ -728,7 +728,9 @@ class Stage:
     share, places the weights on the device and reads back what was compiled: it belongs before a recording.
     ``bind`` checks the arrays of the steps against the number of rows and keeps them; ``launch`` only launches:
     it allocates nothing and reads nothing back, so it can be recorded in a ``wp.ScopedCapture`` graph and
-    replayed, and repeated launches on the same arrays give the same bits.
+    replayed, and repeated launches on the same arrays give the same bits. ``needs`` holds, by the names of the
+    arguments of ``bind``, what the steps use: the columns of ``inputs``, ``outputs`` and ``pool``, the number of
+    slots and the columns of a row for ``stored``, and ``neighbours``.
     """
 
     def __init__(
@@ -780,7 +782,7 @@ class Stage:
         written = _write(steps, shapes, parameters, block_dim, epsilon, guard)
         if ("lanes" in written.needs) != (kernel is not None):
             raise ValueError('A stage that begins with "lanes" needs the kernel that computes them, and no other does.')
-        self._needs = written.needs
+        self.needs = written.needs
         self.kernel, reporter = kernels(_source(written), kernel, label)
         load_kernels(reporter, self.device, (block_dim,))
         self.arrays = StageArrays()
@@ -820,14 +822,14 @@ class Stage:
         """
         given = {"inputs": inputs, "outputs": outputs, "stored": stored, "neighbours": neighbours, "pool": pool}
         for name, array in given.items():
-            if (array is not None) != (name in self._needs):
+            if (array is not None) != (name in self.needs):
                 raise ValueError(
-                    f"The steps of this stage {'need' if name in self._needs else 'have no use for'} {name!r}."
+                    f"The steps of this stage {'need' if name in self.needs else 'have no use for'} {name!r}."
                 )
         if not isinstance(rows, (int, np.integer)) or not 1 <= rows <= MAX_ROWS:
             raise ValueError(f"A stage runs on 1 to {MAX_ROWS} rows, got {rows!r}.")
-        if pool is not None and rows * math.sqrt(self._needs["pool"]) >= 2.0**31:
-            columns = self._needs["pool"]
+        if pool is not None and rows * math.sqrt(self.needs["pool"]) >= 2.0**31:
+            columns = self.needs["pool"]
             raise ValueError(
                 f'A "pool" adds the rows as integers of 2^-32, which hold a sum below 2^31: {rows} rows of '
                 f"{columns} normalised columns, each at most sqrt({columns}) in size, could reach it. This width "
@@ -837,9 +839,9 @@ class Stage:
         checked = {"rows": int(rows)}
         rows = checked["rows"]
         if inputs is not None:
-            checked["inputs"] = self._checked("inputs", inputs, wp.float32, (rows, self._needs["inputs"]))
+            checked["inputs"] = self._checked("inputs", inputs, wp.float32, (rows, self.needs["inputs"]))
         if outputs is not None:
-            checked["outputs"] = self._checked("outputs", outputs, wp.float32, (rows, self._needs["outputs"]))
+            checked["outputs"] = self._checked("outputs", outputs, wp.float32, (rows, self.needs["outputs"]))
             # Both are contiguous float32: four bytes per entry from the first.
             if (
                 inputs is not None
@@ -848,7 +850,7 @@ class Stage:
             ):
                 raise ValueError("The outputs need a buffer of their own; they share memory with 'inputs'.")
         if stored is not None:
-            slots, columns = self._needs["stored"]
+            slots, columns = self.needs["stored"]
             words = _row_words(rows, columns)
             made = 2 * stored.shape[1] if isinstance(stored, wp.array) and stored.ndim == 2 else 0
             if made != columns or stored.size % words or stored.size < slots * words:
@@ -871,7 +873,7 @@ class Stage:
             checked["inverse_degree"] = self._checked("inverse_degree", inverse_degree, wp.float32, (padded,))
             checked["slots"] = int(entries)
         if pool is not None:
-            checked["pool"] = self._checked("pool", pool, wp.int64, (self._needs["pool"] * POOL_SHARDS + 1,))
+            checked["pool"] = self._checked("pool", pool, wp.int64, (self.needs["pool"] * POOL_SHARDS + 1,))
         for name, value in checked.items():
             setattr(self.arrays, name, value)
         self._bound = True
@@ -880,7 +882,7 @@ class Stage:
         """Run the steps on the rows and the arrays of the last ``bind``."""
         if not self._bound:
             raise RuntimeError("The stage has no rows and arrays yet; call bind before launch.")
-        if "lanes" in self._needs:
+        if "lanes" in self.needs:
             raise RuntimeError('A stage that begins with "lanes" is launched by the kernel that computes them.')
         wp.launch(
             self.kernel, self.threads(self.arrays.rows), [self.arrays], device=self.device, block_dim=self.block_dim

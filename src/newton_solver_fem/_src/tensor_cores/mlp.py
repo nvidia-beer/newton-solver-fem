@@ -186,7 +186,7 @@ class TensorCoreMLP:
 
 
 @wp.func
-def _activate(x: float, activation: int):
+def activate(x: float, activation: int):
     """The function of ``ACTIVATIONS[activation]``; the last layer passes -1 and keeps ``x``."""
     if activation == 0:
         return x / (1.0 + wp.exp(-x))
@@ -213,7 +213,7 @@ def _layer(
     total = bias[output]
     for k in range(weight.shape[1]):
         total += weight[output, k] * x[row, k]
-    y[row, output] = _activate(total, activation)
+    y[row, output] = activate(total, activation)
 
 
 class Float32MLP:

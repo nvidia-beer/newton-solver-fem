@@ -36,13 +36,14 @@ import numpy as np
 import warp as wp
 
 from ...geometry import boundary_faces
+from .declaration import bundled
 from .detection import SurfaceContactDetector
 from .energy import IncrementalPotential, area_lumped_stiffness
 from .self_contact import SelfContactPenalty
 from .surface import ContactSurface
 from .training_network import GROUP, TrainingNetwork
 from .training_optimizers import Optimizers
-from .weights import INITIAL_LOG_SCALE, UNREADABLE_ARCHIVE, NetworkWeights, parameter_shapes
+from .weights import INITIAL_LOG_SCALE, UNREADABLE_ARCHIVE, NetworkWeights
 
 CHECKPOINT_VERSION = 3
 """Version of the file written by :meth:`Trainer.save_checkpoint`; files of another version are refused.
@@ -194,12 +195,13 @@ def initial_weights(width: int, depth: int, rng: np.random.Generator) -> Network
     """Draw the parameters that a network of ``width`` and ``depth`` starts with from ``rng``.
 
     Weight and bias of a linear layer with ``n`` inputs are uniform within ``1 / sqrt(n)`` of zero, drawn array
-    by array in the order of :func:`parameter_shapes`. A LayerNorm starts as the identity, gain 1 and offset 0.
+    by array in the order of the declaration ``bundled``. A LayerNorm starts as the identity, gain 1 and offset 0.
     The last layer of the direction head is zero and the last layer of the scale head has zero weights and the
     bias ``ln 3``: a new network proposes a zero update and leaves the step scale as it is, because the
     increment ``2 tanh(z / 2) - 1`` of its logarithm is zero at ``z = ln 3``.
     """
-    shapes = parameter_shapes(width, depth)
+    declaration = bundled(width, depth)
+    shapes = declaration.shapes
     arrays = {}
     for name, shape in shapes.items():
         layer, kind = name.rsplit(".", 1)
@@ -211,7 +213,7 @@ def initial_weights(width: int, depth: int, rng: np.random.Generator) -> Network
     for name in ("direction_head.2.weight", "direction_head.2.bias", "scale_head.2.weight"):
         arrays[name][...] = 0.0
     arrays["scale_head.2.bias"][...] = math.log(3.0)
-    return NetworkWeights(width, depth, arrays)
+    return NetworkWeights(declaration, arrays)
 
 
 def tetrahedral_block(
@@ -1587,9 +1589,8 @@ class Trainer:
         been taken over by then.
         """
         config, network = self.config, self.network
-        weights = NetworkWeights(
-            network.width, network.depth, {name: state[f"network.{name}"] for name in network.layout.shapes}
-        )
+        declaration = bundled(network.width, network.depth)
+        weights = NetworkWeights(declaration, {name: state[f"network.{name}"] for name in declaration.shapes})
         step, optimizer_steps = int(state["step"]), int(state["optimizer.steps"])
         if not 0 <= optimizer_steps <= step <= config.steps:
             raise ValueError(

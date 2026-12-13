@@ -81,9 +81,9 @@ All modules are in `src/newton_solver_fem/_src/solvers/neural_soft_optimizer/`.
 
 | NeDO code | This repository | Remark |
 | --- | --- | --- |
-| `nedo/nn/network.py`: `LearnedOptimizer`, `MeanGraphBlock`, `node_features`, `soft_clip`, `free_rms`, `scale_controller` | `ReferenceNetwork` with the kernels `_gradient_rms`, `_features`, `_layer_norm`, `_neighbour_mean`, `_step_scale` and `_update` in [network.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/network.py); `parameter_shapes` in [weights.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/weights.py) | Same nine features, soft clip at 10, layers and scale increment $2\tanh(z/2)-1$, as Warp kernels in FP32. Parameter names and shapes are NeDO's. |
+| `nedo/nn/network.py`: `LearnedOptimizer`, `MeanGraphBlock`, `node_features`, `soft_clip`, `free_rms`, `scale_controller` | `ReferenceNetwork` with the kernels `_gradient_rms`, `_features`, `_layer_norm`, `_neighbour_mean`, `_step_scale` and `_update` in [network.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/network.py); `bundled` in [declaration.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/declaration.py) | Same nine features, soft clip at 10, layers and scale increment $2\tanh(z/2)-1$, as Warp kernels in FP32. The layers are declared as stages of steps, which the kernels read; NeDO's network is the bundled family, with NeDO's parameter names and shapes. |
 | `MeshGraph`; `NormalizeBackward`, `NormalizePackedBackward` | `MeshNeighbours` in network.py; `TrainingNetwork` with the kernels `_neighbour_mean`, `_neighbour_mean_adjoint`, `_head_groups` and `_head_gradients` in [training_network.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/training_network.py) | Neighbours are the tetrahedron edges. The backward pass is written by hand in Warp kernels: the neighbour mean has its adjoint as a second gather, and the gradients at the direction and at the scale increment are normalised per episode in fixed-order sums. |
-| `nedo/nn/fused.py`: `fused_reduce`, `fused_encode`, `fused_update`, `fused_finish`, `_pack_weight`, `_pack_bias`, `FusedOptimizer` | The steps `ENCODE` and `UPDATE`, the kernels `_gradient_statistics`, `_scale_hidden` and `_step` and `TensorCoreNetwork` in [tensor_core_network.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/tensor_core_network.py); the pieces `layer_norm`, `store_rows`, `neighbour_mean` and `pool_rows` of [tensor_cores.cuh](../src/newton_solver_fem/_src/tensor_cores/tensor_cores.cuh), from which [stage.py](../src/newton_solver_fem/_src/tensor_cores/stage.py) writes the kernels of the two lists of steps; `float16`, `weight_records`, `column_records` in [native.py](../src/newton_solver_fem/_src/tensor_cores/native.py); `fold_layer_norms` in [weights.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/weights.py) | NeDO's split at the neighbour mean, FP16 weights and activations, pooled sum in $2^{-32}$ fixed point. The layers per vertex are two generated CUDA kernels that Warp compiles and launches, in place of Triton; statistics of the gradient, features, scale head and step are Warp kernels. |
+| `nedo/nn/fused.py`: `fused_reduce`, `fused_encode`, `fused_update`, `fused_finish`, `_pack_weight`, `_pack_bias`, `FusedOptimizer` | The stages of `bundled`, the kernels `_gradient_statistics`, `_scale_hidden` and `_step` and `TensorCoreNetwork` in [tensor_core_network.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/tensor_core_network.py); the pieces `layer_norm`, `store_rows`, `neighbour_mean` and `pool_rows` of [tensor_cores.cuh](../src/newton_solver_fem/_src/tensor_cores/tensor_cores.cuh), from which [stage.py](../src/newton_solver_fem/_src/tensor_cores/stage.py) writes the kernel of each stage; `float16`, `weight_records`, `column_records` in [native.py](../src/newton_solver_fem/_src/tensor_cores/native.py); `_stages` in tensor_core_network.py, which folds the LayerNorms | NeDO's split at the neighbour mean, FP16 weights and activations, pooled sum in $2^{-32}$ fixed point. The layers per vertex are one generated CUDA kernel per stage, two for NeDO's network at depth 1, that Warp compiles and launches, in place of Triton; statistics of the gradient, features, scale head and step are Warp kernels. |
 | `nedo/state.py`: `History` | Buffers of the solver for the last gradient, the last update and the step scale; `INITIAL_LOG_SCALE`, `MIN_LOG_SCALE` | Start scale $10^{-4}$ m, or the solver's cap of the scale where that is lower; floor $-20$. |
 | `nedo/solver/solver.py`: `_predict_step`, `Solver.prepare` | `_predict` in [solver.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/solver.py), `IncrementalPotential.begin_step` | Adaptive predictor, here along any gravity direction and with a drop that fades below half of gravity. |
 | `Solver.iterate`, `Solver.accept`, `Solver.clamp_log_scale`, `Solver._truncate`, `Solver.finish` | `SolverNeuralSoftOptimizer.step` with `_propose`, `_accept_projection`, `_accept_update`; `IncrementalPotential.finish_step` | Same order of gradient, network, truncation and acceptance; same cap $\ln(\gamma r_q/2)$ on the step scale. |
@@ -208,26 +208,33 @@ All modules are in `src/newton_solver_fem/_src/solvers/neural_soft_optimizer/`.
   taken relative to its peak, the wide perceptron in chunks of 64 hidden
   units, a neighbour table whose unused slots name a row of zeros, and the
   pooled sum as $2^{-32}$ fixed-point integers added atomically. This
-  repository's own: the network is declared in Python as two lists of steps,
-  and the kernels of those are CUDA code that is written from generic pieces
+  repository's own: the network is declared in Python as stages of steps,
+  two stages for the bundled weights, and the kernels of those are CUDA code
+  that is written from generic pieces
   and that Warp compiles and launches, without Triton or torch; the matrix
   products are the tensor-core instruction `mma.sync` (m16n8k16, FP16
   operands, FP32 sums) written out, with one warp owning 16 rows, the sums of
   one product serving as the operand of the next without an exchange between
   lanes, and the weights stored per lane in the order of the products; the
   pooled sum is spread over 16 copies. The statistics of the gradient, the
-  features, the scale head and the step are Warp kernels around the two
+  features, the scale head and the step are Warp kernels around the
   stages, whose sums are FP32 sums per block added in a fixed order, so that
   an evaluation repeats bit for bit; they read the solver's Warp buffers
   directly instead of a staged copy of the gradient and zero the fixed rows
   in `_step`. The FP16 weights are rounded once in NumPy from parameters
   folded in float64. All are launched like any Warp kernel, so one
-  `wp.ScopedCapture` holds network and physics. Widths, depths and devices
+  `wp.ScopedCapture` holds network and physics. Declarations and devices
   that the kernels do not serve run the network as FP32 Warp kernels. The
   matrix products, the layout of a warp, the records of the weights and the
   generator of a stage are a package of their own, in which a perceptron for
   any Warp array of rows is declared as well
   ([Networks on tensor cores](method.md#networks-on-tensor-cores)).
+- **Declared network.** NeDO's network is one torch module and its fused
+  kernels are written for that module. Here the layers are one declaration,
+  stages of steps, which the FP32 kernels and the tensor-core kernels both
+  read and which the weights file carries: a network of other layers is a
+  new declaration and runs through the same Warp kernels
+  ([A variant of the network](method.md#a-variant-of-the-network)).
 - **Training.** The stiffness ramp of an episode is fixed when the episode is
   drawn; NeDO applies it at every step. A time step of training starts from
   the adaptive predictor without the factor that fades the drop in the

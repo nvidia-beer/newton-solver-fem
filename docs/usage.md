@@ -188,22 +188,28 @@ uv sync --locked --extra examples
 `--substeps` and `--solver_iterations` default to two substeps of five
 network iterations per 1/60 s frame. `--weights` names the network weights
 and defaults to the bundled file; [training them further](#training-the-weights-further)
-is described below. `--ground_stiffness` is the floor penalty and
+is described below. A weights file carries the declaration of its network, so
+`--weights` also runs a network of other layers
+([A variant of the network](method.md#a-variant-of-the-network)).
+`--ground_stiffness` is the floor penalty and
 `--linear_damping` the mass damping coefficient c, which scales the potential
 by exp(-c h) over a step h. Every accepted cut builds the solver anew and
 records its frame again, as [the method](method.md#cutting-example)
 describes.
 
-On a CUDA device for which Warp compiles sm_80 or newer, weights of width 96
-and depth 1, as bundled, run as tensor-core kernels in FP16. Warp compiles
+On a CUDA device for which Warp compiles sm_80 or newer, the bundled weights
+and every other network within the limits of those kernels, the bundled
+family at widths 32 to 256 in steps of 32 among them, run as tensor-core
+kernels in FP16. Warp compiles
 them with its other kernels at the first run and keeps them in its kernel
-cache. Other weights, older CUDA devices and the CPU run the network as FP32
+cache. Other networks, older CUDA devices and the CPU run the network as FP32
 Warp kernels, and so does a device on which the native code of the
 tensor-core kernels does not build or load: the solver then gives a
 `RuntimeWarning` with Warp's message. `SolverNeuralSoftOptimizer` takes
 `network="float32"` or `network="tensor_core"` to ask for one of the two,
-the latter raising where it cannot run, and its attribute `network` names
-the kernels in use. On a machine with several CUDA devices Warp, where it
+the latter raising where it cannot run, with the reason: the device, or the
+limit of the tensor-core kernels that the layers of the network exceed. Its
+attribute `network` names the kernels in use. On a machine with several CUDA devices Warp, where it
 emits PTX, compiles for the oldest of them that is sm_75 or newer, so beside
 an sm_75 card a newer one runs the FP32 kernels unless
 `wp.config.ptx_target_arch` is set to 80 or more before the first kernel is
@@ -341,7 +347,8 @@ which is `nan` until the first time step of an episode has ended. A
 negative number of steps, a weights file that cannot be read and a folder of
 `--save-weights` that does not exist are refused before any training, and so
 is `--ground_stiffness 0`: the trainer has no episode on a floor without
-stiffness.
+stiffness. The trainer holds the bundled family: `--train-steps` with weights
+of another declaration is refused as well.
 
 Measured on an NVIDIA GB10 (`cuda:0`) with the default options, one training
 run per N from the bundled weights, while other jobs used the same GPU. The
@@ -481,9 +488,9 @@ uv run --locked python tools/train_neural_soft_optimizer.py \
 | `--log-every` | 100 | Training steps between progress records. |
 | `--checkpoint-every` | 10000 | Training steps between checkpoints. |
 
-By default the network has width 96 and depth 1, the size that the tensor-core
-kernels of the solver serve; the solver evaluates weights of another size
-with its FP32 kernels. The pool holds twelve meshes: the
+By default the network has width 96 and depth 1. The tensor-core kernels of
+the solver serve widths 32 to 256 in steps of 32 at any depth; the solver
+evaluates the other widths with its FP32 kernels. The pool holds twelve meshes: the
 bundled Baymax four times and once at half size, five random blocks of about
 500 to 4,000 vertices, and the bundled sphere and box. Self-contact acts in
 the five Baymax slots and in three of the block slots.

@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """The tensor-core kernels follow the float32 network within float16 rounding, stay inside their arrays and replay.
 
-Also here: the bits of the two stages on pinned inputs, the activation functions of the kernels against float64,
-and what the solver does with its ``network`` argument and with native code that does not build.
+Also here: which declarations the kernels take and how their LayerNorms are folded, the bits of the two stages of
+the bundled network on pinned inputs, the activation functions of the kernels against float64, and what the solver
+does with its ``network`` argument and with native code that does not build.
 """
 
 import dataclasses
@@ -14,6 +15,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import tracemalloc
 import unittest
 import warnings
@@ -29,13 +31,13 @@ from newton_solver_fem import SolverNeuralSoftOptimizer
 from newton_solver_fem._src import tensor_cores
 from newton_solver_fem._src.solvers.neural_soft_optimizer import solver as solver_module
 from newton_solver_fem._src.solvers.neural_soft_optimizer import tensor_core_network
+from newton_solver_fem._src.solvers.neural_soft_optimizer.declaration import NetworkDeclaration, bundled
 from newton_solver_fem._src.solvers.neural_soft_optimizer.network import MeshNeighbours, ReferenceNetwork
 from newton_solver_fem._src.solvers.neural_soft_optimizer.tensor_core_network import TensorCoreNetwork
 from newton_solver_fem._src.solvers.neural_soft_optimizer.weights import (
     INITIAL_LOG_SCALE,
     MIN_LOG_SCALE,
     NetworkWeights,
-    parameter_shapes,
 )
 from newton_solver_fem._src.tensor_cores import native as tensor_cores_native
 
@@ -53,6 +55,14 @@ _SPEC = importlib.util.spec_from_file_location(
 reference = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = reference
 _SPEC.loader.exec_module(reference)
+
+# The second declaration of the repository, loaded by its path as well.
+_SPEC = importlib.util.spec_from_file_location(
+    "network_variant", Path(__file__).parents[1] / "tools" / "network_variant.py"
+)
+network_variant = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(network_variant)
+VARIANT = network_variant.DECLARATION
 
 DEVICE = os.environ.get("NEWTON_TEST_DEVICE", "cpu")
 ON_CUDA = wp.get_device(DEVICE).is_cuda
@@ -74,6 +84,11 @@ LOG_SCALE_TOLERANCE = 6.0e-4
 # 4.3e-4 and 5.7e-6; the bounds of the first two are three and a half and four times that.
 BUNDLED_PEAK_TOLERANCE = 1.0e-2
 BUNDLED_RMS_TOLERANCE = 1.7e-3
+# Other declarations with drawn weights: the bundled family at widths 64 and 256, the second declaration of the
+# repository and drawn ones of one to three stages. Over those of that test and of two more seeds the same three
+# differences were 2.3e-3, 3.8e-4 and 1.1e-4; the bounds of the first two are three and a half and four times that.
+OTHER_PEAK_TOLERANCE = 8.0e-3
+OTHER_RMS_TOLERANCE = 1.5e-3
 
 # The activation functions of the native code against their float64 definitions, as the error divided by the
 # larger of one and the size of the value. Measured on cuda:0 (NVIDIA GB10) over the two grids of that test: GELU,
@@ -314,11 +329,12 @@ wp.config.ptx_target_arch = 75
 
 from newton_solver_fem._src.solvers.neural_soft_optimizer import solver, tensor_core_network
 from newton_solver_fem._src.solvers.neural_soft_optimizer.network import ReferenceNetwork
-from newton_solver_fem._src.solvers.neural_soft_optimizer.weights import NetworkWeights, parameter_shapes
+from newton_solver_fem._src.solvers.neural_soft_optimizer.declaration import bundled
+from newton_solver_fem._src.solvers.neural_soft_optimizer.weights import NetworkWeights
 
 device = wp.get_device(sys.argv[1])
-arrays = {name: np.zeros(shape, dtype=np.float32) for name, shape in parameter_shapes(96, 1).items()}
-weights = NetworkWeights(96, 1, arrays)
+arrays = {name: np.zeros(shape, dtype=np.float32) for name, shape in bundled().shapes.items()}
+weights = NetworkWeights(bundled(), arrays)
 assert device.get_cuda_compile_arch() == 75
 assert not tensor_core_network.supports(device, weights)
 assert solver._network_class(device, weights) is ReferenceNetwork
@@ -328,42 +344,120 @@ except ValueError as error:
     print("construction:", error)
 # The native code is empty for this target: the module still builds, and loading it for use reports why not.
 try:
-    tensor_core_network.load_kernels(device)
+    tensor_core_network.load_kernels(device, weights)
 except RuntimeError as error:
     print("loading:", error)
 """
 
 
+BUNDLED = reference.random_weights(np.random.default_rng(96), 96, 1)
+"""Weights of the bundled family at the width and depth of the bundled file, whose stages the tests load."""
+
+
 class TestSupport(unittest.TestCase):
-    def test_other_widths_depths_and_the_cpu_are_refused_with_the_reason(self):
+    def test_declarations_beyond_the_limits_of_the_kernels_and_the_cpu_are_refused_with_the_reason(self):
         rng = np.random.default_rng(0)
         edges, fixed = grid_edges((1, 1, 1)), np.zeros(8, dtype=bool)
-        for width, depth in ((32, 1), (96, 2)):
-            weights = reference.random_weights(rng, width, depth)
+        pooled_and_stored = [("input", 9), ("linear", "a"), ("layer_norm", "n"), ("pool",), ("store", 0)]
+        direction = [("neighbour_mean", 0, 32), ("linear", "d"), ("tanh",), ("output", 3)]
+        narrow = [("input", 9), ("linear", "a"), ("layer_norm",), ("pool",), ("linear", "d"), ("tanh",), ("output", 3)]
+        refused = {
+            "rows of a slot need a number of columns that is a multiple of 32, got 16": bundled(16, 2),
+            "rows of a slot need a number of columns that is a multiple of 32, got 48": bundled(48, 1),
+            "'input_encoder.2' does not take the units of 'input_encoder.0' into 256 columns": bundled(288, 1),
+            "at most 1024; the layer 'scale_head.0' has 1028 units": NetworkDeclaration(
+                bundled().stages, bundled().units | {"scale_head.0": 1028}
+            ),
+            # A LayerNorm with a name stays where no layer behind it takes its gain and offset.
+            'A "pool" needs a "layer_norm" without a name right before it': NetworkDeclaration(
+                [pooled_and_stored, direction], {"a": 32, "d": 3, "scale_head.0": 32}
+            ),
+            '"layer_norm" needs a number of columns that is a multiple of 16, got 8': NetworkDeclaration(
+                [narrow], {"a": 8, "d": 3, "scale_head.0": 8}
+            ),
+        }
+        for message, declaration in refused.items():
+            weights = reference.drawn_weights(rng, declaration)
             self.assertFalse(tensor_core_network.supports(DEVICE, weights))
-            message = f"width 96 and depth 1, got width {width} and depth {depth}"
-            with self.subTest(width=width, depth=depth), self.assertRaisesRegex(ValueError, message):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 TensorCoreNetwork(weights, edges, fixed, device=DEVICE)
-        weights = reference.random_weights(rng, 96, 1)
         self.assertFalse(tensor_core_network.is_available("cpu"))
-        self.assertFalse(tensor_core_network.supports("cpu", weights))
+        self.assertFalse(tensor_core_network.supports("cpu", BUNDLED))
         with self.assertRaisesRegex(ValueError, "Warp compiles sm_80 or newer, got cpu"):
-            TensorCoreNetwork(weights, edges, fixed, device="cpu")
+            TensorCoreNetwork(BUNDLED, edges, fixed, device="cpu")
+
+    def test_the_bundled_family_at_widths_of_32_to_256_and_the_second_declaration_are_taken(self):
+        rng = np.random.default_rng(1)
+        taken = [bundled(width, depth) for width in range(32, 257, 32) for depth in (1, 3)]
+        for declaration in (*taken, VARIANT):
+            weights = reference.drawn_weights(rng, declaration)
+            with self.subTest(units=declaration.units):
+                # One module per stage, written and not compiled here.
+                self.assertEqual(len(tensor_core_network.reporters(weights)), len(declaration.stages))
+                self.assertEqual(tensor_core_network.supports(DEVICE, weights), AVAILABLE)
+
+    def test_the_folded_stages_compute_the_declared_network_in_float64(self):
+        rng = np.random.default_rng(4)
+        episode = reference.random_episode(rng, reference.grid_tetrahedra((2, 2, 2)), fixed_count=2)
+        batch = reference.pack([episode])
+        inputs = (
+            batch.neighbours,
+            batch.fixed,
+            batch.gradient,
+            batch.last_gradient,
+            batch.last_update,
+            batch.log_scale[0],
+        )
+        for declaration in (bundled(16, 2), VARIANT, *(reference.drawn_declaration(rng) for _ in range(8))):
+            weights = reference.drawn_weights(rng, declaration)
+            stages, folded = tensor_core_network._stages(weights)
+            self.assertTrue(all(array.dtype == np.float64 for array in folded.values()))
+            update, log_scale = reference.declared_forward(declaration.stages, weights.arrays, *inputs)
+            folded_update, folded_log_scale = reference.declared_forward(stages, folded, *inputs)
+            self.assertGreater(np.abs(update).max(), 1.0e-6)
+            # Folding reorders float64 products and sums; relative to the step scale that is rounding of order
+            # 1e-16 per operation, far below this bound, while a wrong fold changes the direction by order one.
+            with self.subTest(stages=declaration.stages):
+                np.testing.assert_allclose(
+                    folded_update / np.exp(log_scale), update / np.exp(log_scale), rtol=0.0, atol=1.0e-12
+                )
+                np.testing.assert_allclose(folded_log_scale, log_scale, rtol=0.0, atol=1.0e-12)
+
+    def test_a_layer_norm_is_folded_where_one_layer_alone_reads_it(self):
+        def named_norms(declaration):
+            stages, _ = tensor_core_network._stages(reference.drawn_weights(np.random.default_rng(5), declaration))
+            return stages, [step[1] for steps in stages for step in steps if step[0] == "layer_norm" and step[1:]]
+
+        # The bundled family: the first norm of a block feeds the neighbour mean and a slot, the others one layer.
+        stages, names = named_norms(bundled(32, 2))
+        self.assertEqual(names, ["blocks.0.norm1", "blocks.1.norm1"])
+        self.assertEqual(stages[0][:2], (("lanes", 9), ("clear_pool", 32)))
+        self.assertEqual(sum(step == ("layer_norm",) for steps in stages for step in steps), 3)
+        self.assertEqual(named_norms(VARIANT)[1], [])
+        # A norm in front of a layer that two steps name stays, and so does one whose value is kept.
+        steps = [("input", 9), ("linear", "a"), ("layer_norm", "first"), ("linear", "s"), ("layer_norm", "second")]
+        steps += [("linear", "s"), ("layer_norm", "kept"), ("keep",), ("linear", "b"), ("add",), ("layer_norm", "last")]
+        steps += [("pool",), ("linear", "d"), ("tanh",), ("output", 3)]
+        units = {"a": 32, "s": 32, "b": 32, "d": 3, "scale_head.0": 32}
+        stages, names = named_norms(NetworkDeclaration([steps], units))
+        self.assertEqual(names, ["first", "second", "kept"])
+        # The stage of the "pool" is the first one: nothing clears its sums in a launch.
+        self.assertEqual(stages[0][:2], (("lanes", 9), ("linear", "a")))
 
     def test_the_solver_takes_the_kernels_only_where_they_apply(self):
         rng = np.random.default_rng(1)
         device = wp.get_device(DEVICE)
         weights = {size: reference.random_weights(rng, *size) for size in ((96, 1), (96, 2), (16, 1))}
         self.assertIs(solver_module._network_class(wp.get_device("cpu"), weights[96, 1]), ReferenceNetwork)
-        self.assertIs(solver_module._network_class(device, weights[96, 2]), ReferenceNetwork)
         self.assertIs(solver_module._network_class(device, weights[16, 1]), ReferenceNetwork)
         expected = TensorCoreNetwork if AVAILABLE else ReferenceNetwork
         self.assertIs(solver_module._network_class(device, weights[96, 1]), expected)
+        self.assertIs(solver_module._network_class(device, weights[96, 2]), expected)
 
     def test_the_module_builds_on_the_cpu_as_kernels_that_do_nothing(self):
         # Warp builds every kernel of a module for the device that asks for one of them, the CPU included; the
         # native code is empty there.
-        reporters = tensor_core_network.reporters()
+        reporters = tensor_core_network.reporters(BUNDLED)
         self.assertEqual(len(reporters), 2)
         for reporter in reporters:
             architecture = wp.full(1, -1, dtype=wp.int32, device="cpu")
@@ -390,7 +484,7 @@ class TestLoading(unittest.TestCase):
         device = wp.get_device(DEVICE)
         with mock.patch.object(wp, "load_module", wraps=wp.load_module) as load:
             try:
-                tensor_core_network.load_kernels(device)
+                tensor_core_network.load_kernels(device, BUNDLED)
             except RuntimeError as error:
                 self.fail(f"With Warp {wp.__version__} on {device} ({device.name}, sm_{device.arch}): {error}")
         # Each stage is a Warp module of its own, loaded for the ROW_BLOCK threads per block of its launch; the
@@ -402,9 +496,9 @@ class TestLoading(unittest.TestCase):
         # A profile shows each of them under the name of its stage, and they are the modules of the reporters.
         self.assertRegex(modules[0].name, r"\.optimizer_encode_[0-9a-f]{16}$")
         self.assertRegex(modules[1].name, r"\.optimizer_update_[0-9a-f]{16}$")
-        self.assertEqual([reporter.module for reporter in tensor_core_network.reporters()], modules)
+        self.assertEqual([reporter.module for reporter in tensor_core_network.reporters(BUNDLED)], modules)
         # The native code was compiled for the architecture that Warp names, and reports it in one entry.
-        for reporter, fill in itertools.product(tensor_core_network.reporters(), (0, 255)):
+        for reporter, fill in itertools.product(tensor_core_network.reporters(BUNDLED), (0, 255)):
             guarded = GuardedArrays(fill)
             architecture = guarded.make(np.zeros(1), wp.int32)
             wp.launch(reporter, 1, [architecture], device=device, block_dim=tensor_core_network.ROW_BLOCK)
@@ -419,14 +513,14 @@ class TestLoading(unittest.TestCase):
         message = f"did not compile or load on {DEVICE}: NVRTC refused the preamble {re.escape(relies)}$"
         with mock.patch.object(wp, "load_module", side_effect=Exception("NVRTC refused the preamble")):
             with self.assertRaisesRegex(RuntimeError, message) as refused:
-                tensor_core_network.load_kernels(DEVICE)
+                tensor_core_network.load_kernels(DEVICE, BUNDLED)
         self.assertEqual(str(refused.exception.__cause__), "NVRTC refused the preamble")
         # No architecture reaches sm_999: the same check refuses code that was compiled for one below sm_80.
         compiled = 10 * wp.get_device(DEVICE).get_cuda_compile_arch()
         message = f"without their matrix instruction on {DEVICE}: the native code reports architecture {compiled}, "
         with mock.patch.object(tensor_cores_native, "MINIMUM_ARCHITECTURE", 999):
             with self.assertRaisesRegex(RuntimeError, message):
-                tensor_core_network.load_kernels(DEVICE)
+                tensor_core_network.load_kernels(DEVICE, BUNDLED)
 
 
 class TestSolverChoice(unittest.TestCase):
@@ -453,6 +547,17 @@ class TestSolverChoice(unittest.TestCase):
         self.assertEqual(other.network, "float32")
         self.assertIsInstance(other._network, ReferenceNetwork)
 
+    def test_a_file_of_the_second_declaration_steps_the_body_on_every_set_of_kernels(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "variant.npz"
+            newton_solver_fem.save_weights(path, reference.drawn_weights(self.rng, VARIANT))
+            self.weights = newton_solver_fem.load_weights(path)
+        self.assertEqual(self.weights.declaration.stages, VARIANT.stages)
+        for network in ("auto", "float32", "tensor_core")[: 3 if AVAILABLE else 2]:
+            with self.subTest(network=network):
+                solver = self.stepped(network=network)
+                self.assertEqual(solver.network, "tensor_core" if AVAILABLE and network != "float32" else "float32")
+
     def test_the_float32_kernels_are_taken_on_request_without_loading_the_native_code(self):
         with mock.patch.object(tensor_core_network, "load_kernels") as load_kernels:
             solver = self.stepped(network="float32")
@@ -464,7 +569,7 @@ class TestSolverChoice(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Warp compiles sm_80 or newer, got cpu"):
             SolverNeuralSoftOptimizer(two_tetrahedra("cpu"), self.weights, dt=DT, network="tensor_core")
         other = reference.random_weights(self.rng, 16, 2)
-        with self.assertRaisesRegex(ValueError, "width 96 and depth 1, got width 16 and depth 2"):
+        with self.assertRaisesRegex(ValueError, "rows of a slot need a number of columns that is a multiple of 32"):
             SolverNeuralSoftOptimizer(self.model, other, dt=DT, network="tensor_core")
         for name in ("fp32", "Auto", None, 32):
             message = f"one of 'auto', 'tensor_core', 'float32', got {name!r}"
@@ -586,7 +691,7 @@ class TestTensorCoreNetwork(unittest.TestCase):
                 weights = reference.random_weights(rng, 96, 1)
                 episode = draw_episode(rng, edges, fixed)
                 networks = self.networks(weights, episode)
-                self.assertEqual(networks[0][0]._update.arrays.slots, 2 * ((vertex_count + 1) // 2))
+                self.assertEqual(networks[0][0]._stages[1].arrays.slots, 2 * ((vertex_count + 1) // 2))
                 self.assert_follows(networks, episode)
 
     @unittest.skipUnless(importlib.util.find_spec("pxr") is not None, "Install the examples extra for USD assets")
@@ -602,6 +707,31 @@ class TestTensorCoreNetwork(unittest.TestCase):
             with self.subTest(gradient_scale=gradient_scale):
                 episode = draw_episode(rng, edges, fixed, gradient_scale=gradient_scale)
                 self.assert_follows(networks, episode, BUNDLED_PEAK_TOLERANCE, BUNDLED_RMS_TOLERANCE)
+
+    def test_the_kernels_follow_the_float32_network_for_other_declarations_eagerly_and_recorded(self):
+        rng = np.random.default_rng(32)
+        edges = grid_edges((8, 8, 8))
+        fixed = fixed_rows(rng, 729)
+        # One draw of each number of stages. A network of one stage adds to the sums that the evaluation clears.
+        drawn = {len(declaration.stages): declaration for declaration in map(reference.drawn_declaration, [rng] * 12)}
+        self.assertEqual(set(drawn), {1, 2, 3})
+        for declaration in (bundled(64, 2), bundled(256, 1), VARIANT, *drawn.values()):
+            weights = reference.drawn_weights(rng, declaration)
+            with self.subTest(stages=declaration.stages):
+                networks = self.networks(weights, draw_episode(rng, edges, fixed))
+                for gradient_scale in (1.0, 1.0e3):
+                    episode = draw_episode(rng, edges, fixed, gradient_scale=gradient_scale)
+                    expected = self.assert_follows(networks, episode, OTHER_PEAK_TOLERANCE, OTHER_RMS_TOLERANCE)
+                    self.assertGreater(root_mean_square(expected[~fixed]), 0.01)
+                network, arrays = networks[0]
+                eager = outputs(arrays)
+                with wp.ScopedCapture(device=DEVICE) as capture:
+                    network.evaluate()
+                for _ in range(2):
+                    arrays["update"].zero_()
+                    wp.capture_launch(capture.graph)
+                    for recorded, ours in zip(outputs(arrays), eager, strict=True):
+                        np.testing.assert_array_equal(recorded, ours)
 
     def test_a_zero_gradient_gives_the_update_of_the_float32_network(self):
         rng = np.random.default_rng(5)
@@ -638,7 +768,7 @@ class TestTensorCoreNetwork(unittest.TestCase):
         for layer in ("input_encoder.2", "blocks.0.projection", "blocks.0.mlp.2"):
             for kind in ("weight", "bias"):
                 arrays[f"{layer}.{kind}"] = arrays[f"{layer}.{kind}"] / np.float32(256.0)
-        weights = NetworkWeights(96, 1, arrays)
+        weights = NetworkWeights(bundled(), arrays)
         episode = draw_episode(rng, edges, fixed)
         self.assert_follows(self.networks(weights, episode), episode)
 
@@ -870,7 +1000,7 @@ class TestTensorCoreNetwork(unittest.TestCase):
             arrays = {name: array.copy() for name, array in weights.arrays.items()}
             for name, index, value in entries:
                 arrays[name][index] = value
-            return NetworkWeights(96, 1, arrays)
+            return NetworkWeights(bundled(), arrays)
 
         # Float16 ends at 65504. The second set is inside that range as it stands: only the product with the
         # LayerNorm weight that the kernels fold into the layer behind it leaves the range.
@@ -913,7 +1043,7 @@ class TestTensorCoreNetwork(unittest.TestCase):
         arrays = {key: array.copy() for key, array in weights.arrays.items()}
         arrays["scale_head.0.weight"] *= 1.0e9
         arrays["scale_head.2.weight"] *= 1.0e9
-        large = NetworkWeights(96, 1, arrays)
+        large = NetworkWeights(bundled(), arrays)
         episode = draw_episode(rng, edges, fixed)
         (update, new_log_scale), (_, expected) = (
             evaluate(cls, large, episode) for cls in (TensorCoreNetwork, ReferenceNetwork)
@@ -967,7 +1097,7 @@ def pinned_weights() -> NetworkWeights:
     A linear layer has entries within 1/4, 1/8 or 1/16 for 9, 96 or 384 inputs, a LayerNorm gains from 0.5 to 1.5
     and offsets within 0.25.
     """
-    shapes = parameter_shapes(96, 1)
+    shapes = bundled().shapes
     arrays = {}
     for index, (name, shape) in enumerate(shapes.items()):
         layer, kind = name.rsplit(".", 1)
@@ -979,7 +1109,7 @@ def pinned_weights() -> NetworkWeights:
             inputs = shapes[f"{layer}.weight"][1]
             values = whole_numbers(count, index, -32, 32) / {9: 128.0, 96: 256.0, 384: 512.0}[inputs]
         arrays[name] = values.reshape(shape).astype(np.float32)
-    return NetworkWeights(96, 1, arrays)
+    return NetworkWeights(bundled(), arrays)
 
 
 def pinned_episode(name: str):
@@ -1015,7 +1145,7 @@ def pinned_episode(name: str):
 
 def stage_digests(network: TensorCoreNetwork) -> dict[str, str]:
     """SHA-256 of what the two stages of ``network`` left: the rows of both slots, the direction, the pooled sums."""
-    arrays = {"stored": network._encode.arrays.stored, "direction": network._direction, "pool": network._pool}
+    arrays = {"stored": network._stages[0].arrays.stored, "direction": network._direction, "pool": network._pool}
     return {name: hashlib.sha256(array.numpy().tobytes()).hexdigest() for name, array in arrays.items()}
 
 
@@ -1040,7 +1170,7 @@ STAGE_DIGESTS = {
 @unittest.skipUnless(AVAILABLE, NEEDS_TENSOR_CORES)
 class TestStageBits(unittest.TestCase):
     def test_the_two_stages_give_the_recorded_bits_on_pinned_inputs(self):
-        """The stages ``ENCODE`` and ``UPDATE`` repeat, bit for bit, what was recorded for them; see ``STAGE_DIGESTS``.
+        """The two stages of the bundled network repeat, bit for bit, what was recorded for them; see ``STAGE_DIGESTS``.
 
         A change that keeps the function and rounds another way fails here and nowhere else: an addition taken
         behind the products of its layer instead of before them ("Order of an addition" in ``stage.py``), another

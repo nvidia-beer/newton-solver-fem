@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
-"""The weights keep their values in a file, and the float32 Warp network computes the function of the float64 reference.
+"""A declaration fits the frame or is refused, the weights keep their values and their declaration in a file, and
+the float32 Warp network computes the function of the float64 reference for any declaration.
 
 That holds for the non-finite inputs tested below as well: with a free vertex a NaN reaches the outputs as it does
 in the reference. With every vertex fixed a NaN step scale stays on its own axis, where the reference has three.
@@ -9,6 +10,7 @@ in the reference. With every vertex fixed a NaN step scale stays on its own axis
 import dataclasses
 import importlib.util
 import itertools
+import json
 import math
 import os
 import sys
@@ -19,6 +21,8 @@ from pathlib import Path
 import numpy as np
 import warp as wp
 
+import newton_solver_fem
+from newton_solver_fem._src.solvers.neural_soft_optimizer.declaration import NetworkDeclaration, bundled
 from newton_solver_fem._src.solvers.neural_soft_optimizer.network import (
     SUM_BLOCK,
     MeshNeighbours,
@@ -29,9 +33,7 @@ from newton_solver_fem._src.solvers.neural_soft_optimizer.weights import (
     FORMAT_VERSION,
     MIN_LOG_SCALE,
     NetworkWeights,
-    fold_layer_norms,
     load_weights,
-    parameter_shapes,
     save_weights,
 )
 
@@ -43,6 +45,14 @@ _SPEC = importlib.util.spec_from_file_location(
 reference = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = reference
 _SPEC.loader.exec_module(reference)
+
+# The second declaration of the repository, loaded by its path as well.
+_SPEC = importlib.util.spec_from_file_location(
+    "network_variant", Path(__file__).parents[1] / "tools" / "network_variant.py"
+)
+network_variant = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(network_variant)
+VARIANT = network_variant.DECLARATION
 
 DEVICE = os.environ.get("NEWTON_TEST_DEVICE", "cpu")
 ON_CUDA = wp.get_device(DEVICE).is_cuda
@@ -96,22 +106,13 @@ def evaluate(weights: NetworkWeights, episode, device=DEVICE) -> tuple[np.ndarra
     return outputs(arrays)
 
 
-def expected(weights, episode) -> tuple[np.ndarray, np.ndarray]:
-    """Outputs of the float64 reference for ``episode``; ``weights`` are a ``NetworkWeights`` or a mapping."""
+def expected(weights: NetworkWeights, episode) -> tuple[np.ndarray, np.ndarray]:
+    """Outputs of the float64 reference for ``episode``: the frame around the stages that ``weights`` declare."""
     batch = reference.pack([episode])
+    inputs = (batch.neighbours, batch.fixed, batch.gradient, batch.last_gradient, batch.last_update, batch.log_scale[0])
     # NumPy warns where the inputs of a case are not finite; the outputs are compared as they come.
     with np.errstate(invalid="ignore", over="ignore"):
-        update, new_log_scale = reference.forward(
-            getattr(weights, "arrays", weights),
-            batch.neighbours,
-            batch.fixed,
-            batch.episode_sizes,
-            batch.gradient,
-            batch.last_gradient,
-            batch.last_update,
-            batch.log_scale,
-        )
-    return update, new_log_scale[0]
+        return reference.declared_forward(weights.declaration.stages, weights.arrays, *inputs)
 
 
 def with_entry(episode, name: str, index, value: float):
@@ -149,7 +150,7 @@ def scale_head_adding(weights: NetworkWeights, increment: float) -> NetworkWeigh
     arrays["scale_head.2.weight"][:] = 0.0
     # The increment is 2 tanh(z / 2) - 1 for the output z of the scale head.
     arrays["scale_head.2.bias"][:] = 2.0 * math.atanh(0.5 * (increment + 1.0))
-    return NetworkWeights(weights.width, weights.depth, arrays)
+    return NetworkWeights(weights.declaration, arrays)
 
 
 @wp.kernel(enable_backward=False)
@@ -176,29 +177,165 @@ def _feed_back(
         proceed[0] = wp.where(count[0] < limit, 1, 0)
 
 
-class TestNetworkWeights(unittest.TestCase):
-    def test_width_96_and_depth_1_hold_113574_parameters(self):
-        shapes = parameter_shapes(96, 1)
+def refused_declarations():
+    """Yield the message, the stages and the units of declarations that do not fit the frame, one fault each."""
+    first = [("input", 9), ("linear", "a"), ("silu",), ("layer_norm",), ("pool",), ("store", 0)]
+    second = [("neighbour_mean", 0, 8), ("linear", "d"), ("tanh",), ("output", 3)]
+    units = {"a": 8, "d": 3, "scale_head.0": 4}
+    yield "has no step .*'swish'", [[*first[:2], ("swish",), *first[3:]], second], units
+    yield "has no step .*'lanes'", [[("lanes", 9), *first[1:]], second], units
+    yield "has no step .*'clear_pool'", [[first[0], ("clear_pool", 8), *first[1:]], second], units
+    yield "has no step .*'store'", [[*first[:-1], ("store",)], second], units
+    yield "names .str. and numbers .int.", [[*first[:-1], ("store", 0.0)], second], units
+    yield r'begins with \("input", 9\)', [[("input", 12), *first[1:]], second], units
+    yield 'every later stage with a "neighbour_mean"', [first, [("input", 9), *second[1:]]], units
+    yield 'every later stage with a "neighbour_mean"', [first, []], units
+    yield '"neighbour_mean" can only be the first', [[*first, ("neighbour_mean", 0, 8)], second], units
+    yield (
+        "reads 8 columns from slot 1, which the stages before stored with None",
+        [
+            first,
+            [("neighbour_mean", 1, 8), *second[1:]],
+        ],
+        units,
+    )
+    yield (
+        "reads 16 columns from slot 0, which the stages before stored with 8",
+        [
+            first,
+            [("neighbour_mean", 0, 16), *second[1:]],
+        ],
+        units,
+    )
+    yield "adds a row of None columns to one of 8", [[*first[:2], ("add",), *first[2:]], second], units
+    yield "adds a row of 9 columns to one of 8", [[first[0], ("keep",), first[1], ("add",), *first[2:]], second], units
+    yield 'One step of the stages is "pool".*; 0 are', [[*first[:4], first[5]], second], units
+    yield 'One step of the stages is "pool".*; 2 are', [first, [second[0], ("pool",), *second[1:]]], units
+    yield "The last stage ends with", [first, second[:-1]], units
+    yield "The last stage ends with", [first, [*second[:2], ("silu",), second[3]]], units
+    yield "The last stage ends with", [first, [*second[:3], ("output", 2)]], units
+    yield "The last stage ends with", [], units
+    yield "the layer 'd' has 4 units", [first, second], units | {"d": 4}
+    yield 'the stages hold 2 "output" steps', [[*first[:3], ("output", 3), *first[3:]], second], units
+    yield "The layer 'a' needs its number of units", [first, second], {"d": 3, "scale_head.0": 4}
+    yield "The layer 'scale_head.0' needs its number of units", [first, second], {"a": 8, "d": 3}
+    for wrong in (0, -4, 8.0, True, "8", np.int64(8)):
+        yield "The layer 'a' needs its number of units", [first, second], units | {"a": wrong}
+    yield r"names \['b'\], which no step", [first, second], units | {"b": 8}
+    yield (
+        r"'a.weight' is named for the shapes \(8, 9\) and \(8, 8\)",
+        [[*first[:3], first[1], *first[3:]], second],
+        units,
+    )
+
+
+class TestDeclaration(unittest.TestCase):
+    def test_the_bundled_family_holds_113574_parameters_at_width_96_and_depth_1(self):
+        shapes = bundled().shapes
         self.assertEqual(sum(math.prod(shape) for shape in shapes.values()), 113574)
         self.assertEqual(reference.random_weights(np.random.default_rng(0), 96, 1).parameter_count, 113574)
+        self.assertEqual(bundled().stages, bundled(96, 1).stages)
 
-    def test_saved_weights_load_back_bit_for_bit(self):
-        weights = reference.random_weights(np.random.default_rng(1), 24, 2)
+    def test_the_shapes_follow_the_steps_and_end_with_the_scale_head(self):
+        self.assertEqual(
+            VARIANT.shapes,
+            {
+                "encoder.weight": (64, 9),
+                "encoder.bias": (64,),
+                "rounds.0.weight": (64, 64),
+                "rounds.0.bias": (64,),
+                "rounds.1.weight": (64, 64),
+                "rounds.1.bias": (64,),
+                "norm.weight": (64,),
+                "norm.bias": (64,),
+                "direction.0.weight": (32, 64),
+                "direction.0.bias": (32,),
+                "direction.1.weight": (3, 32),
+                "direction.1.bias": (3,),
+                "scale_head.0.weight": (32, 64),
+                "scale_head.0.bias": (32,),
+                "scale_head.2.weight": (3, 32),
+                "scale_head.2.bias": (3,),
+            },
+        )
+        self.assertEqual(list(VARIANT.shapes)[-4:], [name for name in bundled(8, 3).shapes if "scale_head" in name])
+        # A name at two steps is one set of parameters, and a step may be given as a list or as its name alone.
+        shared = NetworkDeclaration(
+            [
+                [["input", 9], ["linear", "a"], "silu", ["linear", "b"], ["linear", "b"], "layer_norm", "pool"]
+                + [["linear", "d"], "tanh", ["output", 3]]
+            ],
+            {"a": 8, "b": 8, "d": 3, "scale_head.0": 4},
+        )
+        self.assertEqual(shared.shapes["b.weight"], (8, 8))
+        self.assertEqual(len(shared.shapes), 10)
+        self.assertEqual(shared.stages[0][2:4], (("silu",), ("linear", "b")))
+
+    def test_what_does_not_fit_the_frame_is_refused_with_the_reason(self):
+        for message, stages, units in refused_declarations():
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                NetworkDeclaration(stages, units)
+
+    def test_width_and_depth_of_the_bundled_family_are_positive_integers(self):
+        declaration = bundled(np.int64(8), np.int32(2))
+        self.assertEqual(declaration.stages, bundled(8, 2).stages)
+        self.assertTrue(all(type(units) is int for units in declaration.units.values()))
+        for width, depth in ((8.0, 2), (8, 2.0), ("8", 2), (0, 2), (8, 0), (np.float32(8.0), 2)):
+            with self.subTest(width=width, depth=depth), self.assertRaisesRegex(ValueError, "positive integers"):
+                bundled(width, depth)
+
+
+def header(declaration: NetworkDeclaration) -> dict:
+    """The entries that ``save_weights`` writes in front of the arrays of ``declaration``."""
+    text = json.dumps({"stages": declaration.stages, "units": declaration.units})
+    return {"format_version": np.int64(FORMAT_VERSION), "declaration": np.array(text)}
+
+
+OLD_HEADER = {"format_version": np.int64(1), "width": np.int64(8), "depth": np.int64(1)}
+"""The entries of a file of format version 1, which held the bundled family at a width and a depth."""
+
+
+class TestNetworkWeights(unittest.TestCase):
+    def test_saved_weights_load_back_bit_for_bit_with_their_declaration(self):
+        rng = np.random.default_rng(1)
+        for declaration in (
+            bundled(24, 2),
+            bundled(np.int64(8), np.int32(1)),
+            VARIANT,
+            reference.drawn_declaration(rng),
+        ):
+            weights = reference.drawn_weights(rng, declaration)
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "weights.bin"
+                save_weights(path, weights)
+                # The file keeps the given name instead of gaining a suffix.
+                self.assertEqual([entry.name for entry in Path(directory).iterdir()], ["weights.bin"])
+                loaded = load_weights(path)
+            self.assertEqual(loaded.declaration.stages, declaration.stages)
+            self.assertEqual(loaded.declaration.units, declaration.units)
+            self.assertEqual(list(loaded.arrays), list(weights.arrays))
+            for name, array in weights.arrays.items():
+                self.assertEqual(loaded.arrays[name].dtype, np.float32)
+                np.testing.assert_array_equal(loaded.arrays[name], array)
+
+    def test_a_file_of_format_version_1_loads_as_the_bundled_family(self):
+        weights = reference.random_weights(np.random.default_rng(5), 8, 3)
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "weights.bin"
-            save_weights(path, weights)
-            # The file keeps the given name instead of gaining a suffix.
-            self.assertEqual([entry.name for entry in Path(directory).iterdir()], ["weights.bin"])
+            path = Path(directory) / "old.npz"
+            np.savez(path, **dict(OLD_HEADER, depth=np.int64(3)), **weights.arrays)
             loaded = load_weights(path)
-        self.assertEqual((loaded.width, loaded.depth), (24, 2))
-        self.assertEqual(list(loaded.arrays), list(weights.arrays))
+        self.assertEqual(loaded.declaration.stages, bundled(8, 3).stages)
+        self.assertEqual(loaded.declaration.units, bundled(8, 3).units)
         for name, array in weights.arrays.items():
-            self.assertEqual(loaded.arrays[name].dtype, np.float32)
             np.testing.assert_array_equal(loaded.arrays[name], array)
+        # The weights the package brings are such a file.
+        asset = Path(newton_solver_fem.__file__).parent / "examples" / "assets" / "neural_soft_optimizer.npz"
+        with np.load(asset) as file:
+            self.assertEqual({name: int(file[name]) for name in OLD_HEADER}, dict(OLD_HEADER, width=96))
+        self.assertEqual(load_weights(asset).declaration.stages, bundled().stages)
 
     def test_loading_rejects_a_missing_an_extra_and_a_wrongly_shaped_array(self):
         weights = reference.random_weights(np.random.default_rng(2), 8, 1)
-        header = {"format_version": np.int64(FORMAT_VERSION), "width": np.int64(8), "depth": np.int64(1)}
         missing = {name: array for name, array in weights.arrays.items() if name != "output_norm.bias"}
         extra = dict(weights.arrays, stray=np.zeros(3, dtype=np.float32))
         reshaped = dict(weights.arrays)
@@ -212,23 +349,28 @@ class TestNetworkWeights(unittest.TestCase):
             "array 'input_encoder.0.bias' of type float64": retyped,
         }
         with tempfile.TemporaryDirectory() as directory:
-            for index, (message, arrays) in enumerate(cases.items()):
-                path = Path(directory) / f"case{index}.npz"
-                np.savez(path, **header, **arrays)
-                with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+            path = Path(directory) / "case.npz"
+            for (message, arrays), entries in itertools.product(cases.items(), (OLD_HEADER, header(bundled(8, 1)))):
+                np.savez(path, **entries, **arrays)
+                with self.subTest(message=message, entries=list(entries)), self.assertRaisesRegex(ValueError, message):
                     load_weights(path)
-            path = Path(directory) / "future.npz"
-            np.savez(path, **dict(header, format_version=np.int64(FORMAT_VERSION + 1)), **weights.arrays)
-            with self.assertRaisesRegex(ValueError, "format version"):
-                load_weights(path)
-            path = Path(directory) / "headless.npz"
+            for version in (0, FORMAT_VERSION + 1):
+                np.savez(path, **dict(header(bundled(8, 1)), format_version=np.int64(version)), **weights.arrays)
+                with self.assertRaisesRegex(ValueError, f"format version .*{version}.*reads 1 and {FORMAT_VERSION}"):
+                    load_weights(path)
             np.savez(path, **weights.arrays)
-            with self.assertRaisesRegex(ValueError, "header"):
+            with self.assertRaisesRegex(ValueError, "header entry 'format_version'"):
+                load_weights(path)
+            # Each version has its own header: the width and the depth, or the declaration.
+            np.savez(path, **dict(OLD_HEADER, format_version=np.int64(FORMAT_VERSION)), **weights.arrays)
+            with self.assertRaisesRegex(ValueError, r"lacks the header entries \['declaration'\]"):
+                load_weights(path)
+            np.savez(path, format_version=np.int64(1), width=np.int64(8), **weights.arrays)
+            with self.assertRaisesRegex(ValueError, r"lacks the header entries \['depth'\]"):
                 load_weights(path)
 
-    def test_loading_rejects_a_single_array_a_damaged_file_and_a_header_that_is_not_integer_scalars(self):
+    def test_loading_rejects_a_single_array_a_damaged_file_and_a_header_of_another_kind(self):
         weights = reference.random_weights(np.random.default_rng(18), 8, 1)
-        header = {"format_version": np.int64(FORMAT_VERSION), "width": np.int64(8), "depth": np.int64(1)}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "array.npy"
             np.save(path, weights.arrays["output_norm.weight"])
@@ -252,10 +394,34 @@ class TestNetworkWeights(unittest.TestCase):
                 "list": np.array([8, 8]),
                 "boolean": np.True_,
             }
+            path = Path(directory) / "case.npz"
             for label, width in entries.items():
-                path = Path(directory) / f"{label}.npz"
-                np.savez(path, **dict(header, width=width), **weights.arrays)
+                np.savez(path, **dict(OLD_HEADER, width=width), **weights.arrays)
                 with self.subTest(width=label), self.assertRaisesRegex(ValueError, "integer scalars"):
+                    load_weights(path)
+            for label, version in {"fraction": np.float64(2.0), "list": np.array([2]), "text": np.array("2")}.items():
+                np.savez(path, **dict(header(bundled(8, 1)), format_version=version), **weights.arrays)
+                with self.subTest(version=label), self.assertRaisesRegex(ValueError, "format version"):
+                    load_weights(path)
+            # The declaration is one text, which declares a network that fits the frame.
+            declared = json.loads(str(header(bundled(8, 1))["declaration"]))
+            texts = {
+                "a text as its header entries": np.int64(3),
+                "a text as its header entries .": np.array(["{}", "{}"]),
+                "declaration that cannot be read: Expecting": np.array("{"),
+                "declaration that cannot be read: .*argument after": np.array("[1, 2]"),
+                "declaration that cannot be read: .*missing 1 required": np.array(json.dumps({"stages": []})),
+                "declaration that cannot be read: .*unexpected keyword": np.array(json.dumps(dict(declared, width=8))),
+                "declaration that cannot be read: The last stage ends": np.array(
+                    json.dumps(dict(declared, stages=[*declared["stages"][:-1], declared["stages"][-1][:-1]]))
+                ),
+                "declaration that cannot be read: The arguments of a step": np.array(
+                    json.dumps(dict(declared, stages=[[["input", 9], ["linear", ["a"]]]]))
+                ),
+            }
+            for message, text in texts.items():
+                np.savez(path, **dict(header(bundled(8, 1)), declaration=text), **weights.arrays)
+                with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                     load_weights(path)
 
     def test_a_file_with_one_byte_lost_inserted_or_changed_is_refused_as_damaged(self):
@@ -287,46 +453,12 @@ class TestNetworkWeights(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 load_weights(Path(directory) / "absent.npz")
 
-    def test_width_and_depth_may_be_numpy_integers_and_are_kept_as_python_integers(self):
-        arrays = reference.random_weights(np.random.default_rng(19), 8, 2).arrays
-        weights = NetworkWeights(np.int64(8), np.int32(2), arrays)
-        self.assertEqual((type(weights.width), weights.width, type(weights.depth), weights.depth), (int, 8, int, 2))
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "weights.npz"
-            save_weights(path, weights)
-            loaded = load_weights(path)
-        self.assertEqual((type(loaded.width), loaded.width, type(loaded.depth), loaded.depth), (int, 8, int, 2))
-        for width, depth in ((8.0, 2), (8, 2.0), ("8", 2), (0, 2), (8, 0), (np.float32(8.0), 2)):
-            with self.subTest(width=width, depth=depth), self.assertRaisesRegex(ValueError, "positive integers"):
-                NetworkWeights(width, depth, arrays)
-
     def test_non_finite_weights_are_rejected(self):
         arrays = dict(reference.random_weights(np.random.default_rng(3), 8, 1).arrays)
         arrays["direction_head.0.weight"] = arrays["direction_head.0.weight"].copy()
         arrays["direction_head.0.weight"][0, 0] = np.nan
         with self.assertRaisesRegex(ValueError, "'direction_head.0.weight' with non-finite"):
-            NetworkWeights(8, 1, arrays)
-
-    def test_folded_layer_norms_reproduce_the_network_in_float64(self):
-        rng = np.random.default_rng(4)
-        weights = reference.random_weights(rng, 16, 2)
-        episode = grid_episode(rng, (2, 2, 2), fixed_count=2)
-        unfolded = {name: array.astype(np.float64) for name, array in weights.arrays.items()}
-        folded = fold_layer_norms(weights)
-        self.assertTrue(all(array.dtype == np.float64 for array in folded.values()))
-        removed = {"blocks.0.norm2", "blocks.1.norm2", "output_norm"}
-        self.assertEqual(
-            set(unfolded) - set(folded), {f"{norm}.{part}" for norm in removed for part in ("weight", "bias")}
-        )
-        update, log_scale = expected(unfolded, episode)
-        folded_update, folded_log_scale = expected(folded, episode)
-        self.assertGreater(np.abs(update).max(), 1.0e-6)
-        # Folding reorders float64 products and sums; relative to the step scale that is rounding of order 1e-16
-        # per operation, far below this bound, while a wrong fold changes the direction by order one.
-        np.testing.assert_allclose(
-            folded_update / np.exp(log_scale), update / np.exp(log_scale), rtol=0.0, atol=1.0e-12
-        )
-        np.testing.assert_allclose(folded_log_scale, log_scale, rtol=0.0, atol=1.0e-12)
+            NetworkWeights(bundled(8, 1), arrays)
 
 
 class TestMeshNeighbours(unittest.TestCase):
@@ -411,6 +543,32 @@ class TestReferenceNetwork(unittest.TestCase):
                 largest = max(largest, float(np.abs(update / np.exp(new_log_scale)).max()))
         # The cases exercise the direction head: some direction comes close to its bound of one.
         self.assertGreater(largest, 0.5)
+
+    def test_the_declared_bundled_family_is_the_network_written_out_in_the_reference(self):
+        rng = np.random.default_rng(30)
+        episode = grid_episode(rng, (6, 5, 4), fixed_count=3)
+        batch = dataclasses.astuple(reference.pack([episode]))
+        for width, depth in ((16, 2), (96, 1)):
+            weights = reference.random_weights(rng, width, depth)
+            update, new_log_scale = reference.forward(weights.arrays, *batch)
+            declared_update, declared_log_scale = expected(weights, episode)
+            self.assertGreater(np.abs(update).max(), 1.0e-6)
+            # Both are float64; they differ by the order of a few sums, rounding of order 1e-16 per operation.
+            step = np.exp(new_log_scale[0])
+            np.testing.assert_allclose(declared_update / step, update / step, rtol=0.0, atol=1.0e-12)
+            np.testing.assert_allclose(declared_log_scale, new_log_scale[0], rtol=0.0, atol=1.0e-12)
+
+    def test_outputs_equal_the_reference_for_the_second_declaration_and_for_drawn_ones(self):
+        rng = np.random.default_rng(31)
+        declarations = [VARIANT, *(reference.drawn_declaration(rng) for _ in range(8))]
+        # The draws hold one, two and three stages, and a "pool" in the first and in the last of them.
+        self.assertEqual({len(declaration.stages) for declaration in declarations}, {1, 2, 3})
+        for declaration, cells in itertools.product(declarations, ((2, 2, 2), (6, 5, 4))):
+            weights = reference.drawn_weights(rng, declaration)
+            episode = grid_episode(rng, cells, fixed_count=3)
+            with self.subTest(stages=declaration.stages, cells=cells):
+                update, _ = self.assert_equals_the_reference(weights, episode)
+                self.assertGreater(np.abs(update).max(), 0.0)
 
     def test_a_zero_gradient_gives_the_finite_update_of_the_reference(self):
         rng = np.random.default_rng(11)
@@ -586,7 +744,7 @@ class TestReferenceNetwork(unittest.TestCase):
             with self.subTest(width=width):
                 self.assert_equals_the_reference(reference.random_weights(rng, width, 2), episode)
         for width in (6, 10, 97):
-            with self.subTest(width=width), self.assertRaisesRegex(ValueError, f"multiple of 4, got {width}"):
+            with self.subTest(width=width), self.assertRaisesRegex(ValueError, f"multiple of 4 units, got {width}"):
                 ReferenceNetwork(reference.random_weights(rng, width, 1), episode.edges, episode.fixed, device=DEVICE)
 
     def test_evaluation_leaves_the_inputs_and_repeats_its_bits(self):
@@ -685,7 +843,7 @@ class TestRecordedReferenceNetwork(unittest.TestCase):
             # Recording runs nothing.
             np.testing.assert_array_equal(arrays["update"].numpy(), 7.0)
             for gradient_scale in (1.0, 30.0):
-                with self.subTest(width=weights.width, gradient_scale=gradient_scale):
+                with self.subTest(parameters=weights.parameter_count, gradient_scale=gradient_scale):
                     assign(arrays, grid_episode(self.rng, cells, gradient_scale=gradient_scale))
                     wp.capture_launch(capture.graph)
                     replayed = outputs(arrays)
@@ -754,7 +912,7 @@ class TestRecordedReferenceNetwork(unittest.TestCase):
 
     def test_evaluations_in_a_captured_loop_equal_the_eager_loop(self):
         for weights, cells in self.cases:
-            with self.subTest(width=weights.width):
+            with self.subTest(parameters=weights.parameter_count):
                 self.captured_loop(weights, cells)
 
 

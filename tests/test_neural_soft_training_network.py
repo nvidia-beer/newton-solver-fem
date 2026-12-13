@@ -14,12 +14,12 @@ import numpy as np
 import warp as wp
 
 from newton_solver_fem._src.solvers.neural_soft_optimizer import training_network
+from newton_solver_fem._src.solvers.neural_soft_optimizer.declaration import bundled
 from newton_solver_fem._src.solvers.neural_soft_optimizer.network import ReferenceNetwork
 from newton_solver_fem._src.solvers.neural_soft_optimizer.training_network import ParameterLayout, TrainingNetwork
 from newton_solver_fem._src.solvers.neural_soft_optimizer.weights import (
     INITIAL_LOG_SCALE,
     LAYER_NORM_EPSILON,
-    parameter_shapes,
 )
 
 # The float64 reference is loaded by its path, so that this module runs under discovery from the tests folder and
@@ -153,7 +153,7 @@ class TestParameterLayout(unittest.TestCase):
         for width, depth in ((8, 1), (16, 2), (96, 1)):
             with self.subTest(width=width, depth=depth):
                 layout = ParameterLayout(width, depth)
-                shapes = parameter_shapes(width, depth)
+                shapes = bundled(width, depth).shapes
                 self.assertEqual(layout.shapes, shapes)
                 self.assertEqual(layout.count, sum(math.prod(shape) for shape in shapes.values()))
                 self.assertEqual(len(np.unique(layout.index)), layout.count)
@@ -308,7 +308,7 @@ class TestTrainingNetwork(unittest.TestCase):
         # of the third above it.
         arrays["scale_head.2.weight"] = np.zeros_like(arrays["scale_head.2.weight"])
         arrays["scale_head.2.bias"] = np.zeros_like(arrays["scale_head.2.bias"])
-        weights = type(weights)(8, 1, arrays)
+        weights = type(weights)(weights.declaration, arrays)
         episode = reference.random_episode(rng, reference.grid_tetrahedra((1, 2, 2)), fixed_count=1)
         episode = dataclasses.replace(episode, log_scale=np.array((-19.0, -25.0, -18.0), dtype=np.float32))
         upstream = upstream_of(rng, [episode])
@@ -337,7 +337,7 @@ class TestTrainingNetwork(unittest.TestCase):
         arrays["direction_head.2.bias"] = np.zeros_like(arrays["direction_head.2.bias"])
         arrays["scale_head.2.weight"] = np.zeros_like(arrays["scale_head.2.weight"])
         arrays["scale_head.2.bias"] = np.full_like(arrays["scale_head.2.bias"], math.log(3.0))
-        weights = type(weights)(8, 1, arrays)
+        weights = type(weights)(weights.declaration, arrays)
         episodes = [reference.random_episode(rng, reference.grid_tetrahedra((1, 1, 2)), fixed_count=2)]
         result = Evaluation(weights, episodes, upstream_of(rng, episodes))
         self.assertTrue(np.all(result.update == 0.0))

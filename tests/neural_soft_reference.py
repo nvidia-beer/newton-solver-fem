@@ -64,7 +64,8 @@ from collections.abc import Callable, Mapping, Sequence
 
 import numpy as np
 
-from newton_solver_fem._src.solvers.neural_soft_optimizer.weights import NetworkWeights, parameter_shapes
+from newton_solver_fem._src.solvers.neural_soft_optimizer.declaration import NetworkDeclaration, bundled
+from newton_solver_fem._src.solvers.neural_soft_optimizer.weights import NetworkWeights
 
 SENTINEL = -1
 """Entry of an unused slot of a neighbour table."""
@@ -92,7 +93,7 @@ the difference formula, a smaller one the rounding of the differences.
 """
 
 Weights = Mapping[str, np.ndarray]
-"""Parameters by name: ``NetworkWeights.arrays``, float64 copies of them or the set of ``fold_layer_norms``."""
+"""Parameters by name: ``NetworkWeights.arrays`` or float64 copies of them."""
 
 
 def episode_rows(episode_sizes: np.ndarray) -> list[slice]:
@@ -123,13 +124,10 @@ def layer_norm(weights: Weights, name: str, x: np.ndarray) -> np.ndarray:
     """LayerNorm ``name`` over the last axis: ``y = gamma * (x - m) / sqrt(v + LAYER_NORM_EPSILON) + beta``.
 
     ``m`` is the mean of the row and ``v`` the mean of its squared deviations from ``m`` (divided by the width, not
-    by the width minus one). A folded parameter set, which no longer holds ``gamma`` and ``beta`` of this norm,
-    has ``gamma = 1`` and ``beta = 0``.
+    by the width minus one).
     """
     centred = x - x.mean(axis=-1, keepdims=True)
     normed = centred / np.sqrt(np.square(centred).mean(axis=-1, keepdims=True) + LAYER_NORM_EPSILON)
-    if f"{name}.weight" not in weights:
-        return normed
     return normed * weights[f"{name}.weight"] + weights[f"{name}.bias"]
 
 
@@ -362,6 +360,77 @@ def forward(
     return compose(fixed, episode_sizes, log_scale, direction, increment)
 
 
+FUNCTIONS = {"silu": silu, "gelu": gelu, "relu": lambda u: np.maximum(u, 0.0), "tanh": np.tanh}
+"""The activation steps of a stage by name."""
+
+
+def float64_stages(stages, parameters, x, sources=None, epsilon=LAYER_NORM_EPSILON) -> dict:
+    """The stages in float64 NumPy, one after the other: ``outputs``, the mean ``pooled`` and the slots ``stored``.
+
+    The steps are those of ``tensor_cores/stage.py``, which a declaration of the optimizer network is written in.
+    ``x`` holds the rows that the first stage reads and ``sources[i]`` lists the rows whose mean a
+    ``"neighbour_mean"`` step gives row ``i``; an empty list gives zero.
+    """
+    result = {"stored": {}}
+    for steps in stages:
+        value = kept = None
+        for step in steps:
+            kind, *arguments = (step,) if isinstance(step, str) else step
+            if kind in ("input", "lanes"):
+                value = np.asarray(x, dtype=np.float64)
+            elif kind == "neighbour_mean":
+                rows = result["stored"][arguments[0]]
+                value = np.stack([rows[list(s)].mean(axis=0) if len(s) else 0.0 * rows[0] for s in sources])
+            elif kind == "linear":
+                weight = np.asarray(parameters[f"{arguments[0]}.weight"], dtype=np.float64)
+                value = value @ weight.T + parameters[f"{arguments[0]}.bias"]
+            elif kind in FUNCTIONS:
+                value = FUNCTIONS[kind](value)
+            elif kind == "layer_norm":
+                value = value - value.mean(axis=1, keepdims=True)
+                value = value / np.sqrt(np.square(value).mean(axis=1, keepdims=True) + epsilon)
+                if arguments:
+                    value = value * parameters[f"{arguments[0]}.weight"] + parameters[f"{arguments[0]}.bias"]
+            elif kind == "keep":
+                kept = value
+            elif kind == "add":
+                value = value + (result["stored"][arguments[0]] if arguments else kept)
+            elif kind == "store":
+                result["stored"][arguments[0]] = value
+            elif kind == "pool":
+                result["pooled"] = value.mean(axis=0)
+            elif kind == "output":
+                result["outputs"] = value[:, : arguments[0]]
+            elif kind != "clear_pool":
+                raise ValueError(kind)
+    return result
+
+
+def declared_forward(
+    stages,
+    weights: Weights,
+    neighbours: np.ndarray,
+    fixed: np.ndarray,
+    gradient: np.ndarray,
+    last_gradient: np.ndarray,
+    last_update: np.ndarray,
+    log_scale: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Update (N, 3) and new logarithm of the step scale (3,) of one mesh for the ``stages`` of any declaration.
+
+    The frame of ``declaration.py`` in float64 around :func:`float64_stages`: the features of
+    :func:`input_features`, the scale head on the pooled row and :func:`compose`. The other arguments are those of
+    :func:`forward` for one episode, with ``log_scale`` of shape (3,).
+    """
+    sizes = np.array([len(fixed)])
+    features = input_features(fixed, sizes, gradient, last_gradient, last_update, log_scale[None])
+    result = float64_stages(stages, weights, features, [row[row != SENTINEL] for row in neighbours])
+    logits = linear(weights, "scale_head.2", silu(linear(weights, "scale_head.0", result["pooled"])))
+    increment = 2.0 * np.tanh(logits / 2.0) - 1.0
+    update, new_log_scale = compose(fixed, sizes, log_scale[None], result["outputs"], increment[None])
+    return update, new_log_scale[0]
+
+
 def unit_length(values: np.ndarray) -> np.ndarray:
     """``values`` divided by their Euclidean norm over all entries; an all-zero array stays zero.
 
@@ -551,8 +620,8 @@ def _check_batch(
         raise ValueError("A row of the neighbour table lists a vertex of another episode.")
 
 
-def random_weights(rng: np.random.Generator, width: int, depth: int) -> NetworkWeights:
-    """Draw float32 parameters of a network in which every layer acts.
+def drawn_weights(rng: np.random.Generator, declaration: NetworkDeclaration) -> NetworkWeights:
+    """Draw float32 parameters of the network of ``declaration`` in which every layer acts.
 
     Weight and bias of a linear layer with ``n`` inputs are uniform in ``[-1 / sqrt(n), 1 / sqrt(n)]``, the last
     layer of both heads included. The gain of a LayerNorm is uniform in [0.5, 1.5] and its offset normal with
@@ -560,17 +629,64 @@ def random_weights(rng: np.random.Generator, width: int, depth: int) -> NetworkW
     layers of its heads give a zero direction and no increment, which would hide most of the network from a
     comparison.
     """
-    shapes = parameter_shapes(width, depth)
+    shapes = declaration.shapes
     arrays = {}
     for name, shape in shapes.items():
         layer, kind = name.rsplit(".", 1)
-        if "norm" in layer:
+        inputs = shapes[f"{layer}.weight"][1:]
+        if not inputs:
             values = rng.uniform(0.5, 1.5, shape) if kind == "weight" else rng.normal(0.0, 0.2, shape)
         else:
-            bound = 1.0 / math.sqrt(shapes[f"{layer}.weight"][1])
+            bound = 1.0 / math.sqrt(inputs[0])
             values = rng.uniform(-bound, bound, shape)
         arrays[name] = values.astype(np.float32)
-    return NetworkWeights(width, depth, arrays)
+    return NetworkWeights(declaration, arrays)
+
+
+def drawn_declaration(rng: np.random.Generator) -> NetworkDeclaration:
+    """Draw a declaration within the limits of the float32 and of the tensor-core kernels.
+
+    One to three stages of 32 or 64 columns, each with the layer ``"shared"``; a stage behind the first reads the
+    neighbour mean of the rows that the stage before stored. Among the draws: every activation, behind a layer
+    and on its own; LayerNorms with and without a name, one of them in front of the layer that several stages
+    use; a residual perceptron of up to 512 units; a row added from a slot right behind a layer and behind its
+    activation; the ``"pool"`` in any stage.
+    """
+    width, count = int(rng.choice((32, 64))), int(rng.integers(1, 4))
+    pooled = int(rng.integers(count))
+    units = {"encoder": width, "shared": width, "direction": 3, "scale_head.0": int(rng.choice((4, 32, 96)))}
+
+    def activation() -> tuple:
+        return (str(rng.choice(("silu", "gelu", "relu", "tanh"))),)
+
+    stages = []
+    for index in range(count):
+        first = [("input", 9), ("linear", "encoder"), activation(), ("layer_norm", "norm")]
+        steps = [("neighbour_mean", index - 1, width)] if index else first
+        steps.append(("linear", "shared"))
+        if index and rng.random() < 0.5:
+            steps.append(("add", index - 1))
+        steps.append(activation())
+        if index and rng.random() < 0.5:
+            steps.append(("add", index - 1))
+        if rng.random() < 0.7:
+            units |= {f"wide.{index}": int(rng.choice((width, 128, 512))), f"narrow.{index}": width}
+            steps += [("keep",), ("layer_norm", f"norm.{index}"), ("linear", f"wide.{index}"), activation()]
+            steps += [("linear", f"narrow.{index}"), ("add",)]
+        if rng.random() < 0.5:
+            steps += [("layer_norm",), activation()]
+        last = index == count - 1
+        if index == pooled:
+            # The tensor-core kernels pool a LayerNorm without a name, or one they fold into the layer behind.
+            steps += [("layer_norm", "pooled") if last and rng.random() < 0.5 else ("layer_norm",), ("pool",)]
+        steps += [("linear", "direction"), ("tanh",), ("output", 3)] if last else [("store", index)]
+        stages.append(steps)
+    return NetworkDeclaration(stages, units)
+
+
+def random_weights(rng: np.random.Generator, width: int, depth: int) -> NetworkWeights:
+    """:func:`drawn_weights` of the bundled family at ``width`` and ``depth``."""
+    return drawn_weights(rng, bundled(width, depth))
 
 
 def grid_tetrahedra(cells: tuple[int, int, int]) -> np.ndarray:

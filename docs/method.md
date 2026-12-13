@@ -660,14 +660,20 @@ FP32 range, and the FP32 kernels add the squares in float64. Dividing by
 $\rho$ makes the input independent of the scale of $G$, that is of mass,
 stiffness, step size and units.
 
-An encoder (linear $9\to W$, SiLU, linear $W\to W$) is followed by `depth`
-graph blocks. A block adds a linear map of the mean of the normalised features
-over a vertex and its neighbours, the vertices it shares a tetrahedron edge
-with, and then a perceptron (LayerNorm, linear $W\to4W$, GELU, linear
-$4W\to W$). After an output LayerNorm the direction head (linear, SiLU, linear
-$W\to3$, tanh) gives $D_i\in(-1,1)^3$ per vertex, and the scale head, of the
-same shape on the mean of the features over all vertices, gives
-$z\in\mathbb R^3$. The update is
+The layers between the features and the outputs are declared once, in
+[declaration.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/declaration.py), as stages of steps
+([A variant of the network](#a-variant-of-the-network)); the features above
+and the rule below are the frame of every declaration. The layers give a
+direction $D_i\in(-1,1)^3$ per vertex, behind a tanh, and one row of features
+as the mean over all vertices, from which the scale head (linear, SiLU,
+linear to 3) gives $z\in\mathbb R^3$. In the bundled family,
+`bundled(width, depth)`, an encoder (linear $9\to W$, SiLU, linear $W\to W$)
+is followed by `depth` graph blocks. A block adds a linear map of the mean of
+the normalised features over a vertex and its neighbours, the vertices it
+shares a tetrahedron edge with, and then a perceptron (LayerNorm, linear
+$W\to4W$, GELU, linear $4W\to W$). An output LayerNorm follows, whose rows
+are the ones averaged for the scale head, and the direction head is linear,
+SiLU, linear $W\to3$, tanh. The update is
 
 $$
 c_a=2\tanh(z_a/2)-1\in(-3,1),\qquad
@@ -675,7 +681,8 @@ c_a=2\tanh(z_a/2)-1\in(-3,1),\qquad
 u_{ia}=e^{\ell_a^+}D_{ia},
 $$
 
-and zero on fixed rows. Width 96 and depth 1 hold 113,574 parameters. A new
+and zero on fixed rows. The bundled family holds 113,574 parameters at width
+96 and depth 1. A new
 network returns a zero update and an unchanged scale. $\ell$ starts at
 $\ln10^{-4}$, or at its cap where that is lower, and is carried, with $r^-$
 and $u^-$, from iteration to iteration and from step to step. The network
@@ -698,38 +705,49 @@ takes the first. `network="float32"` and `network="tensor_core"` ask for one
 of them, the latter raising where it cannot run, and the attribute `network`
 of the solver names the one in use. Neither needs torch.
 [ReferenceNetwork](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/network.py)
-is written in the Warp language in FP32, for any depth and any width that is a
-multiple of four, on the CPU and on CUDA. A thread of a linear layer computes
-four outputs for four vertices, and the two sums over vertices, the squares of
-the gradient and the pooled features, are taken per block of 128 vertices in
-float64 and the blocks added in index order.
+is written in the Warp language in FP32, on the CPU and on CUDA, and takes any
+declaration whose linear layers, the last one of the direction aside, have a
+multiple of four units. It launches one kernel per step, a linear layer
+together with the activation or the addition behind it. A thread of a linear
+layer computes four outputs for four vertices, and the two sums over vertices,
+the squares of the gradient and the pooled features, are taken per block of
+128 vertices in float64 and the blocks added in index order.
 [TensorCoreNetwork](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/tensor_core_network.py)
-serves width 96 and depth 1 on CUDA devices for which Warp compiles sm_80 or
-newer. Its module holds no native code. The layers per vertex are declared in
-Python as two lists of steps, from which the `tensor_cores` package writes
-one fused kernel each ([Networks on tensor cores](#networks-on-tensor-cores)):
-`ENCODE` (encoder, first LayerNorm) and `UPDATE` (neighbour mean, projection,
-perceptron, output LayerNorm, sum over all vertices, direction head). Their
+serves, on CUDA devices for which Warp compiles sm_80 or newer, the
+declarations within the limits of its kernels, the bundled family at widths 32
+to 256 in steps of 32 and at any depth among them
+([A variant of the network](#a-variant-of-the-network)). Its module holds no
+native code. From each stage of the declaration the `tensor_cores` package
+writes one fused kernel ([Networks on tensor cores](#networks-on-tensor-cores)).
+The bundled network of depth 1 has two: the first stage (encoder, first
+LayerNorm) and the second (neighbour mean, projection, perceptron, output
+LayerNorm, sum over all vertices, direction head). Their
 matrix products are the tensor-core instruction `mma.sync` with FP16 operands
 and FP32 sums. What is no layer per vertex is Warp code of that module in
 FP32: the kernel `_gradient_statistics` (per block of 256 vertices the
 largest component of the gradient and the sum of its squares), $\rho$ and the
-features, which the kernel of `ENCODE` computes before its layers,
+features, which the kernel of the first stage computes before its layers,
 `_scale_hidden` (first layer of the scale head) and `_step` (its last layer,
 $\ell^+$, update). Weights and stored activations are FP16; sums, biases and
-the scale head are FP32. `fold_layer_norms` first folds the affine part of
-the second and of the output LayerNorm into the linear layers behind them, in
-float64. An evaluation is five launches: `_gradient_statistics`, `ENCODE`,
-`UPDATE`, `_scale_hidden` and `_step`. A sum over the vertices of a block,
-and a sum over the 96 inputs of a layer of the scale head, is taken by one
+the scale head are FP32. `_stages` of the module first folds the affine part
+of a LayerNorm into the linear layer behind it, in float64, where that layer
+alone reads the LayerNorm and no other step names the layer: in the bundled
+family the second LayerNorm of a block and the output LayerNorm, the latter
+into the first layer of the scale head as well. An evaluation of the bundled
+network is five launches: `_gradient_statistics`, the two stages,
+`_scale_hidden` and `_step`; another declaration has one launch per stage. A
+sum over the vertices of a block, and a sum over the inputs of a layer of the
+scale head, is taken by one
 thread per term as a Warp tile (`wp.tile_sum(wp.tile(x))[0]`), in FP32 and in
 the same order in every run; the squares of the gradient are taken relative
-to its largest component, and in the kernel of `ENCODE` every lane of a warp
-takes every 32nd block and the warp reduces what its lanes hold with
+to its largest component, and in the kernel of the first stage every lane of a
+warp takes every 32nd block and the warp reduces what its lanes hold with
 `warp_max` and `warp_sum` of the `tensor_cores` package. Only the pooled
-features are added atomically, by `UPDATE`, as integers of $2^{-32}$, which
-add exactly in any order; the step `("clear_pool", 96)` of `ENCODE` sets them
-to zero, and nothing else has to be cleared. The scale head is added in
+features are added atomically, by the stage with the `"pool"`, as integers of
+$2^{-32}$, which add exactly in any order; the step `("clear_pool", 96)` that
+`_stages` puts into the first stage sets them to zero, and nothing else has to
+be cleared. A network of one stage has no stage in front of its `"pool"`, and
+its evaluation clears the sums before the launches. The scale head is added in
 FP32: where products of its last layer leave the FP32 range, with weights of
 about $10^{19}$ in both layers, the sum over a block meets infinities of both
 signs and $\ell^+$ is NaN, where the FP32 kernels stay finite. Sums per
@@ -775,8 +793,9 @@ The two stages stand in the place of four hand-written native kernels, which
 are not in the tree; this paragraph is all that is told of them. On equal
 inputs the stages give the bits of those kernels. Over 5,659 evaluations on
 224 meshes of 1 to 20,000 vertices, with Warp 1.20.0 and with 1.17.0,
-`UPDATE`, given the rows that the old encoder stored, gave the direction and
-the pooled sums of the old kernel in every bit. `ENCODE` stored the rows of
+the second stage, given the rows that the old encoder stored, gave the
+direction and the pooled sums of the old kernel in every bit. The first stage
+stored the rows of
 the old encoder in every bit in 873 evaluations on 26 meshes of 1 to 30,011
 vertices, with Warp 1.20.0. A test keeps digests
 of the rows, the direction and the sums that the old kernels gave for two
@@ -818,13 +837,99 @@ float64 reference of the tests: the features of a row are then NaN, and with
 them the mean over all vertices. The divisor $s_a$ is bounded below by the
 smallest normal FP32 number; that bound and the floor of $\ell^+$ keep a NaN,
 which a maximum would replace by the bound. The pooled sum of the tensor-core
-kernels is an integer and cannot hold a NaN, so the stage `UPDATE` counts the
+kernels is an integer and cannot hold a NaN, so the stage that pools counts the
 warps with a NaN row, and the mean that `_scale_hidden` reads is NaN where
 the count is not zero. An infinite
 entry of $r^-$ or $u^-$ saturates $\sigma$ and leaves the outputs finite, and
 the update of a fixed vertex is zero in every case. With every vertex fixed no
 feature reads $\ell$, and a NaN in it stays on its own axis; the float64
 reference, which divides the zero of a fixed row by $s_a$, has NaN on three.
+
+### A variant of the network
+
+A network is a `NetworkDeclaration(stages, units)` of
+[declaration.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/declaration.py). `stages` are tuples of steps in the
+vocabulary of the stages of the `tensor_cores` package
+([Networks on tensor cores](#networks-on-tensor-cores)), and `units` gives
+the number of units of every `"linear"` by its name and of `"scale_head.0"`,
+the first layer of the scale head. A stage carries one row $x$ per vertex
+from its first step to its last:
+
+| Step | What it does |
+| --- | --- |
+| `("input", 9)` | $x$ is the nine features; it begins the first stage |
+| `("neighbour_mean", slot, columns)` | $x$ is the mean, over the vertex and its neighbours, of the rows stored in `slot`; it begins every later stage |
+| `("linear", name)` | $x\leftarrow Wx+b$ with `name.weight` of shape (units, inputs) and `name.bias` |
+| `("silu",)`, `("gelu",)`, `("relu",)`, `("tanh",)` | the activation of every entry |
+| `("layer_norm", name)`, `("layer_norm",)` | $x\leftarrow\gamma(x-m)/\sqrt{v+10^{-5}}+\beta$ with the mean $m$ of the row, the mean $v$ of its squared deviations, `name.weight` as $\gamma$ and `name.bias` as $\beta$; without a name $\gamma=1$ and $\beta=0$ |
+| `("keep",)`, `("add",)` | keeps $x$; adds the kept row to $x$ |
+| `("store", slot)`, `("add", slot)` | stores $x$ in `slot` for the stages behind; adds the row that the vertex has in `slot` |
+| `("pool",)` | the mean of $x$ over all vertices, fixed ones included, is the row that the scale head reads |
+| `("output", 3)` | $x$ is the direction; it ends the last stage, behind a `"linear"` of three units and `("tanh",)` |
+
+A row reads other rows only between two stages, through the neighbour mean.
+The constructor derives the shape of every parameter from the steps
+(`shapes`, in the order of the steps and with the scale head last) and raises
+`ValueError` with the reason for steps that do not fit one another or the
+frame: the first stage begins with the features and every later one with the
+mean of a slot stored with the columns it names, one step is the `"pool"`,
+and the direction is the only `"output"`. A name at two steps is one set of
+parameters. `bundled(width, depth)` gives the declaration of the bundled
+family. [tools/network_variant.py](../tools/network_variant.py) holds a
+second network: 64 columns, ReLU, two rounds over the neighbours that add to
+the row, no perceptron and one LayerNorm, 13,446 parameters against 113,574.
+
+`NetworkWeights(declaration, arrays)` holds the parameters, and the weights
+file carries the declaration: `save_weights` writes format version 2, an
+`.npz` with the declaration as JSON text beside the arrays, and
+`load_weights` reads it and the files of version 1, which held `width` and
+`depth` and load as `bundled(width, depth)`; the bundled file is one of
+those. Whatever takes a weights file therefore takes a variant, and both sets
+of kernels read the declaration, so the inference of every declaration is
+Warp:
+
+- The FP32 kernels take any declaration whose linear layers, the last one of
+  the direction aside, have a multiple of four units, on the CPU and on CUDA.
+- The tensor-core kernels take a declaration within these limits: rows of a
+  multiple of 32 columns in a slot and of a multiple of 16 at a LayerNorm; a
+  layer of more than 256 units only with an activation and a layer of at most
+  256 units behind it; the `"pool"` right behind a LayerNorm that has no name
+  or is folded into the layer behind it; a scale head of at most 1,024 units.
+  The bundled family fits at widths 32 to 256 in steps of 32 and at any depth,
+  and the second network fits. For the rest
+  `tensor_core_network.check_support(device, weights)` raises `ValueError`
+  with the reason; `network="tensor_core"` passes it on, and `network="auto"`
+  takes the FP32 kernels.
+
+With drawn weights the tensor-core kernels followed the FP32 kernels on a
+grid of 729 vertices within $2.3\cdot10^{-3}$ of the direction at the worst
+entry and $3.8\cdot10^{-4}$ in the root mean square, and within
+$1.1\cdot10^{-4}$ of $\ell^+$, over the bundled family at widths 64 and 256,
+the second network and nine drawn declarations of one to three stages
+([test_neural_soft_tensor_core.py](../tests/test_neural_soft_tensor_core.py)).
+
+A new kind of step is written once per reader of the declaration, in these
+places and in no other:
+
+1. Its name and the number of its arguments in `STEPS` of
+   [stage.py](../src/newton_solver_fem/_src/tensor_cores/stage.py), the
+   vocabulary, and what it does to the columns of the row in `_shapes` of
+   declaration.py.
+2. The FP32 kernels: one kernel in
+   [network.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/network.py) and one branch of the loop over the steps in
+   `ReferenceNetwork.__init__`.
+3. The float64 definition that the tests compare both sets of kernels with:
+   one branch of `float64_stages` in
+   [neural_soft_reference.py](../tests/neural_soft_reference.py).
+4. The tensor-core kernels, where the step is to run on them: a piece of
+   native code in
+   [tensor_cores.cuh](../src/newton_solver_fem/_src/tensor_cores/tensor_cores.cuh)
+   and a branch of `_write` in stage.py. Until then `_write` refuses a stage
+   that holds the step, so `check_support` refuses the declaration and
+   `network="auto"` evaluates it with the FP32 kernels.
+
+The trainer of this repository holds the bundled family alone
+([Training](#training)).
 
 ### Self-contact detection and penalty
 
@@ -2208,9 +2313,10 @@ Training and the solver differ in these known ways:
   exclusion on a mesh whose median edge is below 8 mm; the solver uses the
   lengths it is given.
 - Training runs FP32 kernels that keep their activations for the backward
-  pass; the solver runs the FP16 tensor-core kernels where they apply (width
-  96 and depth 1 on a CUDA device for which Warp compiles sm_80 or newer) and
-  its FP32 kernels elsewhere, and its attribute `network` names which.
+  pass; the solver runs the FP16 tensor-core kernels where they apply (widths
+  32 to 256 in steps of 32 on a CUDA device for which Warp compiles sm_80 or
+  newer) and its FP32 kernels elsewhere, and its attribute `network` names
+  which.
 
 A checkpoint is one uncompressed `.npz` archive, 11.8 MB for the default
 pool. It is written under a `.partial` name, flushed to the disk and then
@@ -2455,7 +2561,8 @@ the header and launches it.
 [mlp.py](../src/newton_solver_fem/_src/tensor_cores/mlp.py) is a perceptron
 declared that way, `TensorCoreMLP`, with its float32 counterpart
 `Float32MLP`; the package exports both. The optimizer network
-([Predictor and network](#predictor-and-network)) is two such stages, and
+([Predictor and network](#predictor-and-network)) is such stages, two for the
+bundled weights, and
 `tensor_core_mlp` is the example of the perceptron
 ([A network inside the step](usage.md#a-network-inside-the-step)).
 
@@ -2585,7 +2692,8 @@ taken before the products of that layer, so its sums start from the bias plus
 the added value. Added behind the products the sum would be as correct and
 round differently.
 [test_tensor_core_stages.py](../tests/test_tensor_core_stages.py) holds rows
-on which the two orders differ, and the bits of the optimizer's two stages
+on which the two orders differ, and the bits of the two stages of the bundled
+optimizer network
 are pinned in this order ([Predictor and network](#predictor-and-network)).
 
 **What it relies on in Warp.** As found in Warp 1.17.0 and 1.20.0, and listed in the
@@ -2737,7 +2845,7 @@ the two runs drift apart without limit
   finite value is 65,504, is refused. A row with an input or a hidden
   activation that is NaN, infinite or 65,520 or more in size gets NaN in
   every output; the other rows are not affected. A stage made with
-  `guard=False`, as the two of the optimizer network are, leaves out the
+  `guard=False`, as those of the optimizer network are, leaves out the
   comparison with that range: a value of 65,520 or more then rounds to an
   infinity. A LayerNorm takes its variance in FP32: a row with a sum of
   $2\cdot10^{19}$ or more in a column, which takes a bias of that size, came

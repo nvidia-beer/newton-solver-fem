@@ -1,40 +1,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 # Adapted and modified from NeDO (https://github.com/zhojyu/nedo), Apache-2.0.
-"""Optimizer network as Warp kernels in single precision: any depth, on the CPU and on CUDA.
+"""Optimizer network as Warp kernels in single precision: any declaration, on the CPU and on CUDA.
 
-The network reads, per vertex of one mesh, the gradient of the incremental potential, the gradient of the
-iteration before and the update of the iteration before, and returns an update [m] per vertex and a new logarithm
-of the step scale [m] per axis. With ``tiny`` the smallest normal float32 number, ``soft_clip(u) = SOFT_CLIP *
-tanh(u / SOFT_CLIP)`` and every sum over vertices taken over the mesh::
-
-    r = max(sqrt(sum over the free vertices of |gradient_i|^2 / max(3 * free vertices, 1)), tiny)
-    s = max(exp(log_scale), tiny)                                                    per axis
-    f_i = [soft_clip(gradient_i / r), soft_clip(last_gradient_i / r), soft_clip(last_update_i / s)]
-    h_i = E_2 silu(E_0 f_i + b_0) + b_2                                              input encoder
-    h_i += P mean over the neighbours j of i, i included, of norm1(h_j) + b_P        per graph block
-    h_i += M_2 gelu(M_0 norm2(h_i) + b_0) + b_2                                      per graph block
-    n_i = output_norm(h_i)
-    d_i = tanh(D_2 silu(D_0 n_i + b_0) + b_2)                                        direction in (-1, 1)
-    z = S_2 silu(S_0 mean over all vertices of n_i + b_0) + b_2
-    new_log_scale = max(log_scale + 2 tanh(z / 2) - 1, MIN_LOG_SCALE)                per axis
-    update_i = exp(new_log_scale) * d_i
-
-A fixed vertex has ``f_i = 0`` whatever its inputs hold, takes part in the neighbour means, the LayerNorms and
-the mean over all vertices like a free one, and gets a zero update. A LayerNorm is ``gamma * (x - m) / sqrt(v +
-LAYER_NORM_EPSILON) + beta`` with the mean ``m`` of the row and the mean ``v`` of its squared deviations, SiLU is
-``x / (1 + exp(-x))`` and GELU ``x / 2 * (1 + erf(x / sqrt(2)))``.
+The function is the one of ``declaration.py``: the frame written there around the stages of the declaration. One
+launch per step computes the stages; a ``"linear"`` takes the activation or the ``"add"`` behind it into its
+launch. SiLU is ``x / (1 + exp(-x))``, GELU ``x / 2 * (1 + erf(x / sqrt(2)))`` and a LayerNorm ``gamma * (x - m) /
+sqrt(v + LAYER_NORM_EPSILON) + beta`` with the mean ``m`` of the row and the mean ``v`` of its squared deviations.
 
 Layout of the kernels. The vertices are taken four at a time: tile ``t`` holds the vertices ``4 t`` to ``4 t + 3``.
 An activation array has shape (tiles, features, 4) of float32; entry ``[t, k, r]`` is feature ``k`` of vertex
 ``4 t + r``. The kernels that work per vertex read and write single entries. A linear layer reads the same memory
 as an array of shape (tiles, features) of ``wp.vec4``: one thread computes four outputs for the four vertices of a
 tile, so per input it loads one vector of activations and one of weights for sixteen multiply-adds; that is why the
-width has to be a multiple of four. The weights are stored by input, ``[k, c]`` holding the weights from input
-``k`` to the outputs ``4 c`` to ``4 c + 3``, so that the threads of neighbouring outputs read neighbouring memory.
-The rows that fill the last tile are no vertices: the kernels that work per vertex never write them, so their
-features and their normalized rows keep the zeros of the allocation, the linear layers evaluate them like any
-row, no neighbour list names them and they add nothing to the mean over all vertices.
+number of units of a layer has to be a multiple of four. The weights are stored by input, ``[k, c]`` holding the
+weights from input ``k`` to the outputs ``4 c`` to ``4 c + 3``, so that the threads of neighbouring outputs read
+neighbouring memory. The rows that fill the last tile are no vertices: the kernels that work per vertex never
+write them, the kernels that work per tile compute them like any row, no neighbour list names them and the mean
+over all vertices passes them over.
 
 Sums over vertices, the squares of the gradient and the mean over all vertices, are taken per block of consecutive
 vertices in float64 and the blocks added in index order by one thread: the result repeats bit for bit, does not
@@ -53,12 +36,16 @@ infinity, which is bounded like one that underflows. The update of a fixed verte
 """
 
 import dataclasses
+import itertools
 import numbers
 
 import numpy as np
 import warp as wp
 
-from .weights import FEATURE_COUNT, LAYER_NORM_EPSILON, MIN_LOG_SCALE, NetworkWeights
+from ...tensor_cores.mlp import activate
+from ...tensor_cores.stage import ACTIVATIONS
+from .declaration import FEATURE_COUNT
+from .weights import LAYER_NORM_EPSILON, MIN_LOG_SCALE, NetworkWeights
 
 SOFT_CLIP = 10.0
 """Bound of every input feature: a feature ``u`` enters the network as ``SOFT_CLIP * tanh(u / SOFT_CLIP)``."""
@@ -67,7 +54,7 @@ TINY = float(np.finfo(np.float32).tiny)
 """Lower bound of the two divisors of the input features: the smallest normal float32 number, about 1.18e-38."""
 
 TILE = 4
-"""Vertices per tile, and outputs per thread of a linear layer; the width has to be a multiple of it."""
+"""Vertices per tile, and outputs per thread of a linear layer; the units of a layer are a multiple of it."""
 
 SUM_BLOCK = 128
 """Vertices per partial sum of the two sums over vertices; a multiple of ``TILE``."""
@@ -187,22 +174,10 @@ def check_buffers(
 
 
 @wp.func
-def _silu(x: wp.vec4):
+def _activated(x: wp.vec4, activation: int):
+    """The function ``ACTIVATIONS[activation]`` of the four entries of ``x``; -1 keeps them."""
     return wp.vec4(
-        x[0] / (1.0 + wp.exp(-x[0])),
-        x[1] / (1.0 + wp.exp(-x[1])),
-        x[2] / (1.0 + wp.exp(-x[2])),
-        x[3] / (1.0 + wp.exp(-x[3])),
-    )
-
-
-@wp.func
-def _gelu(x: wp.vec4):
-    return wp.vec4(
-        0.5 * x[0] * (1.0 + wp.erf(x[0] * 0.7071067811865476)),
-        0.5 * x[1] * (1.0 + wp.erf(x[1] * 0.7071067811865476)),
-        0.5 * x[2] * (1.0 + wp.erf(x[2] * 0.7071067811865476)),
-        0.5 * x[3] * (1.0 + wp.erf(x[3] * 0.7071067811865476)),
+        activate(x[0], activation), activate(x[1], activation), activate(x[2], activation), activate(x[3], activation)
     )
 
 
@@ -240,40 +215,54 @@ def _tile_products(x: wp.array2d[wp.vec4], weight: wp.array2d[wp.vec4], bias: wp
     return wp.matrix_from_rows(total_0, total_1, total_2, total_3)
 
 
-@wp.kernel(enable_backward=False)
-def _linear(x: wp.array2d[wp.vec4], weight: wp.array2d[wp.vec4], bias: wp.array[wp.vec4], y: wp.array2d[wp.vec4]):
-    """``y = W x + b``."""
-    tile, chunk = wp.tid()
-    total = _tile_products(x, weight, bias, tile, chunk)
-    for c in range(4):
-        y[tile, 4 * chunk + c] = total[c]
+def _linear_kernel(activation: int):
+    """The kernel ``y = activation(W x + b)`` of a ``"linear"`` and the activation behind it, -1 for none.
+
+    The activation is a constant of the kernel, so the compiler keeps the one function it names.
+    """
+
+    def linear(x: wp.array2d[wp.vec4], weight: wp.array2d[wp.vec4], bias: wp.array[wp.vec4], y: wp.array2d[wp.vec4]):
+        tile, chunk = wp.tid()
+        total = _tile_products(x, weight, bias, tile, chunk)
+        for c in range(4):
+            y[tile, 4 * chunk + c] = _activated(total[c], activation)
+
+    return wp.kernel(linear, enable_backward=False)
+
+
+_LINEAR = {name: _linear_kernel(index) for index, name in enumerate(ACTIVATIONS)}
+"""The kernel of a ``"linear"`` by the activation behind it; ``_LINEAR.get(kind, _linear)`` is the one behind ``kind``."""
+
+_linear = _linear_kernel(-1)
 
 
 @wp.kernel(enable_backward=False)
-def _linear_silu(x: wp.array2d[wp.vec4], weight: wp.array2d[wp.vec4], bias: wp.array[wp.vec4], y: wp.array2d[wp.vec4]):
-    """``y = silu(W x + b)``."""
+def _linear_add(
+    x: wp.array2d[wp.vec4],
+    weight: wp.array2d[wp.vec4],
+    bias: wp.array[wp.vec4],
+    other: wp.array2d[wp.vec4],
+    y: wp.array2d[wp.vec4],
+):
+    """``y = other + W x + b``: a ``"linear"`` and the ``"add"`` behind it."""
     tile, chunk = wp.tid()
     total = _tile_products(x, weight, bias, tile, chunk)
     for c in range(4):
-        y[tile, 4 * chunk + c] = _silu(total[c])
+        y[tile, 4 * chunk + c] = other[tile, 4 * chunk + c] + total[c]
 
 
 @wp.kernel(enable_backward=False)
-def _linear_gelu(x: wp.array2d[wp.vec4], weight: wp.array2d[wp.vec4], bias: wp.array[wp.vec4], y: wp.array2d[wp.vec4]):
-    """``y = gelu(W x + b)``."""
-    tile, chunk = wp.tid()
-    total = _tile_products(x, weight, bias, tile, chunk)
-    for c in range(4):
-        y[tile, 4 * chunk + c] = _gelu(total[c])
+def _activation(x: wp.array2d[wp.vec4], activation: int, y: wp.array2d[wp.vec4]):
+    """``y = activation(x)``: an activation that stands behind no ``"linear"``."""
+    tile, k = wp.tid()
+    y[tile, k] = _activated(x[tile, k], activation)
 
 
 @wp.kernel(enable_backward=False)
-def _linear_add(x: wp.array2d[wp.vec4], weight: wp.array2d[wp.vec4], bias: wp.array[wp.vec4], y: wp.array2d[wp.vec4]):
-    """``y += W x + b``: a layer that ends in the residual stream."""
-    tile, chunk = wp.tid()
-    total = _tile_products(x, weight, bias, tile, chunk)
-    for c in range(4):
-        y[tile, 4 * chunk + c] = y[tile, 4 * chunk + c] + total[c]
+def _add(x: wp.array2d[wp.vec4], other: wp.array2d[wp.vec4], y: wp.array2d[wp.vec4]):
+    """``y = other + x``: an ``"add"`` that stands behind no ``"linear"``."""
+    tile, k = wp.tid()
+    y[tile, k] = other[tile, k] + x[tile, k]
 
 
 @wp.kernel(enable_backward=False)
@@ -366,14 +355,22 @@ def _neighbour_mean(
 
 
 @wp.kernel(enable_backward=False)
-def _pool_blocks(x: wp.array2d[wp.vec4], partial: wp.array2d[wp.float64]):
-    """Sum of feature ``k`` over the vertices of a block of ``SUM_BLOCK``; the rows past the mesh hold zeros."""
+def _pool_blocks(x: wp.array2d[wp.vec4], count: int, partial: wp.array2d[wp.float64]):
+    """Sum of feature ``k`` over the vertices of a block of ``SUM_BLOCK``; the rows past the ``count`` vertices add nothing."""
     block, k = wp.tid()
     total = wp.float64(0.0)
     tiles_per_block = SUM_BLOCK // TILE
-    for tile in range(block * tiles_per_block, wp.min((block + 1) * tiles_per_block, x.shape[0])):
+    whole = count // TILE
+    for tile in range(block * tiles_per_block, wp.min((block + 1) * tiles_per_block, whole)):
         entries = x[tile, k]
         total += wp.float64(entries[0] + entries[1] + entries[2] + entries[3])
+    if whole // tiles_per_block == block and whole < x.shape[0]:
+        # The last tile holds one to three vertices.
+        entries = x[whole, k]
+        rest = float(0.0)
+        for r in range(count - TILE * whole):
+            rest += entries[r]
+        total += wp.float64(rest)
     partial[block, k] = total
 
 
@@ -445,52 +442,47 @@ def _tiled(weight: np.ndarray) -> np.ndarray:
 
 
 class ReferenceNetwork:
-    """Evaluates the optimizer network on Warp buffers of one mesh in single precision; any depth, CPU or CUDA.
+    """Evaluates the optimizer network on Warp buffers of one mesh in single precision; any declaration, CPU or CUDA.
 
     This is the reference that the tensor-core kernels are tested against and the inference where they do not
-    apply. The width has to be a multiple of four, see the module docstring. ``evaluate`` only launches kernels on
-    arrays made at construction: it allocates nothing and reads nothing back, so on CUDA it can be recorded in a
-    ``wp.ScopedCapture`` graph and replayed, and repeated evaluations of the same inputs give the same bits. A
-    recorded graph refers to the buffers of this object, which therefore has to live as long as the graph is
-    replayed. The fixed mask is copied at construction; another set of held vertices needs a new object.
+    apply. Every linear layer but the last, the direction, needs a multiple of four units, see the module
+    docstring. ``evaluate`` only launches kernels on arrays made at construction: it allocates nothing and reads
+    nothing back, so on CUDA it can be recorded in a ``wp.ScopedCapture`` graph and replayed, and repeated
+    evaluations of the same inputs give the same bits. A recorded graph refers to the buffers of this object,
+    which therefore has to live as long as the graph is replayed. The fixed mask is copied at construction;
+    another set of held vertices needs a new object.
     """
 
     def __init__(self, weights: NetworkWeights, edges: np.ndarray, fixed: np.ndarray, *, device):
         """
         Args:
-            weights: Parameters of the network; the width is a multiple of four.
+            weights: Parameters of the network and its declaration.
             edges: Undirected edges of the mesh, shape (M, 2); for a tetrahedral mesh all six edges of every element.
             fixed: True where a vertex is held, shape (N,).
             device: Warp device of the buffers given to ``bind``.
         """
-        if weights.width % TILE != 0:
-            raise ValueError(
-                f"The kernels compute {TILE} outputs of a layer per thread, so the width must be a multiple of "
-                f"{TILE}, got {weights.width}."
-            )
         self.device = device = wp.get_device(device)
         fixed = fixed_mask(fixed)
         self.vertex_count = count = len(fixed)
         neighbours = MeshNeighbours.from_edges(edges, count)
-        width = weights.width
+        arrays = weights.arrays
         tiles = -(-count // TILE)
         blocks = -(-count // SUM_BLOCK)
 
         def linear(name: str) -> tuple[wp.array, wp.array]:
-            weight, bias = weights.arrays[f"{name}.weight"], weights.arrays[f"{name}.bias"]
+            weight, bias = arrays[f"{name}.weight"], arrays[f"{name}.bias"]
+            if len(bias) % TILE != 0:
+                raise ValueError(
+                    f"The float32 kernels compute {TILE} units of a layer per thread, so the layer {name!r} needs a "
+                    f"multiple of {TILE} units, got {len(bias)}."
+                )
             return (
                 wp.array(_tiled(weight), dtype=wp.vec4, device=device),
                 wp.array(bias.reshape(-1, TILE), dtype=wp.vec4, device=device),
             )
 
-        def layer_norm(name: str) -> tuple[wp.array, wp.array]:
-            return tuple(
-                wp.array(weights.arrays[f"{name}.{part}"], dtype=wp.float32, device=device)
-                for part in ("weight", "bias")
-            )
-
         def by_input(name: str, dtype) -> tuple[wp.array, wp.array]:
-            weight, bias = weights.arrays[f"{name}.weight"], weights.arrays[f"{name}.bias"]
+            weight, bias = arrays[f"{name}.weight"], arrays[f"{name}.bias"]
             if dtype is wp.vec3:
                 bias = bias[None]
             return (
@@ -498,41 +490,98 @@ class ReferenceNetwork:
                 wp.array(bias, dtype=dtype, device=device),
             )
 
-        def activations(features: int) -> tuple[wp.array, wp.array]:
-            entries = wp.zeros((tiles, features, TILE), dtype=wp.float32, device=device)
-            return entries, entries.view(wp.vec4)
-
-        self._encoder = linear("input_encoder.0"), linear("input_encoder.2")
-        self._blocks = [
-            (
-                layer_norm(f"blocks.{block}.norm1"),
-                linear(f"blocks.{block}.projection"),
-                layer_norm(f"blocks.{block}.norm2"),
-                linear(f"blocks.{block}.mlp.0"),
-                linear(f"blocks.{block}.mlp.2"),
-            )
-            for block in range(weights.depth)
-        ]
-        self._output_norm = layer_norm("output_norm")
-        self._direction_head = linear("direction_head.0"), by_input("direction_head.2", wp.vec3)
-        self._scale_head = by_input("scale_head.0", wp.float32), by_input("scale_head.2", wp.float32)
-
         self._offsets = wp.array(neighbours.offsets, dtype=wp.int32, device=device)
         self._sources = wp.array(neighbours.sources, dtype=wp.int32, device=device)
         self._fixed = wp.array(fixed.astype(np.int32), dtype=wp.int32, device=device)
-
         self._squares = wp.zeros(blocks, dtype=wp.vec2d, device=device)
         self._rms = wp.zeros(1, dtype=wp.float32, device=device)
-        # Each array in its two views: entries of shape (tiles, features, 4) and vectors of shape (tiles, features).
-        self._features = activations(FEATURE_COUNT)
-        self._hidden = activations(width)
-        self._normed = activations(width)
-        # Output of the first encoder layer, then the neighbour mean of each block, then the direction head's.
-        self._narrow = activations(width)
-        self._wide = activations(4 * width)
-        self._pool_partial = wp.zeros((blocks, width), dtype=wp.float64, device=device)
-        self._pooled = wp.zeros(width, dtype=wp.float32, device=device)
-        self._scale_hidden = wp.zeros(width, dtype=wp.float32, device=device)
+        self._features = wp.zeros((tiles, FEATURE_COUNT, TILE), dtype=wp.float32, device=device)
+        scale_0, self._scale_2 = by_input("scale_head.0", wp.float32), by_input("scale_head.2", wp.float32)
+        pooled_columns, units = scale_0[0].shape
+        partial = wp.zeros((blocks, pooled_columns), dtype=wp.float64, device=device)
+        pooled = wp.zeros(pooled_columns, dtype=wp.float32, device=device)
+        self._scale_hidden = wp.zeros(units, dtype=wp.float32, device=device)
+
+        # The launches of the stages. An activation array has the shape (tiles, features, 4) for the kernels that
+        # work per vertex, and is viewed as vectors of shape (tiles, features) by those that work per tile.
+        stages = [list(steps) for steps in weights.declaration.stages]
+        launches, buffers, slots = [], [], {}
+
+        def read_later(holder) -> bool:
+            """Whether a step still to come reads the slot ``holder``, or for ``None`` the kept value, as it is now."""
+            reads = [("add",)] if holder is None else [("add", holder), ("neighbour_mean", holder)]
+            for step in steps if holder is None else itertools.chain(steps, *later):
+                if step[:2] in reads:
+                    return True
+                if step == (("keep",) if holder is None else ("store", holder)):
+                    return False
+            return False
+
+        def fresh(columns: int, *preferred) -> wp.array:
+            """A buffer of ``columns`` features that holds neither the value nor what a step still to come reads."""
+            held = [value, *(buffer for holder, buffer in ((None, kept), *slots.items()) if read_later(holder))]
+            for buffer in (*preferred, *buffers):
+                if buffer.shape[1] == columns and not any(buffer is other for other in held):
+                    return buffer
+            buffers.append(wp.zeros((tiles, columns, TILE), dtype=wp.float32, device=device))
+            return buffers[-1]
+
+        for number, steps in enumerate(stages):
+            later = stages[number + 1 :]
+            value = kept = None
+            while steps:
+                kind, *arguments = steps.pop(0)
+                behind = steps[0] if steps else ("",)
+                if kind == "input":
+                    value = self._features
+                elif kind == "neighbour_mean":
+                    # The rows it reads are the value until the launch: a row reads others, so it has its own buffer.
+                    source = value = slots[arguments[0]]
+                    value = fresh(arguments[1])
+                    inputs = [source, self._offsets, self._sources]
+                    launches.append((_neighbour_mean, (count, arguments[1]), inputs, [value]))
+                elif kind == "linear" and steps == [("tanh",), ("output", 3)]:
+                    # The direction: its last layer and its tanh are the launch of the update in ``bind``.
+                    self._direction = value, *by_input(arguments[0], wp.vec3)
+                    break
+                elif kind == "linear":
+                    x, layer = value.view(wp.vec4), linear(arguments[0])
+                    dim, outputs = (tiles, len(layer[1])), TILE * len(layer[1])
+                    if behind[0] == "add" or behind[0] in ACTIVATIONS:
+                        steps.pop(0)
+                    if behind[0] == "add":
+                        # The sum is written over the row it adds where no step still to come reads that row.
+                        other = slots[behind[1]] if len(behind) > 1 else kept
+                        value = fresh(outputs, other)
+                        launches.append((_linear_add, dim, [x, *layer, other.view(wp.vec4)], [value.view(wp.vec4)]))
+                    else:
+                        value = fresh(outputs)
+                        launches.append((_LINEAR.get(behind[0], _linear), dim, [x, *layer], [value.view(wp.vec4)]))
+                elif kind in ACTIVATIONS:
+                    x, value = value.view(wp.vec4), fresh(value.shape[1])
+                    launches.append((_activation, x.shape, [x, ACTIVATIONS.index(kind)], [value.view(wp.vec4)]))
+                elif kind == "layer_norm":
+                    columns = value.shape[1]
+                    gain = arrays[f"{arguments[0]}.weight"] if arguments else np.ones(columns, dtype=np.float32)
+                    offset = arrays[f"{arguments[0]}.bias"] if arguments else np.zeros(columns, dtype=np.float32)
+                    x, value = value, fresh(columns)
+                    inputs = [x, *(wp.array(part, dtype=wp.float32, device=device) for part in (gain, offset))]
+                    launches.append((_layer_norm, count, inputs, [value]))
+                elif kind == "keep":
+                    kept = value
+                elif kind == "add":
+                    other = slots[arguments[0]] if arguments else kept
+                    x, value = value.view(wp.vec4), fresh(value.shape[1])
+                    launches.append((_add, x.shape, [x, other.view(wp.vec4)], [value.view(wp.vec4)]))
+                elif kind == "store":
+                    slots[arguments[0]] = value
+                elif kind == "pool":
+                    launches += [
+                        (_pool_blocks, partial.shape, [value.view(wp.vec4), count], [partial]),
+                        (_pool_mean, pooled_columns, [partial, count], [pooled]),
+                        (_scale_hidden, units, [pooled, *scale_0], [self._scale_hidden]),
+                    ]
+        self._stages = launches
         self._launches = None
 
     def bind(self, *, gradient, last_gradient, last_update, log_scale, update, new_log_scale) -> None:
@@ -547,41 +596,16 @@ class ReferenceNetwork:
             update=update,
             new_log_scale=new_log_scale,
         )
-        count = self.vertex_count
-        (feature_entries, features), (hidden_entries, hidden) = self._features, self._hidden
-        (normed_entries, normed), (narrow_entries, narrow), (_, wide) = self._normed, self._narrow, self._wide
-        tiles, width = hidden.shape
-        chunks = width // TILE
-        (encoder_0, encoder_2), (direction_0, direction_2) = self._encoder, self._direction_head
-        scale_0, scale_2 = self._scale_head
-        inputs = [gradient, last_gradient, last_update, log_scale, self._fixed, self._rms]
-        launches = [
-            (_gradient_squares, self._squares.shape[0], [gradient, self._fixed], [self._squares]),
+        count, fixed = self.vertex_count, self._fixed
+        inputs = [gradient, last_gradient, last_update, log_scale, fixed, self._rms]
+        self._launches = [
+            (_gradient_squares, self._squares.shape[0], [gradient, fixed], [self._squares]),
             (_gradient_rms, 1, [self._squares], [self._rms]),
-            (_features, count, inputs, [feature_entries]),
-            (_linear_silu, (tiles, chunks), [features, *encoder_0], [narrow]),
-            (_linear, (tiles, chunks), [narrow, *encoder_2], [hidden]),
+            (_features, count, inputs, [self._features]),
+            *self._stages,
+            (_step_scale, 3, [self._scale_hidden, *self._scale_2, log_scale], [new_log_scale]),
+            (_update, count, [*self._direction, new_log_scale, fixed], [update]),
         ]
-        for norm_1, projection, norm_2, mlp_0, mlp_2 in self._blocks:
-            launches += [
-                (_layer_norm, count, [hidden_entries, *norm_1], [normed_entries]),
-                (_neighbour_mean, (count, width), [normed_entries, self._offsets, self._sources], [narrow_entries]),
-                (_linear_add, (tiles, chunks), [narrow, *projection], [hidden]),
-                (_layer_norm, count, [hidden_entries, *norm_2], [normed_entries]),
-                (_linear_gelu, (tiles, 4 * chunks), [normed, *mlp_0], [wide]),
-                (_linear_add, (tiles, chunks), [wide, *mlp_2], [hidden]),
-            ]
-        partial = self._pool_partial
-        launches += [
-            (_layer_norm, count, [hidden_entries, *self._output_norm], [normed_entries]),
-            (_pool_blocks, partial.shape, [normed], [partial]),
-            (_pool_mean, width, [partial, count], [self._pooled]),
-            (_scale_hidden, width, [self._pooled, *scale_0], [self._scale_hidden]),
-            (_step_scale, 3, [self._scale_hidden, *scale_2, log_scale], [new_log_scale]),
-            (_linear_silu, (tiles, chunks), [normed, *direction_0], [narrow]),
-            (_update, count, [narrow_entries, *direction_2, new_log_scale, self._fixed], [update]),
-        ]
-        self._launches = launches
 
     def evaluate(self) -> None:
         """Read the bound inputs and write the update [m] and the new logarithm of the step scale."""

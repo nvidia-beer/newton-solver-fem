@@ -307,9 +307,9 @@ def _network_class(device, weights: NetworkWeights, network: str = "auto"):
 
     ``"auto"`` returns the tensor-core kernels where they apply and their native code builds and loads. Where
     they apply and it does not, the reason is given as a ``RuntimeWarning`` and the float32 kernels are returned.
-    ``"tensor_core"`` raises instead: ``ValueError`` where the kernels do not apply and ``RuntimeError`` where
-    they do not build. The module of those kernels declares two stages that the ``tensor_cores`` package writes
-    as native CUDA code; ``"float32"``, and ``"auto"`` on the CPU, do not import it.
+    ``"tensor_core"`` raises instead: ``ValueError`` where the kernels do not apply, with the reason, and
+    ``RuntimeError`` where they do not build. The ``tensor_cores`` package writes the stages of the declaration
+    as native CUDA code; ``"float32"``, and ``"auto"`` on the CPU, do not import the module that asks for it.
     """
     if network not in _NETWORKS:
         raise ValueError(f"The network must be one of {', '.join(map(repr, _NETWORKS))}, got {network!r}.")
@@ -319,12 +319,12 @@ def _network_class(device, weights: NetworkWeights, network: str = "auto"):
 
     if network == "tensor_core":
         tensor_core_network.check_support(device, weights)
-        tensor_core_network.load_kernels(device)
+        tensor_core_network.load_kernels(device, weights)
         return tensor_core_network.TensorCoreNetwork
     if not tensor_core_network.supports(device, weights):
         return ReferenceNetwork
     try:
-        tensor_core_network.load_kernels(device)
+        tensor_core_network.load_kernels(device, weights)
     except RuntimeError as error:
         warnings.warn(
             f"{error} The solver evaluates the network with its float32 kernels instead, which take longer; "
@@ -547,9 +547,9 @@ class SolverNeuralSoftOptimizer(SolverBase):
     and a detection is a conditional node of the graph. Outside a capture ``wp.capture_if`` decides each
     detection on the host: a step with self-contact then reads one flag after the predictor and one per
     iteration. The network runs as tensor-core kernels in float16 on CUDA devices for which Warp compiles sm_80
-    or newer, for weights of width 96 and depth 1, and as float32 Warp kernels for other weights, older CUDA
-    devices and the CPU; ``network`` overrides that choice and names the kernels in use. The solver has to live
-    as long as a graph that recorded its steps.
+    or newer, for the declarations those kernels take, and as float32 Warp kernels for other declarations, older
+    CUDA devices and the CPU; ``network`` overrides that choice and names the kernels in use. The solver has to
+    live as long as a graph that recorded its steps.
 
     The model holds a single world. Masses, particle flags, rest shapes and materials are read at construction;
     ``model.particle_q`` is taken as the rest shape of the contact surface, whatever shape the rest matrices of
@@ -559,7 +559,7 @@ class SolverNeuralSoftOptimizer(SolverBase):
 
     Args:
         model: Model with tetrahedra from ``newton.ModelBuilder``.
-        weights: Parameters of the optimizer network.
+        weights: Parameters of the optimizer network with its declaration, the bundled family or a variant.
         dt: Step size ``h`` [s].
         iterations: Network iterations per step.
         mass_damping: Mass-proportional damping rate ``c`` [1/s].
@@ -610,12 +610,13 @@ class SolverNeuralSoftOptimizer(SolverBase):
             needs ``balance_momentum`` and at least one axis, and it is refused where it names the up axis
             beside ``floor_stiffness``.
         network: The kernels that evaluate the network. ``"auto"`` takes the tensor-core kernels where they
-            apply, on a CUDA device for which Warp compiles sm_80 or newer with weights of width 96 and depth
-            1, and the float32 kernels elsewhere; where the tensor-core kernels apply and their native code
-            does not build or load, it gives the reason as a ``RuntimeWarning`` and takes the float32 kernels.
-            ``"tensor_core"`` raises instead: ``ValueError`` where those kernels do not apply and
-            ``RuntimeError`` where they do not build. ``"float32"`` takes the float32 kernels, which also
-            evaluate the weights beyond the float16 range that the tensor-core kernels refuse.
+            apply, on a CUDA device for which Warp compiles sm_80 or newer with a declaration within their
+            limits (``tensor_core_network.py`` names them), and the float32 kernels elsewhere; where the
+            tensor-core kernels apply and their native code does not build or load, it gives the reason as a
+            ``RuntimeWarning`` and takes the float32 kernels. ``"tensor_core"`` raises instead: ``ValueError``
+            with the reason where those kernels do not apply and ``RuntimeError`` where they do not build.
+            ``"float32"`` takes the float32 kernels, which also evaluate the weights beyond the float16 range
+            that the tensor-core kernels refuse.
         state: The state that the first step starts from, or ``None`` for ``model.particle_q`` and
             ``model.particle_qd``. Its ``particle_q`` [m] are the positions at which the surface pairs are
             detected and its ``particle_qd`` [m/s] the velocities of the previous step, as after a

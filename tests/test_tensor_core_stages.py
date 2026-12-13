@@ -10,11 +10,14 @@ the bits that the order of an addition right behind a layer decides, what the gu
 each place where a value is rounded, and what the generator, ``Stage`` and ``Stage.bind`` refuse.
 """
 
+import importlib.util
 import itertools
 import math
 import os
+import sys
 import unittest
 import warnings
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
@@ -22,6 +25,16 @@ import warp as wp
 
 from newton_solver_fem._src import tensor_cores
 from newton_solver_fem._src.tensor_cores import stage
+
+# The float64 definition of the steps is loaded by its path, so that this module runs under discovery from the
+# tests folder and as tests.<module> from the repository root alike.
+_SPEC = importlib.util.spec_from_file_location(
+    "neural_soft_reference", Path(__file__).with_name("neural_soft_reference.py")
+)
+reference = importlib.util.module_from_spec(_SPEC)
+sys.modules[_SPEC.name] = reference
+_SPEC.loader.exec_module(reference)
+float64_stages = reference.float64_stages
 
 DEVICE = os.environ.get("NEWTON_TEST_DEVICE", "cpu")
 AVAILABLE = tensor_cores.is_available(DEVICE)
@@ -32,14 +45,6 @@ NEEDS_TENSOR_CORES = "The tensor-core kernels need a CUDA device for which Warp 
 # Warp 1.20.0, which were 3.3e-3 and 9.8e-4. The differences are float16 rounding of weights and operands.
 PEAK_TOLERANCE = 1.4e-2
 RMS_TOLERANCE = 3.2e-3
-
-ERF = np.vectorize(math.erf)
-FUNCTIONS = {
-    "silu": lambda u: u / (1.0 + np.exp(-u)),
-    "gelu": lambda u: 0.5 * u * (1.0 + ERF(u / math.sqrt(2.0))),
-    "relu": lambda u: np.maximum(u, 0.0),
-    "tanh": np.tanh,
-}
 
 # The worked example of docs/method.md and of the docstring of stage.py: per row
 # y = h + norm(W2 gelu(W1 h + b1) + b2) with h = W0 x + b0 and a LayerNorm with gain and offset.
@@ -54,46 +59,6 @@ EXAMPLE_STEPS = (
     ("add",),
     ("output", 32),
 )
-
-
-def float64_stages(stages, parameters, x, sources=None, epsilon=stage.LAYER_NORM_EPSILON) -> dict:
-    """The stages in float64 NumPy, one after the other: ``outputs``, the mean ``pooled`` and the slots ``stored``.
-
-    ``sources[i]`` lists the rows whose mean a ``"neighbour_mean"`` step gives row ``i``; an empty list gives zero.
-    """
-    result = {"stored": {}}
-    for steps in stages:
-        value = kept = None
-        for step in steps:
-            kind, *arguments = (step,) if isinstance(step, str) else step
-            if kind in ("input", "lanes"):
-                value = np.asarray(x, dtype=np.float64)
-            elif kind == "neighbour_mean":
-                rows = result["stored"][arguments[0]]
-                value = np.stack([rows[list(s)].mean(axis=0) if len(s) else 0.0 * rows[0] for s in sources])
-            elif kind == "linear":
-                weight = np.asarray(parameters[f"{arguments[0]}.weight"], dtype=np.float64)
-                value = value @ weight.T + parameters[f"{arguments[0]}.bias"]
-            elif kind in FUNCTIONS:
-                value = FUNCTIONS[kind](value)
-            elif kind == "layer_norm":
-                value = value - value.mean(axis=1, keepdims=True)
-                value = value / np.sqrt(np.square(value).mean(axis=1, keepdims=True) + epsilon)
-                if arguments:
-                    value = value * parameters[f"{arguments[0]}.weight"] + parameters[f"{arguments[0]}.bias"]
-            elif kind == "keep":
-                kept = value
-            elif kind == "add":
-                value = value + (result["stored"][arguments[0]] if arguments else kept)
-            elif kind == "store":
-                result["stored"][arguments[0]] = value
-            elif kind == "pool":
-                result["pooled"] = value.mean(axis=0)
-            elif kind == "output":
-                result["outputs"] = value[:, : arguments[0]]
-            else:
-                raise ValueError(kind)
-    return result
 
 
 def layer(rng, parameters: dict, name: str, inputs: int, outputs: int) -> None:
@@ -196,7 +161,9 @@ class TestSteps(unittest.TestCase):
 
     def test_linear_layers_with_each_activation_follow_float64_at_two_sizes(self):
         rng = np.random.default_rng(1)
-        for (inputs, units, outputs), activation in ((s, a) for s in ((5, 24, 3), (40, 112, 16)) for a in FUNCTIONS):
+        for (inputs, units, outputs), activation in (
+            (s, a) for s in ((5, 24, 3), (40, 112, 16)) for a in stage.ACTIVATIONS
+        ):
             steps = (("input", inputs), ("linear", "first"), (activation,), ("linear", "last"), ("output", outputs))
             parameters = {}
             layer(rng, parameters, "first", inputs, units)
@@ -290,7 +257,7 @@ class TestSteps(unittest.TestCase):
 
     def test_a_layer_wider_than_the_registers_follows_float64_with_each_activation_at_two_sizes(self):
         rng = np.random.default_rng(5)
-        for units, activation in itertools.product((300, 512), FUNCTIONS):
+        for units, activation in itertools.product((300, 512), stage.ACTIVATIONS):
             self.assertGreater(units, stage.MAX_WIDTH)
             steps = (("input", 16), ("linear", "wide"), (activation,), ("linear", "narrow"), ("output", 16))
             parameters = {}
@@ -301,7 +268,7 @@ class TestSteps(unittest.TestCase):
                 expected = float64_stages([steps], parameters, x)["outputs"]
                 self.assert_follows(run(steps, parameters, x), expected)
                 # The activation is part of the function: another one would not pass the bounds.
-                for other in set(FUNCTIONS) - {activation}:
+                for other in set(stage.ACTIVATIONS) - {activation}:
                     changed = float64_stages([(*steps[:2], (other,), *steps[3:])], parameters, x)["outputs"]
                     self.assertGreater(np.abs(difference(changed, expected)).max(), 4.0 * PEAK_TOLERANCE, other)
         # The rows of an "input" can be wider than the registers hold a layer: only its operand is that wide.

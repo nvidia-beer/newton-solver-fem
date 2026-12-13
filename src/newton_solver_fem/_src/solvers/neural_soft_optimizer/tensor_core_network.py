@@ -1,30 +1,36 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
-# The network and its split into fused float16 kernels are adapted from NeDO (https://github.com/zhojyu/nedo),
-# Apache-2.0.
-"""Optimizer network at width 96 and depth 1 on tensor cores: two stages declared as steps, the rest in Warp.
+# The network, its split into fused float16 kernels and the LayerNorm folding are adapted and modified from NeDO
+# (https://github.com/zhojyu/nedo), Apache-2.0.
+"""Optimizer network on tensor cores: every stage of the declaration one fused kernel, the frame in Warp.
 
-The function is the one of ``network.py``. Its layers per vertex are the two lists of steps below, ``ENCODE`` and
-``UPDATE``, from which the ``tensor_cores`` package writes one fused kernel each (``tensor_cores/stage.py``);
-weights and stored activations are float16, sums and biases float32. ``norm2`` and the output LayerNorm are folded
-into the layers behind them (:func:`~.weights.fold_layer_norms`). What is no layer per vertex is written here as
-Warp kernels in float32: the root mean square of the gradient, the nine features, the scale head on the mean over
-all vertices, the new step scale and the update. This module holds no native code. One evaluation is five
-launches:
+The function is the one of ``declaration.py``. From each stage of the declaration the ``tensor_cores`` package
+writes one fused kernel (``tensor_cores/stage.py``); weights and stored activations are float16, sums and biases
+float32. :func:`_stages` gives the stages as those kernels run them: a LayerNorm that feeds a linear layer is
+folded into that layer, the features arrive in the registers of the lanes, and the first stage clears the sums
+of the ``"pool"``. The frame is written here as Warp kernels in float32: the root mean square of the gradient,
+the nine features, the scale head on the mean over all vertices, the new step scale and the update. This module
+holds no native code. One evaluation of the bundled network, of two stages, is five launches:
 
 1. ``_gradient_statistics``: per block of vertices, the peak of the gradient and the sum of its squares.
 2. ``_encode``: the root mean square from those blocks and the nine features of the rows of a lane, in Warp, then
-   the stage ``ENCODE`` on them: it sets the sums of ``UPDATE`` to zero and runs the input encoder and the first
-   LayerNorm.
-3. the stage ``UPDATE``: the neighbour mean, the projection, the wide perceptron, the output LayerNorm, the sum
-   over all vertices and the direction head.
+   the first stage on them: the input encoder and the first LayerNorm.
+3. the second stage: the neighbour mean, the projection, the wide perceptron, the output LayerNorm, the sum
+   over all vertices and the direction head. A network of more graph blocks has one such launch per block.
 4. ``_scale_hidden``: the first layer of the scale head on the mean over all vertices, and its SiLU.
 5. ``_step``: the last layer of the scale head, the new logarithm of the step scale and the update.
 
+What the kernels take. A declaration within the limits of ``tensor_cores/stage.py``: rows of a multiple of 32
+columns in the slots and of a multiple of 16 at a LayerNorm, a layer of more than 256 units only between two
+others with an activation, a ``"pool"`` right behind a LayerNorm that is folded or has no name. The bundled
+family fits at widths 32 to 256 in steps of 32 and at any depth. The scale head takes up to ``MAX_BLOCK``
+units. :func:`check_support` gives the reason for a declaration that does not fit, and the float32 kernels of
+``network.py`` evaluate it.
+
 Sums. A sum over the threads of a block is a Warp tile: ``wp.tile_sum(wp.tile(x))[0]`` is the sum of ``x`` over
 the block, the same in every thread and added in the same order in every run. Nothing of this module is added
-atomically or has to be cleared; the stage ``UPDATE`` adds its rows atomically, to sums that the step
-``"clear_pool"`` of ``ENCODE`` has set to zero. The forms below were measured per evaluation on an NVIDIA GB10:
+atomically or has to be cleared; the stage with the ``"pool"`` adds its rows atomically, to sums that the step
+``"clear_pool"`` of the first stage has set to zero. The forms below were measured per evaluation on an NVIDIA GB10:
 
 * one thread per term and a tile, not a loop over the terms in one thread: a loop costs 40 to 50 ns per term, 4 to 5 us
   for a layer of the scale head;
@@ -47,61 +53,15 @@ import warp as wp
 
 from ... import tensor_cores
 from ...tensor_cores import is_available
+from .declaration import FEATURE_COUNT
 from .network import SOFT_CLIP, TINY, MeshNeighbours, _at_least, check_buffers, fixed_mask
-from .weights import (
-    FEATURE_COUNT,
-    LAYER_NORM_EPSILON,
-    MIN_LOG_SCALE,
-    NetworkWeights,
-    fold_layer_norms,
-    parameter_shapes,
-)
-
-WIDTH = 96
-"""Width the two stages are declared for."""
-
-DEPTH = 1
-"""Number of graph blocks the two stages are declared for."""
+from .weights import LAYER_NORM_EPSILON, MIN_LOG_SCALE, NetworkWeights
 
 ROW_BLOCK = 128
-"""Threads per block of the two stages, which work per warp of 16 rows."""
+"""Threads per block of the stages, which work per warp of 16 rows."""
 
-HIDDEN, NORMED = 0, 1
-"""Slots of the rows kept between the stages: the residual stream, and its first LayerNorm for the neighbours."""
-
-ENCODE = (
-    ("lanes", FEATURE_COUNT),
-    ("clear_pool", WIDTH),
-    ("linear", "input_encoder.0"),
-    ("silu",),
-    ("linear", "input_encoder.2"),
-    ("store", HIDDEN),
-    ("layer_norm", "blocks.0.norm1"),
-    ("store", NORMED),
-)
-"""The input encoder on the features that ``_encode`` computes, and the first LayerNorm.
-
-Its second step sets the sums to zero to which the ``"pool"`` of ``UPDATE`` adds the rows of this evaluation."""
-
-UPDATE = (
-    ("neighbour_mean", NORMED, WIDTH),
-    ("linear", "blocks.0.projection"),
-    ("add", HIDDEN),
-    ("keep",),
-    ("layer_norm",),
-    ("linear", "blocks.0.mlp.0"),
-    ("gelu",),
-    ("linear", "blocks.0.mlp.2"),
-    ("add",),
-    ("layer_norm",),
-    ("pool",),
-    ("linear", "direction_head.0"),
-    ("silu",),
-    ("linear", "direction_head.2"),
-    ("tanh",),
-    ("output", 3),
-)
-"""The graph block, the output LayerNorm, the sum over all vertices and the direction head."""
+MAX_BLOCK = 1024
+"""Largest number of threads of a block on a CUDA device: the scale head sums one block per unit."""
 
 VERTEX_BLOCK = 256
 """Threads per block of ``_gradient_statistics``, one vertex each.
@@ -205,7 +165,7 @@ def _encode(
     components: float,
     arrays: tensor_cores.StageArrays,
 ):
-    """The features of the rows of a lane, then the stage ``ENCODE`` on them; the kernel of that stage."""
+    """The features of the rows of a lane, then the first stage on them; the kernel of that stage."""
     tid = wp.tid()
     rms = _gradient_rms(statistics, components, tid & 31)
     values = tensor_cores.vec8()
@@ -218,10 +178,10 @@ def _encode(
 
 @wp.kernel(enable_backward=False)
 def _scale_hidden(pool: wp.array[wp.int64], rows: int, weight: _Rows, bias: _Floats, hidden: _Floats):
-    """First layer of the scale head and its SiLU: one unit per block of ``WIDTH`` threads, one product each.
+    """First layer of the scale head and its SiLU: one unit per block of threads, one product per thread.
 
     Thread ``k`` of block ``unit`` multiplies ``weight[unit, k]`` by the mean of column ``k`` over all ``rows``
-    vertices that the stage ``UPDATE`` pooled. With a NaN row every mean is NaN, and so is every unit.
+    vertices that the ``"pool"`` of the stages added. With a NaN row every mean is NaN, and so is every unit.
     """
     unit, k = wp.tid()
     total = wp.tile_sum(wp.tile(weight[unit, k] * tensor_cores.pooled_mean(pool, k, rows)))[0]
@@ -242,13 +202,14 @@ def _step(
 ):
     """The new logarithm of the step scale per axis and the update [m] of one vertex, zero for a fixed one.
 
-    Every block of ``WIDTH`` threads takes the last layer of the scale head, one unit per thread with its three
-    weights: ``new_log_scale = max(log_scale + 2 tanh(z / 2) - 1, MIN_LOG_SCALE)`` with ``z`` of that layer, and
+    Every block of threads takes the last layer of the scale head, one unit per thread with its three weights:
+    ``new_log_scale = max(log_scale + 2 tanh(z / 2) - 1, MIN_LOG_SCALE)`` with ``z`` of that layer, and
     ``update = exp(new_log_scale) * direction`` per axis. A NaN passes the bound, and a NaN row makes all three
     NaN. Thread ``axis`` writes the scale of its axis; a thread past the last vertex writes no update.
     """
     i = wp.tid()
-    z = bias + wp.tile_sum(wp.tile(weight[i % WIDTH] * hidden[i % WIDTH], preserve_type=True))[0]
+    unit = i % hidden.shape[0]
+    z = bias + wp.tile_sum(wp.tile(weight[unit] * hidden[unit], preserve_type=True))[0]
     step = wp.vec3()
     for axis in range(3):
         scale = _at_least(log_scale[axis] + 2.0 * wp.tanh(0.5 * z[axis]) - 1.0, MIN_LOG_SCALE)
@@ -259,31 +220,41 @@ def _step(
         update[i] = wp.where(fixed[i] == 0, wp.cw_mul(step, direction[i]), wp.vec3(0.0))
 
 
-def supports(device, weights: NetworkWeights) -> bool:
-    """Whether :class:`TensorCoreNetwork` evaluates ``weights`` on ``device``: its width and depth where it runs."""
-    return (weights.width, weights.depth) == (WIDTH, DEPTH) and is_available(device)
+def _stages(weights: NetworkWeights) -> tuple[list[tuple], dict[str, np.ndarray]]:
+    """The stages of ``weights`` as their kernels run them, and the parameters in float64 they run them with.
 
-
-def check_support(device, weights: NetworkWeights) -> None:
-    """Raise ``ValueError`` with the reason where :func:`supports` is false."""
-    if (weights.width, weights.depth) != (WIDTH, DEPTH):
-        raise ValueError(
-            f"The tensor-core stages are declared for one graph block of twelve fragments of eight columns, so "
-            f"they need width {WIDTH} and depth {DEPTH}, got width {weights.width} and depth {weights.depth}."
-        )
-    if not is_available(device):
-        raise ValueError(
-            f"The tensor-core kernels need a CUDA device for which Warp compiles "
-            f"sm_{tensor_cores.native.MINIMUM_ARCHITECTURE} or newer, got {wp.get_device(device)}."
-        )
-
-
-_STAGES = ((ENCODE, _encode, "optimizer_encode"), (UPDATE, None, "optimizer_update"))
-"""The two stages: the steps, the kernel that computes the lanes of the first, and the label of the Warp module."""
+    * A LayerNorm ``gamma * n(x) + beta``, where ``n`` shifts and scales to zero mean and unit variance, is
+      reduced to ``n`` where its value goes to one linear layer and nowhere else: ``W, b`` behind it then equal
+      ``W diag(gamma)`` and ``b + W beta`` applied to ``n(x)``. With a ``"pool"`` between the two, the first layer
+      of the scale head takes the same change: the mean of the rows is then that of ``n(x)``. A LayerNorm that
+      feeds a neighbour mean, a kept value or a slot stays as it is, and so does one in front of a layer that
+      another step names as well.
+    * ``("input", 9)`` becomes ``("lanes", 9)``: ``_encode`` computes the features in the registers of the lanes.
+    * The first stage sets the sums of the ``"pool"`` of a later stage to zero, which costs no launch.
+    """
+    folded = {name: array.astype(np.float64) for name, array in weights.arrays.items()}
+    stages = [list(steps) for steps in weights.declaration.stages]
+    layers = [step[1] for steps in stages for step in steps if step[0] == "linear"]
+    for steps in stages:
+        for index, step in enumerate(steps):
+            pooled = steps[index + 1 : index + 2] == [("pool",)]
+            behind = steps[index + 1 + pooled] if index + 1 + pooled < len(steps) else ("",)
+            if step[0] != "layer_norm" or len(step) == 1 or behind[0] != "linear" or layers.count(behind[1]) > 1:
+                continue
+            gamma, beta = folded[f"{step[1]}.weight"], folded[f"{step[1]}.bias"]
+            for layer in (behind[1], "scale_head.0")[: 1 + pooled]:
+                weight = folded[f"{layer}.weight"]
+                folded[f"{layer}.bias"] = folded[f"{layer}.bias"] + weight @ beta
+                folded[f"{layer}.weight"] = weight * gamma
+            steps[index] = ("layer_norm",)
+    stages[0][0] = ("lanes", FEATURE_COUNT)
+    if not any(step == ("pool",) for step in stages[0]):
+        stages[0].insert(1, ("clear_pool", folded["scale_head.0.weight"].shape[1]))
+    return [tuple(steps) for steps in stages], folded
 
 
 def _stage_options() -> dict:
-    """What the two stages are built with, apart from their steps, kernels and labels.
+    """What the stages are built with, apart from their steps, kernels and labels.
 
     ``guard=False`` saves the comparisons of the guard: the features are bounded by the soft clip and the weights
     by float16, and a non-finite input arrives as a NaN feature. A value that leaves the float16 range all the
@@ -292,23 +263,54 @@ def _stage_options() -> dict:
     return {"block_dim": ROW_BLOCK, "epsilon": LAYER_NORM_EPSILON, "guard": False}
 
 
-def reporters() -> list:
-    """The reporter kernels of the Warp modules of the two stages, which hold their native code."""
-    shapes = parameter_shapes(WIDTH, DEPTH)
-    sources = [tensor_cores.stage.native_source(steps, shapes, **_stage_options()) for steps, _, _ in _STAGES]
-    return [
-        tensor_cores.stage.kernels(source, kernel, label)[1]
-        for source, (_, kernel, label) in zip(sources, _STAGES, strict=True)
-    ]
+def _kernels(index: int) -> dict:
+    """The kernel that computes the lanes of stage ``index``, if it has one, and the label of its Warp module."""
+    return {"kernel": None if index else _encode, "label": "optimizer_update" if index else "optimizer_encode"}
 
 
-def load_kernels(device) -> None:
-    """Compile and load the kernels of the two stages on ``device`` and check that they hold the instruction.
+def reporters(weights: NetworkWeights) -> list:
+    """The reporter kernels of the Warp modules of the stages of ``weights``, which hold their native code.
+
+    Raises the ``ValueError`` of ``tensor_cores/stage.py`` for steps beyond its limits.
+    """
+    stages, folded = _stages(weights)
+    shapes = {name: array.shape for name, array in folded.items()}
+    sources = [tensor_cores.stage.native_source(steps, shapes, **_stage_options()) for steps in stages]
+    return [tensor_cores.stage.kernels(source, **_kernels(index))[1] for index, source in enumerate(sources)]
+
+
+def check_support(device, weights: NetworkWeights) -> None:
+    """Raise ``ValueError`` with the reason where :class:`TensorCoreNetwork` does not evaluate ``weights`` on ``device``."""
+    units = len(weights.arrays["scale_head.0.bias"])
+    if units > MAX_BLOCK:
+        raise ValueError(
+            f"The tensor-core kernels sum the scale head in one block of threads per unit, at most {MAX_BLOCK}; "
+            f"the layer 'scale_head.0' has {units} units."
+        )
+    reporters(weights)
+    if not is_available(device):
+        raise ValueError(
+            f"The tensor-core kernels need a CUDA device for which Warp compiles "
+            f"sm_{tensor_cores.native.MINIMUM_ARCHITECTURE} or newer, got {wp.get_device(device)}."
+        )
+
+
+def supports(device, weights: NetworkWeights) -> bool:
+    """Whether :class:`TensorCoreNetwork` evaluates ``weights`` on ``device``; :func:`check_support` says why not."""
+    try:
+        check_support(device, weights)
+    except ValueError:
+        return False
+    return True
+
+
+def load_kernels(device, weights: NetworkWeights) -> None:
+    """Compile and load the kernels of the stages of ``weights`` on ``device`` and check that they hold the instruction.
 
     Raises ``RuntimeError`` if Warp cannot build or load the native code, and if the code was compiled for an
     architecture without the instruction, in which case the kernels would do nothing.
     """
-    for reporter in reporters():
+    for reporter in reporters(weights):
         tensor_cores.load_kernels(reporter, device, (ROW_BLOCK,))
 
 
@@ -318,10 +320,10 @@ def _on_device(values: np.ndarray, dtype, device) -> wp.array:
 
 
 class TensorCoreNetwork:
-    """Evaluates the optimizer network on Warp buffers of one mesh with two stages on tensor cores.
+    """Evaluates the optimizer network on Warp buffers of one mesh with its stages on tensor cores.
 
-    The stages are declared for width 96 and depth 1 and run on CUDA devices of sm_80 or newer; see
-    :func:`supports`. ``evaluate`` only launches kernels on arrays made at construction: it allocates nothing and
+    The stages run on CUDA devices of sm_80 or newer and take the declarations that the module docstring names;
+    see :func:`check_support`. ``evaluate`` only launches kernels on arrays made at construction: it allocates nothing and
     reads nothing back, so it can be recorded in a ``wp.ScopedCapture`` graph and replayed, and repeated
     evaluations of the same inputs give the same bits. The kernels are compiled at construction. A recorded graph
     refers to the buffers of this object, which therefore has to live as long as the graph is replayed. The fixed
@@ -353,7 +355,7 @@ class TensorCoreNetwork:
     def __init__(self, weights: NetworkWeights, edges: np.ndarray, fixed: np.ndarray, *, device):
         """
         Args:
-            weights: Parameters of a network of width 96 and depth 1.
+            weights: Parameters of a network and its declaration, which :func:`check_support` accepts.
             edges: Undirected edges of the mesh, shape (M, 2); for a tetrahedral mesh all six edges of every element.
             fixed: True where a vertex is held, shape (N,).
             device: Warp CUDA device of the buffers given to ``bind``.
@@ -362,16 +364,17 @@ class TensorCoreNetwork:
         self.device = device = wp.get_device(device)
         fixed = fixed_mask(fixed)
         self.vertex_count = count = len(fixed)
-        neighbours = MeshNeighbours.from_edges(edges, count)
-        # The two refuse a mesh whose rows the kernels could not index with 32 bits, before they build anything.
-        lists = tensor_cores.neighbour_lists(neighbours.offsets, neighbours.sources, device)
-        stored = tensor_cores.stored_rows(count, WIDTH, 2, device)
-        folded = fold_layer_norms(weights)
+        stages, folded = _stages(weights)
+        given = {}
+        if len(stages) > 1:
+            # The lists refuse a mesh whose rows the kernels could not index with 32 bits, before anything is built.
+            neighbours = MeshNeighbours.from_edges(edges, count)
+            given["neighbours"] = tensor_cores.neighbour_lists(neighbours.offsets, neighbours.sources, device)
         try:
-            self._encode, self._update = (
-                tensor_cores.Stage(steps, folded, device=device, kernel=kernel, label=label, **_stage_options())
-                for steps, kernel, label in _STAGES
-            )
+            self._stages = [
+                tensor_cores.Stage(steps, folded, device=device, **_kernels(index), **_stage_options())
+                for index, steps in enumerate(stages)
+            ]
         except OverflowError as error:
             raise ValueError(
                 f"The tensor-core kernels hold {error.parameter!r} as float16, whose largest finite value is "
@@ -389,13 +392,19 @@ class TensorCoreNetwork:
         self._head_first_bias = _on_device(folded["scale_head.0.bias"], wp.float32, device)
         self._head_last = _on_device(folded["scale_head.2.weight"].T, wp.vec3, device)
         self._head_last_bias = wp.vec3(*folded["scale_head.2.bias"])
-        self._hidden = _on_device(np.zeros(WIDTH, dtype=np.float32), wp.float32, device)
+        units, columns = self._head_first.shape
+        self._hidden = _on_device(np.zeros(units, dtype=np.float32), wp.float32, device)
         self._direction = _on_device(np.zeros((count, 3), dtype=np.float32), wp.vec3, device)
-        self._pool = tensor_cores.pool_sums(WIDTH, device)
-        self._encode.bind(count, stored=stored, pool=self._pool)
-        self._update.bind(
-            count, stored=stored, neighbours=lists, pool=self._pool, outputs=self._direction.view(wp.float32)
-        )
+        self._pool = given["pool"] = tensor_cores.pool_sums(columns, device)
+        given["outputs"] = self._direction.view(wp.float32)
+        # The stages that pass rows on share one array of slots, whose rows have one size in all of them.
+        stored = [stage.needs["stored"] for stage in self._stages if "stored" in stage.needs]
+        if stored:
+            given["stored"] = tensor_cores.stored_rows(count, stored[0][1], max(slots for slots, _ in stored), device)
+        for stage in self._stages:
+            stage.bind(count, **{name: array for name, array in given.items() if name in stage.needs})
+        # No stage is launched before the first: where that one holds the "pool", ``evaluate`` clears its sums.
+        self._clears_pool = ("pool",) in stages[0]
         self._launches = None
 
     def bind(self, *, gradient, last_gradient, last_update, log_scale, update, new_log_scale) -> None:
@@ -411,22 +420,27 @@ class TensorCoreNetwork:
             new_log_scale=new_log_scale,
         )
         count, fixed, statistics, hidden = self.vertex_count, self._fixed, self._statistics, self._hidden
-        threads = self._encode.threads(count)
+        encode, *later = self._stages
+        threads = encode.threads(count)
+        units, columns = self._head_first.shape
         rows = [array.view(wp.float32) for array in (gradient, last_gradient, last_update)]
-        encode = [*rows, log_scale, fixed, statistics, self._components, self._encode.arrays]
+        features = [*rows, log_scale, fixed, statistics, self._components, encode.arrays]
         hidden_layer = [self._pool, count, self._head_first, self._head_first_bias, hidden]
         step = [hidden, self._head_last, self._head_last_bias, log_scale, fixed, self._direction, update, new_log_scale]
         self._launches = (
             (_gradient_statistics, VERTEX_BLOCK * len(statistics), [gradient, fixed, statistics], VERTEX_BLOCK),
-            (self._encode.kernel, threads, encode, ROW_BLOCK),
-            (self._update.kernel, threads, [self._update.arrays], ROW_BLOCK),
-            (_scale_hidden, (WIDTH, WIDTH), hidden_layer, WIDTH),
-            (_step, WIDTH * -(-count // WIDTH), step, WIDTH),
+            (encode.kernel, threads, features, ROW_BLOCK),
+            *((stage.kernel, threads, [stage.arrays], ROW_BLOCK) for stage in later),
+            (_scale_hidden, (units, columns), hidden_layer, columns),
+            # Whole blocks of one thread per unit that cover the vertices and the three axes.
+            (_step, units * -(-max(count, 3) // units), step, units),
         )
 
     def evaluate(self) -> None:
         """Read the bound inputs and write the update [m] and the new logarithm of the step scale."""
         if self._launches is None:
             raise RuntimeError("The network has no buffers yet; call bind before evaluate.")
+        if self._clears_pool:
+            self._pool.zero_()
         for kernel, dim, inputs, block_dim in self._launches:
             wp.launch(kernel, dim, inputs, device=self.device, block_dim=block_dim)

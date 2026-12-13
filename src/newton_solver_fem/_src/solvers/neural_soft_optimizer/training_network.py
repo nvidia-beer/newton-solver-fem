@@ -40,8 +40,9 @@ from typing import NamedTuple
 import numpy as np
 import warp as wp
 
+from .declaration import FEATURE_COUNT, bundled
 from .network import SOFT_CLIP, TINY, MeshNeighbours
-from .weights import FEATURE_COUNT, LAYER_NORM_EPSILON, MIN_LOG_SCALE, NetworkWeights, parameter_shapes
+from .weights import LAYER_NORM_EPSILON, MIN_LOG_SCALE, NetworkWeights
 
 CHUNK = 128
 """Blocks of four vertices per partial sum of a parameter gradient."""
@@ -73,7 +74,7 @@ class ParameterLayout:
     Attributes:
         width: Width of the network.
         depth: Number of graph blocks.
-        shapes: Name and shape of every parameter array, in the order of :func:`parameter_shapes`.
+        shapes: Name and shape of every parameter array, in the order of the declaration ``bundled``.
         size: Length of the buffer.
         count: Number of parameters, 113,574 at width 96 and depth 1.
         index: Position in the buffer of every parameter, the arrays in the order of ``shapes`` and each of them
@@ -89,7 +90,7 @@ class ParameterLayout:
             )
         self.width = width
         self.depth = depth
-        self.shapes = parameter_shapes(width, depth)
+        self.shapes = bundled(width, depth).shapes
         self.slices = {}
         self._offsets = {}
         parts = []
@@ -1099,6 +1100,16 @@ class _GraphBlock(NamedTuple):
     """``projected`` plus the second layer of the perceptron: the input of the next block."""
 
 
+def bundled_size(weights: NetworkWeights) -> tuple[int, int]:
+    """Width and depth of ``weights`` of the bundled family, the networks this module trains; ``ValueError`` for others."""
+    width = len(weights.arrays.get("input_encoder.0.bias", ()))
+    depth = sum(name.endswith(".projection.bias") for name in weights.arrays)
+    family = bundled(width, depth) if width and depth else None
+    if family is None or (family.stages, family.units) != (weights.declaration.stages, weights.declaration.units):
+        raise ValueError("The training network holds the bundled family; the weights given declare another network.")
+    return width, depth
+
+
 class TrainingNetwork:
     """The optimizer network on a pool of slots, with forward and backward pass; any depth, widths of 8, 16, 24, ...
 
@@ -1132,9 +1143,8 @@ class TrainingNetwork:
 
     def __init__(self, weights: NetworkWeights, meshes: Sequence[tuple[np.ndarray, int]], *, device):
         self.device = device = wp.get_device(device)
-        self.width = width = weights.width
-        self.depth = weights.depth
-        self.layout = layout = ParameterLayout(width, weights.depth)
+        self.width, self.depth = width, depth = bundled_size(weights)
+        self.layout = layout = ParameterLayout(width, depth)
         if len(meshes) == 0:
             raise ValueError("The training network needs at least one slot.")
 
@@ -1257,16 +1267,17 @@ class TrainingNetwork:
 
     def set_weights(self, weights: NetworkWeights) -> None:
         """Replace every parameter by those of ``weights``, which must have the width and depth of the network."""
-        if (weights.width, weights.depth) != (self.width, self.depth):
+        width, depth = bundled_size(weights)
+        if (width, depth) != (self.width, self.depth):
             raise ValueError(
                 f"The network has width {self.width} and depth {self.depth}; the weights given have "
-                f"{weights.width} and {weights.depth}."
+                f"{width} and {depth}."
             )
         self.parameters.assign(self.layout.buffer(weights.arrays))
 
     def weights(self) -> NetworkWeights:
         """Return a copy of the parameters on the host."""
-        return NetworkWeights(self.width, self.depth, self.layout.arrays(self.parameters.numpy()))
+        return NetworkWeights(bundled(self.width, self.depth), self.layout.arrays(self.parameters.numpy()))
 
     def parameter_gradients(self) -> dict[str, np.ndarray]:
         """Return the parameter gradients of the last ``backward`` by name, FP32 arrays of the parameter shapes."""

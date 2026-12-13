@@ -28,6 +28,46 @@ disposable Warp cache was mounted. Test and recipe wall times include setup and 
 measurements. The older numerical and performance evidence below remains
 separate from these fresh package checks.
 
+## One declaration of the optimizer network (2026-12-13)
+
+The FP32 kernels and the tensor-core kernels read the layers of the network
+from one declaration
+([A variant of the network](method.md#a-variant-of-the-network)); before, each
+was written out for the bundled family. Checked on an NVIDIA GB10 with Warp
+1.20.0 and Newton 1.8.0; the kernels of before and the new ones ran in a
+process each wherever bits are compared. Other jobs shared the machine; what
+they did while times were taken is said there.
+
+- The same bits as before. The FP32 kernels on `cuda:0` and on the CPU, 48
+  output arrays each: the bundled weights and five drawn sets of widths 16 to
+  128 and depths 1 to 3, on the network inputs of the falling, the landing,
+  the resting and a twice cut Baymax (8,965 and 9,925 vertices). The
+  tensor-core kernels on 16 arrays: the bundled weights and a drawn set of
+  width 96 on those inputs. `soft_baymax_neural` over 300 frames, positions
+  and velocities after every 60th frame, with and without `--self-collision`;
+  two runs of the kernels of before gave equal bits there as well.
+- The time of a whole evaluation on the Baymax, before against now, by the
+  smallest of 15 samples of 200 evaluations: the two alternated in one
+  process, measured once with the kernels of before built first and once with
+  the new ones built first. No other job used the GPU during the FP32 runs
+  and the first of the two tensor-core runs; jobs of others used the CPU
+  throughout. FP32 on `cuda:0`, mean of the two orders: 856.7 against
+  826.4 µs (8,965 vertices) and 931.9 against 915.0 µs (9,925); which of the
+  two is built first moves a time by up to 11 %, more than the two differ.
+  Tensor cores: 65.2 against 64.7 µs and 90.2 against 88.8 µs in the first
+  order, 69.2 against 67.2 µs and 95.0 against 93.4 µs in the second. FP32 on
+  the CPU, 107 and 117 ms: in eight pairs of two measurements the new kernels
+  were between 0.17 % faster and 0.41 % slower, while the time of the kernels
+  of before moved by 0.43 % between the runs.
+- The second network, `tools/network_variant.py`, with drawn and untrained
+  weights: `soft_baymax_neural --weights` stepped 120 frames across two
+  scripted cuts (8,965, then 9,097 and 9,544 active vertices) on the
+  tensor-core kernels and on the FP32 kernels with finite positions. The
+  positions of the two runs differed by at most 1.6 µm in a coordinate after
+  the first frame, 45 µm after the third and 0.08 m after 120: untrained
+  weights do not converge, so the run shows that a variant steps and is cut,
+  not that it optimizes.
+
 ## Neural soft optimizer against SolverFEM (2026-12-10)
 
 `tests/benchmark_neural_soft_optimizer.py` steps a drop of the uncut Baymax

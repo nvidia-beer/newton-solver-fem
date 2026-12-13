@@ -92,6 +92,12 @@ the neural solver. `TensorCoreMLP` runs it in half precision on the GPU's
 tensor cores, one launch per evaluation, written as a Warp kernel without
 torch. The `tensor_core_mlp` example shows that building block on its own.
 
+The layers of the optimizer network are declared once, as a short list of
+steps. The Warp kernels in single precision and the tensor-core kernels both
+read that declaration, and a weights file carries it. A network of other
+layers is therefore a new declaration, with no kernel written for it, and
+`--weights` runs it.
+
 ## What it buys
 
 Measured on one NVIDIA GB10 on the Baymax (8,965 vertices, 38,730

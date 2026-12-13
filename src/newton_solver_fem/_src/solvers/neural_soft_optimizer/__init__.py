@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Neural soft optimizer: a learned descent on the incremental potential of tetrahedral solids."""
 
+from .declaration import NetworkDeclaration
 from .embedded_surface import EmbeddedContactSurface
 from .energy import IncrementalPotential, area_lumped_stiffness
 from .solver import SelfContact, SolverNeuralSoftOptimizer
@@ -13,6 +14,7 @@ TRAINING_NAMES = ("SceneDistribution", "Trainer", "TrainingConfig", "tetrahedral
 __all__ = [
     "EmbeddedContactSurface",
     "IncrementalPotential",
+    "NetworkDeclaration",
     "NetworkWeights",
     "SceneDistribution",
     "SelfContact",

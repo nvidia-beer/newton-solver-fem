@@ -22,13 +22,13 @@ import warp as wp
 
 from newton_solver_fem import boundary_faces
 from newton_solver_fem._src.solvers.neural_soft_optimizer import training
+from newton_solver_fem._src.solvers.neural_soft_optimizer.declaration import bundled
 from newton_solver_fem._src.solvers.neural_soft_optimizer.detection import SurfaceContactDetector
 from newton_solver_fem._src.solvers.neural_soft_optimizer.energy import IncrementalPotential
 from newton_solver_fem._src.solvers.neural_soft_optimizer.weights import (
     INITIAL_LOG_SCALE,
     NetworkWeights,
     load_weights,
-    parameter_shapes,
     save_weights,
 )
 
@@ -135,7 +135,7 @@ def perturb(trainer, seed):
         name: array + (0.05 * rng.standard_normal(array.shape)).astype(np.float32)
         for name, array in weights.arrays.items()
     }
-    trainer.network.set_weights(NetworkWeights(weights.width, weights.depth, arrays))
+    trainer.network.set_weights(NetworkWeights(weights.declaration, arrays))
 
 
 def assert_same_state(case, state, expected):
@@ -773,8 +773,8 @@ class TestInitialWeights(unittest.TestCase):
         for width, depth in ((96, 1), (16, 3)):
             with self.subTest(width=width, depth=depth):
                 weights = training.initial_weights(width, depth, np.random.default_rng(7))
-                shapes = parameter_shapes(width, depth)
-                self.assertEqual((weights.width, weights.depth), (width, depth))
+                shapes = bundled(width, depth).shapes
+                self.assertEqual(weights.declaration.stages, bundled(width, depth).stages)
                 self.assertEqual({name: array.shape for name, array in weights.arrays.items()}, shapes)
                 drawn = []
                 for name, array in weights.arrays.items():
@@ -837,7 +837,7 @@ class TestTrainer(unittest.TestCase):
 
         def outputs(arrays):
             """Direction and step scale per axis of each episode with the parameters ``arrays``, in float64."""
-            network.set_weights(NetworkWeights(weights.width, weights.depth, arrays))
+            network.set_weights(NetworkWeights(weights.declaration, arrays))
             network.forward(pool.gradient, pool.last_gradient, pool.last_update, pool.log_scale, pool.fixed)
             update = host(network.update).astype(np.float64)
             scale = np.exp(host(network.new_log_scale).astype(np.float64))
@@ -944,7 +944,7 @@ class TestTrainer(unittest.TestCase):
             trainer.step()
 
         weights = trainer.weights()
-        self.assertEqual((weights.width, weights.depth), (16, 1))
+        self.assertEqual(weights.declaration.stages, bundled(16, 1).stages)
         final = trainer.network.layout.arrays(host(trainer.network.parameters))
         self.assertEqual(set(weights.arrays), set(final))
         for name, array in weights.arrays.items():
@@ -1068,7 +1068,7 @@ class TestTrainer(unittest.TestCase):
         arrays = dict(sound.arrays)
         arrays["direction_head.0.bias"] = np.full_like(arrays["direction_head.0.bias"], np.finfo(np.float32).max)
         self.assertTrue(np.all(arrays["direction_head.2.weight"] == 0.0))
-        trainer.network.set_weights(NetworkWeights(sound.width, sound.depth, arrays))
+        trainer.network.set_weights(NetworkWeights(sound.declaration, arrays))
         scenes = [episode.scene for episode in trainer.episodes]
         before = parameters_of(trainer)
 
@@ -1978,7 +1978,7 @@ class TestTrainer(unittest.TestCase):
         for _ in range(6):
             self.assertEqual(trainer.step()["valid_episodes"], 2)
         weights = trainer.weights()
-        self.assertEqual((weights.width, weights.depth), (8, 3))
+        self.assertEqual(weights.declaration.stages, bundled(8, 3).stages)
         self.assertTrue(all(not np.array_equal(weights.arrays[name], before[name]) for name in before))
         for settings, message in (
             ({"width": 12}, "multiple of 8, got 12"),
@@ -2012,7 +2012,7 @@ class TestTrainer(unittest.TestCase):
         result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
-            result.stdout.split()[-2:], ["1", str(sum(math.prod(s) for s in parameter_shapes(8, 1).values()))]
+            result.stdout.split()[-2:], ["1", str(sum(math.prod(s) for s in bundled(8, 1).shapes.values()))]
         )
 
 
@@ -2105,7 +2105,7 @@ class TestTrainingTool(unittest.TestCase):
             self.assertEqual([mesh[:2] for mesh in identity["meshes"]], [[27, 48]] * 12)
             self.assertEqual(identity["self_contact"], [True, True] + [False] * 10)
             weights = load_weights(Path(folder) / "w.npz")
-            self.assertEqual((weights.width, weights.depth), (96, 1))
+            self.assertEqual(weights.declaration.stages, bundled(96, 1).stages)
             self.assert_weights_of_checkpoint(folder, 6)
 
     def test_an_interrupted_run_keeps_its_last_checkpoint_and_resumes_from_it(self):
@@ -2299,7 +2299,7 @@ class TestTrainingTool(unittest.TestCase):
             code, _ = self.run_tool(folder, 2, "--width", "16", "--depth", "2", "--seed", "3")
             self.assertEqual(code, 0)
             weights = load_weights(Path(folder) / "w.npz")
-            self.assertEqual((weights.width, weights.depth), (16, 2))
+            self.assertEqual(weights.declaration.stages, bundled(16, 2).stages)
             _, identity = read_checkpoint(Path(folder) / "c.npz")
             self.assertEqual(
                 (identity["config"]["width"], identity["config"]["depth"], identity["config"]["seed"]), (16, 2, 3)

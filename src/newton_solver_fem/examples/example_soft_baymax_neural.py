@@ -111,10 +111,13 @@ def train_further(weights, args):
         spring_probability=0.2,
         fixed_probability=0.0,
     )
+    arrays = weights.arrays
+    if "input_encoder.0.bias" not in arrays:
+        raise ValueError("--train-steps trains weights of the bundled network; these declare another network")
     config = TrainingConfig(
         steps=args.train_steps,
-        width=weights.width,
-        depth=weights.depth,
+        width=len(arrays["input_encoder.0.bias"]),
+        depth=sum(name.endswith(".projection.bias") for name in arrays),
         iteration_budgets=(args.solver_iterations,),
         horizon_unlock_steps=1,
         initial_learning_rate=TRAINING_RATE,

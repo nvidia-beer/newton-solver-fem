@@ -4,6 +4,7 @@
 from .fem import FEMBuilder, LinearFEMData, SolverFEM, SolverLinearFEM
 from .neural_soft_optimizer import (
     IncrementalPotential,
+    NetworkDeclaration,
     NetworkWeights,
     SelfContact,
     SolverNeuralSoftOptimizer,
@@ -16,6 +17,7 @@ __all__ = [
     "FEMBuilder",
     "IncrementalPotential",
     "LinearFEMData",
+    "NetworkDeclaration",
     "NetworkWeights",
     "SelfContact",
     "SolverFEM",
