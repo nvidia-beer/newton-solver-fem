@@ -15,57 +15,113 @@ See the [example guide](docs/usage.md) for controls, prerequisites and detailed 
 | **[soft_baymax_cg](src/newton_solver_fem/examples/example_soft_baymax_cg.py)**<br>A soft Baymax stepped by SolverFEM with conjugate gradients; cut it and lift it with the mouse.<br><a href="docs/media/soft_baymax_cg.mp4"><img src="docs/media/soft_baymax_cg.gif" width="420" alt="A soft Baymax stepped by SolverFEM with conjugate gradients; cut it and lift it with the mouse."></a><br>Six finite slices of the Baymax that SolverFEM steps with four substeps of up to 30 CG iterations per frame produce ten disconnected material pieces; the clip then hides the skin and switches to an elevated, colored connectivity debug view.<br>`./docker/run.sh soft_baymax_cg` | **[soft_baymax_neural](src/newton_solver_fem/examples/example_soft_baymax_neural.py)**<br>A soft Baymax stepped by a learned optimizer that can be trained further first; cut it and lift it with the mouse.<br><a href="docs/media/soft_baymax_neural.mp4"><img src="docs/media/soft_baymax_neural.gif" width="420" alt="A soft Baymax stepped by a learned optimizer that can be trained further first; cut it and lift it with the mouse."></a><br>Six finite slices of the Baymax that the neural soft optimizer steps with the bundled weights, two substeps of five network iterations per frame and no self-contact, leave nine disconnected material pieces; the clip then hides the skin and switches to an elevated, colored connectivity debug view.<br>`./docker/run.sh soft_baymax_neural` |
 | **[tensor_core_mlp](src/newton_solver_fem/examples/example_tensor_core_mlp.py)**<br>A multi-layer perceptron (MLP) on tensor cores, inside the step, pulls 262,144 particles onto a spinning ring.<br><a href="docs/media/tensor_core_mlp.mp4"><img src="docs/media/tensor_core_mlp.gif" width="420" alt="A multi-layer perceptron (MLP) on tensor cores, inside the step, pulls 262,144 particles onto a spinning ring."></a><br>262,144 particles contract onto a ring and turn around its axis. Four times per frame a multi-layer perceptron 6-128-128-3 on tensor cores gives every particle its force from its position and velocity. The run ends with --test, which steps the same frames with the float32 kernels and accepts only forces of the two networks that agree within 32 float16 roundings.<br>`./docker/run.sh tensor_core_mlp` |  |
 
-## What is in the package
+## How it works
 
-Soft bodies of tetrahedra and hexahedra for [Newton](https://github.com/newton-physics/newton),
-written as Warp kernels, with two solvers that step the same model and a
-cutter that works with both:
+A soft body here is a mesh of tetrahedra. Two solvers move it, a cutter
+slices it while it moves, and both solvers keep working on the pieces. This
+page explains the ideas in the order in which a frame uses them.
 
-| Part | What it does | Read more |
-| --- | --- | --- |
-| `SolverFEM` | Sparse finite elements (Tet4, Hex8). One linearised implicit step per substep, solved by preconditioned conjugate gradients (CG). Differentiable. | [Method](docs/method.md) |
-| `SolverNeuralSoftOptimizer` | A small network proposes the descent steps that minimise the same implicit time step, a fixed number of them per substep. Trained without data or a reference solver. Self-contact after Divide and Truncate. | [Method](docs/method.md#neural-soft-optimizer), [training](docs/usage.md#training-the-neural-soft-optimizer) |
-| `LinearTetCut` and the cutting tools | Cut a tetrahedral body with a line, a cylinder or a sphere while it is simulated. | [Method](docs/method.md#cuts-and-differentiation), [tools](docs/usage.md#cutting-tools) |
-| `TensorCoreMLP` | A multi-layer perceptron on GPU tensor cores inside a Warp step, without torch. The neural solver runs on it. | [Method](docs/method.md#networks-on-tensor-cores) |
+## 1. A time step is a minimisation
 
-## The two Baymax examples
+To advance the body by a step $h$, implicit Euler asks for the positions $X$
+that make one number as small as possible:
 
-Both drop the same soft Baymax (8,965 vertices, 38,730 tetrahedra) on the
-floor and let the mouse cut it (left button), lift it (right-drag) and release
-it (middle-click). They differ only in the solver:
+$$
+G(X)=\underbrace{\sum_i\frac{m_i}{2h^2}\lVert X_i-y_i\rVert^2}_{\text{inertia}}
++\underbrace{\sum_e V_e\,\psi(F_e(X))}_{\text{elastic energy}}
++\underbrace{P(X)}_{\text{floor, contact, holds}}
+$$
 
-| | `soft_baymax_neural` | `soft_baymax_cg` |
-| --- | --- | --- |
-| Solver | `SolverNeuralSoftOptimizer` | `SolverFEM` with CG |
-| Per frame of 1/60 s | 2 substeps of 5 network iterations | 4 substeps of up to 30 CG iterations |
-| Training | Starts at once with bundled weights; `--train-steps N` trains them further first | None: the solver has no weights |
+Here $y_i$ is where inertia and gravity alone would carry vertex $i$, $\psi$
+the elastic energy density of tetrahedron $e$ with volume $V_e$, and $P$ a sum
+of penalties. The first term wants every vertex to keep flying, the second wants every
+tetrahedron to keep its shape, the third keeps the body out of the floor and
+out of itself. The minimiser is the body at the end of the step. Both solvers
+solve this same problem; they differ in how they search for the minimum.
 
-```bash
-./run.sh                                   # menu; asks about self-collision and cutting tools
-./run.sh soft_baymax_neural
-./run.sh soft_baymax_cg
-./run.sh soft_baymax_neural --self-collision
-./run.sh soft_baymax_neural --cutter_mode none        # no cutting tools
-./run.sh soft_baymax_neural --train-steps 2000 --save-weights trained.npz
-./run.sh soft_baymax_neural --weights trained.npz
+## 2. Two ways to find the minimum
+
+**Conjugate gradients (`SolverFEM`).** Approximate $G$ around the current
+positions by a quadratic bowl. Its minimum solves a sparse linear system
+$A\,d=b$ with one $3\times3$ block per pair of neighbouring vertices, and
+conjugate gradients (CG) solves it in up to 30 iterations. This is the
+classical method: predictable and differentiable, but the matrix has to be
+assembled, and a cut changes it.
+
+**A learned optimizer (`SolverNeuralSoftOptimizer`).** No matrix. The solver
+only ever evaluates the gradient $\partial G/\partial X$, which is the force
+out of balance at each vertex, and a small network turns it into a step:
+
+```mermaid
+flowchart LR
+    X[positions X] --> g[gradient of G]
+    g --> N[network]
+    N -->|step per vertex| T[shorten the step where surfaces would cross]
+    T --> X
 ```
 
-Options of both: `--self-collision` (off by default) and
-`--cutter_mode line|cylinder|sphere|none` (cylinder by default). The
-[example guide](docs/usage.md#soft-baymax) has the controls and every option.
+Per vertex the network reads nine numbers: the gradient now, the gradient one
+iteration ago and the step it took last time. It mixes them with the mean
+over the vertex's mesh neighbours, and answers with a direction per vertex
+and one step length per axis for the whole body. Five such iterations make a
+substep, two substeps a frame. The inputs are divided by their own size, so
+the same weights work for any mass, stiffness, step size and mesh, including
+a mesh that a cut has just changed.
 
-## Neural solver against CG
+## 3. Training without data
 
-Measured on one NVIDIA GB10; the conditions and limits of each number are in
-the [validation results](docs/validation.md).
+The network is not shown solutions. Its loss is the quantity it is meant to
+lower: $G$ after its own step,
 
-| Baymax | Neural | `SolverFEM` with CG |
+$$
+L(\theta)=G\big(X+\text{step}_\theta(X)\big).
+$$
+
+The gradient of $G$ is known in closed form, so no reference solver and no
+recorded motion is needed. Training throws random bodies about (falling,
+spinning, stretched, pulled by springs), lets the network step them, and
+rewards steps that lower $G$. The bundled weights were trained this way, and
+`soft_baymax_neural --train-steps N` continues that training on the Baymax
+before the window opens.
+
+## 4. Keeping the body out of itself
+
+A penalty alone lets fast surfaces tunnel through each other. Divide and
+Truncate adds a guarantee: for every pair of surface pieces that are close,
+a plane is placed in the gap between them, and each vertex's step is cut
+short so that it stays on its own side. Pairs that are tracked can then not
+cross, whatever the network proposed. The same shortening keeps tetrahedra
+from turning inside out. Switch it on with `--self-collision`.
+
+## 5. Cutting
+
+A stroke of the line, cylinder or sphere tool clips the tetrahedra it passes
+through into fragments and gives the two sides their own vertices, so the
+material comes apart. Then each solver catches up with the new mesh:
+`SolverFEM` updates the changed entries of its matrix in place; the neural
+solver has no matrix and is simply built again for the new mesh, with the
+same weights.
+
+## 6. The network runs on tensor cores
+
+Evaluating the network for every vertex in every iteration is the cost of
+the neural solver. `TensorCoreMLP` runs it in half precision on the GPU's
+tensor cores, one launch per evaluation, written as a Warp kernel without
+torch. The `tensor_core_mlp` example shows that building block on its own.
+
+## What it buys
+
+Measured on one NVIDIA GB10 on the Baymax (8,965 vertices, 38,730
+tetrahedra); the conditions and limits of each number are in the
+[validation results](docs/validation.md).
+
+| | Neural | `SolverFEM` with CG |
 | --- | ---: | ---: |
 | Uncut drop, time per frame at equal error (17.6 mm) | 0.95 ms | 4.05 ms |
 | Cut in three pieces, median frame, no self-contact | 2.57 ms | 5.63 ms |
 | Cut in three pieces, median frame, neural with self-contact | 4.35 ms | 5.63 ms (without) |
 | A frame in which a cut is made | 80 to 110 ms | 650 to 690 ms |
-| Surface vertices deeper than 0.1 mm inside other material after the cuts | 5 with self-contact, 1,021 without | 1,032 (without) |
+| Surface vertices deeper than 0.1 mm inside other material after the cuts | 5 with self-contact | 1,032 (without) |
 
 ## What does not work yet
 
@@ -77,11 +133,28 @@ the [validation results](docs/validation.md).
 The full list is in
 [Open points of the Baymax examples](docs/validation.md#open-points-of-the-baymax-examples-2026-12-13).
 
-## Documents
+## Try it
+
+The two Baymax examples are the same scene with the two solvers. The left
+button cuts, right-drag lifts, middle-click releases.
+
+```bash
+./run.sh                                   # menu; asks about self-collision and cutting tools
+./run.sh soft_baymax_neural                # learned optimizer, bundled weights
+./run.sh soft_baymax_cg                    # SolverFEM with conjugate gradients
+./run.sh soft_baymax_neural --self-collision
+./run.sh soft_baymax_neural --cutter_mode none        # no cutting tools
+./run.sh soft_baymax_neural --train-steps 2000 --save-weights trained.npz
+./run.sh soft_baymax_neural --weights trained.npz
+```
+
+## Read more
 
 - [Example guide](docs/usage.md): setup, controls and options of every example.
-- [Method](docs/method.md): the equations, the measurements and their limits.
-- [Papers mapped to the code](docs/papers.md).
+- [Method](docs/method.md): every equation, measurement and limit behind this page.
+- [Papers mapped to the code](docs/papers.md): Stable Neo-Hookean elasticity,
+  the Neural Deformable Optimizer (NeDO), Divide and Truncate, streaming
+  assembly.
 - [Validation results](docs/validation.md).
 
 ## Run
