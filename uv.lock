@@ -12,26 +12,25 @@ supported-markers = [
 
 [[package]]
 name = "imgui-bundle"
-version = "1.93.0"
+version = "1.93.101"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/64/78/b5e7bf047f6202711d2bd9f9ffde31c28ca47a6c1cb0d9a744763ac6e749/imgui_bundle-1.93.0.tar.gz", hash = "sha256:10ad1dab8258a6787b4f07bb926b08d0efc648a7906242568c8dd778c5e719bf", size = 53834676, upload-time = "2026-10-21T19:14:13.943Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/af/d2/a0b41fdd2e911cbb4e963c8910b2e045bd0c296456995af6827df54ea82b/imgui_bundle-1.93.101.tar.gz", hash = "sha256:3d2605ab2777839dfca2cec4f8c9de69eb6f5be6a59289e77b822570bc50a417", size = 54152358, upload-time = "2026-12-01T15:00:31.901Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/96/4a/2b0044cf4b6dc68225cfcdf07631d3fe81ac53a35aab9abc83b8bd9b97a4/imgui_bundle-1.93.0-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:64a38df08478d5305723700e92efba6ecc58d508598908b299ee949d79a7150e", size = 13273381, upload-time = "2026-10-21T19:13:15.789Z" },
-    { url = "https://files.pythonhosted.org/packages/35/05/744138ae49b9946b1e11b28a3d15dd59a8eb1c63cae2d1fe4f8d982166b5/imgui_bundle-1.93.0-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:e994bfacb423468419ff25aac26e6c88af83d4a7c5b24209a24f3796340256c1", size = 14440334, upload-time = "2026-10-21T19:13:17.787Z" },
-    { url = "https://files.pythonhosted.org/packages/40/ea/a67d838435533c02afa2766a6cd68d63bc3ff50232bb5a15095b6ac6874e/imgui_bundle-1.93.0-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:980146a51352068fbdaec4a14e24eafc32f4e8c54a93d856bd202c225221f4ee", size = 14230535, upload-time = "2026-10-21T19:13:19.975Z" },
-    { url = "https://files.pythonhosted.org/packages/83/07/20286c4043e3ca32d4d224dece857936b9d18eb41ae1a4107507d4e51ae8/imgui_bundle-1.93.0-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:3d05e6c603d61344b727e0338fe7435d72c33ea2e6ce6e11b7fb5b09dc4ea674", size = 15276702, upload-time = "2026-10-21T19:13:21.869Z" },
+    { url = "https://files.pythonhosted.org/packages/ea/37/867f691ee200d8d5f79d7ecfab8fc6f0d3add10f1b4165f06329286b481e/imgui_bundle-1.93.101-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:fac419f137f5560307da91b2e37beae902d8dd4d3842d0bd848c79f1d0796a35", size = 13649297, upload-time = "2026-12-01T14:59:14.89Z" },
+    { url = "https://files.pythonhosted.org/packages/5b/ab/1d679b1c75156774bb9597dd391350e7b87aaaa1430db9b1fd6e814f8e4e/imgui_bundle-1.93.101-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:3cf193259ad15dfc5e3e0843c65939cac05a1e2ea9358defdee1826c27906129", size = 14807177, upload-time = "2026-12-01T14:59:17.503Z" },
+    { url = "https://files.pythonhosted.org/packages/b2/65/5f15cfea550161dd05f8f2a3d81a2c422d5c68c96a688899c6e77eb67c56/imgui_bundle-1.93.101-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:bc932f1def838f8c83b1ea4a690abe541c51caa51311c5c875fd69fa541604a4", size = 14602996, upload-time = "2026-12-01T14:59:20.042Z" },
+    { url = "https://files.pythonhosted.org/packages/0d/63/95ea99974dbb4a4eebbce5ec12a9eecedeb3780423a64a1803066517fef4/imgui_bundle-1.93.101-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:dca88a4a95577de0a4581790fc324e914b7a238fdb31a81c695879b1c15a334e", size = 15647700, upload-time = "2026-12-01T14:59:22.896Z" },
 ]
 
 [[package]]
 name = "newton"
-version = "1.7.0"
+version = "1.8.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "warp-lang", version = "1.17.0+cu13", source = { url = "https://github.com/NVIDIA/warp/releases/download/v1.17.0/warp_lang-1.17.0%2Bcu13-py3-none-manylinux_2_28_x86_64.whl" }, marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
-    { name = "warp-lang", version = "1.17.0+cu13", source = { url = "https://github.com/NVIDIA/warp/releases/download/v1.17.0/warp_lang-1.17.0%2Bcu13-py3-none-manylinux_2_34_aarch64.whl" }, marker = "platform_machine == 'aarch64' and sys_platform == 'linux'" },
+    { name = "warp-lang", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c7/02/6b7dfd9310ddd013650b12171271cf97551e10008fd1e26d2f1697d62407/newton-1.7.0-py3-none-any.whl", hash = "sha256:a58b5ca4550a81d04bb9607c300318a0f87edddd4632fe58765224ee1fd18b05", size = 6552044, upload-time = "2026-10-14T22:37:28.631Z" },
+    { url = "https://files.pythonhosted.org/packages/0f/c9/699c3df965c558e28a786906ba00bb24c182880fa2b5e21e78627ef0008e/newton-1.8.0-py3-none-any.whl", hash = "sha256:f17435c1a8bc6451acd5306ce00e296e7c6931eb8b9d9d61e44e876b2cd9caa2", size = 8609387, upload-time = "2026-11-11T15:50:49.648Z" },
 ]
 
 [[package]]
@@ -41,8 +40,7 @@ source = { editable = "." }
 dependencies = [
     { name = "newton", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')" },
     { name = "numpy", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')" },
-    { name = "warp-lang", version = "1.17.0+cu13", source = { url = "https://github.com/NVIDIA/warp/releases/download/v1.17.0/warp_lang-1.17.0%2Bcu13-py3-none-manylinux_2_28_x86_64.whl" }, marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
-    { name = "warp-lang", version = "1.17.0+cu13", source = { url = "https://github.com/NVIDIA/warp/releases/download/v1.17.0/warp_lang-1.17.0%2Bcu13-py3-none-manylinux_2_34_aarch64.whl" }, marker = "platform_machine == 'aarch64' and sys_platform == 'linux'" },
+    { name = "warp-lang", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')" },
 ]
 
 [package.optional-dependencies]
@@ -67,8 +65,8 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "imgui-bundle", marker = "extra == 'examples'", specifier = ">=1.92,<2" },
-    { name = "newton", specifier = "==1.7.0" },
-    { name = "newton-usd-schemas", marker = "extra == 'examples'", specifier = ">=0.5,<0.6" },
+    { name = "newton", specifier = "==1.8.0" },
+    { name = "newton-usd-schemas", marker = "extra == 'examples'", specifier = ">=0.9,<0.10" },
     { name = "numpy", specifier = ">=2,<3" },
     { name = "nvtx", marker = "extra == 'profiling'", specifier = ">=0.2.13,<0.3" },
     { name = "pillow", marker = "extra == 'examples'", specifier = ">=11.3" },
@@ -76,9 +74,7 @@ requires-dist = [
     { name = "pyopengl", marker = "extra == 'examples'", specifier = ">=3.1.9,<4" },
     { name = "usd-core", marker = "(platform_machine != 'aarch64' and extra == 'examples') or (sys_platform != 'linux' and extra == 'examples')", specifier = ">=26.8,<27" },
     { name = "usd-exchange", marker = "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'examples'", specifier = ">=3.0.1,<4" },
-    { name = "warp-lang", marker = "platform_machine != 'aarch64' and platform_machine != 'x86_64'", specifier = "==1.17.0" },
-    { name = "warp-lang", marker = "platform_machine == 'aarch64'", url = "https://github.com/NVIDIA/warp/releases/download/v1.17.0/warp_lang-1.17.0%2Bcu13-py3-none-manylinux_2_34_aarch64.whl" },
-    { name = "warp-lang", marker = "platform_machine == 'x86_64'", url = "https://github.com/NVIDIA/warp/releases/download/v1.17.0/warp_lang-1.17.0%2Bcu13-py3-none-manylinux_2_28_x86_64.whl" },
+    { name = "warp-lang", specifier = "==1.20.0" },
 ]
 provides-extras = ["profiling", "examples"]
 
@@ -87,33 +83,33 @@ dev = [{ name = "ruff", specifier = "==0.17.3" }]
 
 [[package]]
 name = "newton-usd-schemas"
-version = "0.5.0"
+version = "0.9.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/69/3b/602eea8123824daf2215fcdf4a61a0958507ea11e5c38e4313285f6b745f/newton_usd_schemas-0.5.0.tar.gz", hash = "sha256:a404232e9f89cfce130ee5ed5c8b6b23b187514e857803b5d7b08568bb2516e0", size = 76299, upload-time = "2026-08-14T00:02:50.252Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e7/4b/a243f11524ac1bb267d92f2efa58a460447b2dce79063cc4918490489b12/newton_usd_schemas-0.9.0.tar.gz", hash = "sha256:69ff4a493db7fbe0a97514e730447b0f7dda1fa556856ca8a3fde724c93a79a6", size = 146880, upload-time = "2026-12-07T22:59:43.3Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/78/bc/ffad9598cc4772cb0b8d8d47c6700493dac3d8d6518dead78c596a0325ed/newton_usd_schemas-0.5.0-py3-none-any.whl", hash = "sha256:edb559522474855fc03e6f395e0702b11074a13fe1c2ed9cce63fbb06516b342", size = 22280, upload-time = "2026-08-14T00:02:49.056Z" },
+    { url = "https://files.pythonhosted.org/packages/03/fc/d33e4141ea6c31c9a2d92bb87d4b5f7b2ab5bff0968772e23036a6b5aa98/newton_usd_schemas-0.9.0-py3-none-any.whl", hash = "sha256:a864f35dab78860ef92428937044fd3073f5bc14cd89b3d8be9befcceb4b1390", size = 51010, upload-time = "2026-12-07T22:59:42.126Z" },
 ]
 
 [[package]]
 name = "numpy"
-version = "2.5.4"
+version = "2.5.5"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/95/b0/c7453d0b6e2073c3264468b106ee1563750cecc910965e67357e3698c83e/numpy-2.5.4.tar.gz", hash = "sha256:9a94cf751c9ad8ebaa835bcd3d40dacf8534ad086b88c38029b65123c7999d2a", size = 20866315, upload-time = "2026-10-10T20:05:31.422Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/4e/3a/8770c288c47f0b5c2a786d3c20e79f66fd245f2d42cd232d7cd5e00e83e5/numpy-2.5.5.tar.gz", hash = "sha256:5cddc243c75114ba845f01b1f87aca1572dbf7b6c2d88636ed3e1d2bccd7f1bf", size = 20873892, upload-time = "2026-11-15T21:32:28.607Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/dc/96/8319e2457ae4333c62c815c7006b869a4f60985c1e01024c2f8c6c040fe5/numpy-2.5.4-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:fe4d21ab149f15e4e6043dfb0de87e6e5f34ac176cde83060e9802981fca2ac2", size = 15695312, upload-time = "2026-10-10T20:02:50.115Z" },
-    { url = "https://files.pythonhosted.org/packages/43/a3/c799c62e19c337e6d3770b08e475887fb30ce8477d3c09efca6b2f0228a6/numpy-2.5.4-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:fbde6962867ee75b48b0ee29b2b9372ec5d617799dbaf38e82dc0596f2f7738a", size = 16727283, upload-time = "2026-10-10T20:02:53.186Z" },
-    { url = "https://files.pythonhosted.org/packages/39/6b/3604e53fb00314d0dc1b94ec9125a1484f649c0a17480b1f0f0c7a9d6250/numpy-2.5.4-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:381a7a3d2e65e64c0ec302795ab9dc12bb1e73f150904699c153716177eebdaf", size = 17047890, upload-time = "2026-10-10T20:02:56.038Z" },
-    { url = "https://files.pythonhosted.org/packages/4a/7a/e8b58a5289a0d464c52885de47c35a935cdd70c03a4c3ab94a5126416dd0/numpy-2.5.4-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:b89d0aaae2fe498c648f4c4795c084db535af5bd98ef942b2a3681fb74ce8645", size = 18485839, upload-time = "2026-10-10T20:02:59.018Z" },
+    { url = "https://files.pythonhosted.org/packages/c2/22/82184e9a5b50a4a298e9f8fe0bd8cfc483672dbfea8a3b57c78e2376b139/numpy-2.5.5-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:a0750f2156d53446caca85663d0b65d67214e1664b9050454a731ea1418d176a", size = 15284117, upload-time = "2026-11-15T21:30:19.167Z" },
+    { url = "https://files.pythonhosted.org/packages/99/61/522b973ba38987b22a4a71beaed2ea6ac9fd4f687baaa2bc9a45100625e0/numpy-2.5.5-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:704d819265e5d1064d932968e9ee85fff2103ccc78c05b878c06943ba27b8507", size = 15720599, upload-time = "2026-11-15T21:30:21.273Z" },
+    { url = "https://files.pythonhosted.org/packages/25/cd/182cf60bd9c34e617c516f138f2f68988760062fa65fca8fcc97875cf7cf/numpy-2.5.5-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:86868185bf4b6c4e5a8628ac42cfa165cd9530266c731f7dd1d11b4ad7e7cd1c", size = 16503566, upload-time = "2026-11-15T21:30:24.023Z" },
+    { url = "https://files.pythonhosted.org/packages/f3/57/4fa4723e80be805f68af552731ed483974b2a11e511284a9ef6aafbcb3cf/numpy-2.5.5-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:7fb87c4bcc73850ef433a0c42f096b010d3d3d284e9d00028bb030b43df3d078", size = 17082560, upload-time = "2026-11-15T21:30:26.224Z" },
 ]
 
 [[package]]
 name = "nvtx"
-version = "0.2.16"
+version = "0.2.17"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/7d/0b/7e9571ea963fd54bc0ac05184e735df7c4672c1a93cbb50d4fe3e7fa9f99/nvtx-0.2.16.tar.gz", hash = "sha256:252fdb870308be4a2beecb3ed174b1d59099eeb63c883f269944a765ce5f7720", size = 193099, upload-time = "2026-08-12T17:45:47.018Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3e/da/1772bc74e1b59a89be009180d48477489e417dbc191404ee7612cddff8e3/nvtx-0.2.17.tar.gz", hash = "sha256:b8509031d0a92ae17a6d1038348fe2274dbfea14c7083eb8d139dd6905228633", size = 195896, upload-time = "2026-11-04T17:53:53.459Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3d/07/b33bef66e90c8f8b1861cb792cc4d0bcfc3c8640b0608a27c1e00262beb6/nvtx-0.2.16-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:4a94c321fc3fe489e40f82e2d7fe7db7ef312882e85228aaaa97ee3dfadc067c", size = 2792878, upload-time = "2026-08-12T17:53:12.123Z" },
-    { url = "https://files.pythonhosted.org/packages/5f/09/adb32c8c6926d14c90eafc023d6a4c16ac22ca279f70c406bb9590b0e708/nvtx-0.2.16-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:b6230be4ee35edcfe00411c6f71d48de5d50147146c4efc06b710d2516086031", size = 2849502, upload-time = "2026-08-12T17:52:52.966Z" },
+    { url = "https://files.pythonhosted.org/packages/b1/4d/49dd453a3d422c108a30bd6e798428d48180746fb7caed9e9ac970346b4c/nvtx-0.2.17-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:35f32fb053dbc58e575860eb918fe961be86b488d53dbd2e4e74e821cc7f91f3", size = 2991916, upload-time = "2026-11-04T18:01:38.723Z" },
+    { url = "https://files.pythonhosted.org/packages/ea/ea/44672528fa73f95c1ea7ebfb6857f5196a66b087b4f190b097c548c1c8e9/nvtx-0.2.17-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:0e0cb246479351c333a55edcab10c2b452a018c8ee022d640741154c85121166", size = 3050476, upload-time = "2026-11-04T18:00:27.704Z" },
 ]
 
 [[package]]
@@ -170,92 +166,20 @@ wheels = [
 
 [[package]]
 name = "usd-exchange"
-version = "3.0.1"
+version = "3.1.0"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0c/7f/6fc695ddc4904f9835084eb72523b3ffa82bf231d2818694fffaa9f297ce/usd_exchange-3.0.1-cp312-cp312-manylinux_2_34_aarch64.whl", hash = "sha256:687dae585ffceee4acacb19723bc6f61e9c61dcef332651be7dd230e3d99c9fb", size = 25810541, upload-time = "2026-10-07T14:46:03.864Z" },
+    { url = "https://files.pythonhosted.org/packages/bd/cd/92dbe073a9aa2642bfb7668609f2e688d9aff9938a78edde5c41856e99fe/usd_exchange-3.1.0-cp312-cp312-manylinux_2_34_aarch64.whl", hash = "sha256:0f474d1d7c234b49fae8f798dc32e06226b10562829035398326d4b7bf954209", size = 25899621, upload-time = "2026-12-10T19:28:57.184Z" },
 ]
 
 [[package]]
 name = "warp-lang"
-version = "1.17.0+cu13"
-source = { url = "https://github.com/NVIDIA/warp/releases/download/v1.17.0/warp_lang-1.17.0%2Bcu13-py3-none-manylinux_2_28_x86_64.whl" }
-resolution-markers = [
-    "platform_machine == 'x86_64' and sys_platform == 'linux'",
-]
+version = "1.20.0"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "numpy", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "numpy", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')" },
 ]
 wheels = [
-    { url = "https://github.com/NVIDIA/warp/releases/download/v1.17.0/warp_lang-1.17.0%2Bcu13-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:0dc6460a0fbb8cb68cc354c4775f5002347c14e419af0028d36cafb0f6eb41b6" },
+    { url = "https://files.pythonhosted.org/packages/51/da/1a46de14d3a2ac39e57d82291022bfc30af3f33a9a17b1dfb2ba2ba02e08/warp_lang-1.20.0-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:18ac0c593fbb9f2686639daf7919f5fbbdb267800799193a279b760c3cba2ef0", size = 150140619, upload-time = "2026-11-30T23:29:37.362Z" },
+    { url = "https://files.pythonhosted.org/packages/25/5a/909271219b89e6902462140e8750ee67d3c7ba133a8b953d89e65979af21/warp_lang-1.20.0-py3-none-manylinux_2_34_aarch64.whl", hash = "sha256:2bda124b117b4d3757cde20eb02443adc59cc614e1ff44f60c322d14f937442c", size = 148643711, upload-time = "2026-11-30T23:30:39.711Z" },
 ]
-
-[package.metadata]
-requires-dist = [
-    { name = "blosc", marker = "(platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and extra == 'examples') or (sys_platform != 'win32' and extra == 'examples')", specifier = ">=1.11.1" },
-    { name = "coverage", extras = ["toml"], marker = "extra == 'dev'" },
-    { name = "matplotlib", marker = "extra == 'examples'", specifier = ">=3.7.5" },
-    { name = "ml-dtypes", marker = "extra == 'dev'", specifier = ">=0.5.4" },
-    { name = "myst-parser", marker = "extra == 'docs'" },
-    { name = "numpy" },
-    { name = "nvidia-sphinx-theme", marker = "extra == 'docs'" },
-    { name = "nvtx", marker = "(platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and extra == 'dev') or (sys_platform != 'win32' and extra == 'dev')" },
-    { name = "pillow", marker = "extra == 'examples'", specifier = ">=10.4.0" },
-    { name = "pre-commit", marker = "extra == 'docs'" },
-    { name = "psutil", marker = "extra == 'examples'", specifier = ">=7.1.0" },
-    { name = "pyglet", marker = "extra == 'examples'", specifier = ">=2.1.9" },
-    { name = "sphinx-copybutton", marker = "extra == 'docs'" },
-    { name = "torch", marker = "extra == 'torch-cu12'", specifier = ">=2.7.0" },
-    { name = "torch", marker = "extra == 'torch-cu13'", specifier = ">=2.9.0" },
-    { name = "usd-core", marker = "(platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and sys_platform == 'win32' and extra == 'benchmark') or (platform_machine != 'aarch64' and sys_platform == 'linux' and extra == 'benchmark') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'benchmark')", specifier = ">=25.5" },
-    { name = "usd-core", marker = "(platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and sys_platform == 'win32' and extra == 'examples') or (platform_machine != 'aarch64' and sys_platform == 'linux' and extra == 'examples') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'examples')", specifier = ">=25.5" },
-    { name = "usd-exchange", marker = "python_full_version >= '3.10' and python_full_version < '3.13' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'benchmark'", specifier = ">=2.2" },
-    { name = "usd-exchange", marker = "python_full_version >= '3.10' and python_full_version < '3.13' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'examples'", specifier = ">=2.2" },
-    { name = "warp-lang", extras = ["docs"], marker = "extra == 'dev'" },
-    { name = "warp-lang", extras = ["examples"], marker = "extra == 'dev'" },
-    { name = "warp-lang", extras = ["examples"], marker = "extra == 'torch-cu12'" },
-    { name = "warp-lang", extras = ["examples"], marker = "extra == 'torch-cu13'" },
-]
-provides-extras = ["docs", "benchmark", "examples", "torch-cu12", "torch-cu13", "dev"]
-
-[[package]]
-name = "warp-lang"
-version = "1.17.0+cu13"
-source = { url = "https://github.com/NVIDIA/warp/releases/download/v1.17.0/warp_lang-1.17.0%2Bcu13-py3-none-manylinux_2_34_aarch64.whl" }
-resolution-markers = [
-    "platform_machine == 'aarch64' and sys_platform == 'linux'",
-]
-dependencies = [
-    { name = "numpy", marker = "platform_machine == 'aarch64' and sys_platform == 'linux'" },
-]
-wheels = [
-    { url = "https://github.com/NVIDIA/warp/releases/download/v1.17.0/warp_lang-1.17.0%2Bcu13-py3-none-manylinux_2_34_aarch64.whl", hash = "sha256:34feeea0f048677a6a8cb4b52534bf429755e0b384996983f35212065d232ac3" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "blosc", marker = "(platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and extra == 'examples') or (sys_platform != 'win32' and extra == 'examples')", specifier = ">=1.11.1" },
-    { name = "coverage", extras = ["toml"], marker = "extra == 'dev'" },
-    { name = "matplotlib", marker = "extra == 'examples'", specifier = ">=3.7.5" },
-    { name = "ml-dtypes", marker = "extra == 'dev'", specifier = ">=0.5.4" },
-    { name = "myst-parser", marker = "extra == 'docs'" },
-    { name = "numpy" },
-    { name = "nvidia-sphinx-theme", marker = "extra == 'docs'" },
-    { name = "nvtx", marker = "(platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and extra == 'dev') or (sys_platform != 'win32' and extra == 'dev')" },
-    { name = "pillow", marker = "extra == 'examples'", specifier = ">=10.4.0" },
-    { name = "pre-commit", marker = "extra == 'docs'" },
-    { name = "psutil", marker = "extra == 'examples'", specifier = ">=7.1.0" },
-    { name = "pyglet", marker = "extra == 'examples'", specifier = ">=2.1.9" },
-    { name = "sphinx-copybutton", marker = "extra == 'docs'" },
-    { name = "torch", marker = "extra == 'torch-cu12'", specifier = ">=2.7.0" },
-    { name = "torch", marker = "extra == 'torch-cu13'", specifier = ">=2.9.0" },
-    { name = "usd-core", marker = "(platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and sys_platform == 'win32' and extra == 'benchmark') or (platform_machine != 'aarch64' and sys_platform == 'linux' and extra == 'benchmark') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'benchmark')", specifier = ">=25.5" },
-    { name = "usd-core", marker = "(platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and sys_platform == 'win32' and extra == 'examples') or (platform_machine != 'aarch64' and sys_platform == 'linux' and extra == 'examples') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'examples')", specifier = ">=25.5" },
-    { name = "usd-exchange", marker = "python_full_version >= '3.10' and python_full_version < '3.13' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'benchmark'", specifier = ">=2.2" },
-    { name = "usd-exchange", marker = "python_full_version >= '3.10' and python_full_version < '3.13' and platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'examples'", specifier = ">=2.2" },
-    { name = "warp-lang", extras = ["docs"], marker = "extra == 'dev'" },
-    { name = "warp-lang", extras = ["examples"], marker = "extra == 'dev'" },
-    { name = "warp-lang", extras = ["examples"], marker = "extra == 'torch-cu12'" },
-    { name = "warp-lang", extras = ["examples"], marker = "extra == 'torch-cu13'" },
-]
-provides-extras = ["docs", "benchmark", "examples", "torch-cu12", "torch-cu13", "dev"]

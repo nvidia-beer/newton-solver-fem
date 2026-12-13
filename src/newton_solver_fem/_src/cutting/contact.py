@@ -9,13 +9,20 @@ forces are mapped back with the transpose of the surface interpolation.
 
 The Linear FEM integrator consumes these forces explicitly. A local implicit
 penalty denominator, bounded by assembled nodal contact row sums, limits the
-stiffness seen by its timestep. This is discrete, frictionless contact, not a
-converged contact solve or continuous collision detection.
+stiffness seen by its timestep. A mass-weighted projection of sampled contact
+rows then corrects closing FEM motion. Both responses are frictionless.
+The separate ``truncate`` pass guards the complete proposed physical motion
+using vertex/triangle and edge/edge separating planes on the embedded surface.
 """
 
 import math
 
 import warp as wp
+
+from .contact_forces import surface_contact_rows
+from .contact_projection import CutContactProjection
+from .contact_topology import build_surface_vertex_ids
+from .self_collision import CutSelfCollision
 
 
 @wp.kernel(enable_backward=False)
@@ -25,6 +32,9 @@ def _copy_surface_topology(
     source_components: wp.array[int],
     source_kind: wp.array[int],
     source_area: wp.array[float],
+    source_fragments: wp.array[int],
+    source_interfaces: wp.array[wp.int64],
+    source_reference_weights: wp.array[wp.vec4d],
     count: int,
     nodes: wp.array2d[int],
     weights: wp.array[wp.vec4],
@@ -32,26 +42,41 @@ def _copy_surface_topology(
     components: wp.array[int],
     kind: wp.array[int],
     reference_area: wp.array[float],
+    fragments: wp.array[int],
+    interfaces: wp.array[wp.int64],
+    reference_weights: wp.array[wp.vec4d],
 ):
     triangle = wp.tid()
     components[triangle] = -1
     kind[triangle] = 0
     reference_area[triangle] = 0.0
+    if fragments.shape[0] > 0:
+        fragments[triangle] = -1
+    if interfaces.shape[0] > 0:
+        interfaces[triangle] = wp.int64(0)
     for corner in range(3):
         vertex = 3 * triangle + corner
         indices[vertex] = 0
         weights[vertex] = wp.vec4(0.0)
+        if reference_weights.shape[0] > 0:
+            reference_weights[vertex] = wp.vec4d(0.0)
         for k in range(4):
             nodes[vertex, k] = 0
         if triangle < count:
             indices[vertex] = vertex
             weights[vertex] = source_weights[vertex]
+            if reference_weights.shape[0] > 0 and source_reference_weights.shape[0] > 0:
+                reference_weights[vertex] = source_reference_weights[vertex]
             for k in range(4):
                 nodes[vertex, k] = source_nodes[vertex, k]
     if triangle < count:
         components[triangle] = source_components[triangle]
         kind[triangle] = source_kind[triangle]
         reference_area[triangle] = source_area[triangle]
+        if fragments.shape[0] > 0 and source_fragments.shape[0] > 0:
+            fragments[triangle] = source_fragments[triangle]
+        if interfaces.shape[0] > 0 and source_interfaces.shape[0] > 0:
+            interfaces[triangle] = source_interfaces[triangle]
 
 
 def _copy_topology(destination, source, triangle_count):
@@ -63,6 +88,21 @@ def _copy_topology(destination, source, triangle_count):
         raise ValueError(f"Surface needs {count} triangles, exceeding reserved capacity {capacity}")
     if destination.vertex_nodes.ptr == source.vertex_nodes.ptr:
         raise ValueError("source and destination surface topology must use separate storage")
+    source_metadata = []
+    destination_metadata = []
+    for name, width in (("fragments", 1), ("interfaces", 1), ("reference_weights", 3)):
+        source_array = getattr(source, name, None)
+        destination_array = getattr(destination, name, None)
+        if (
+            source_array is not None
+            and source_array.size
+            and source_array.shape != (width * source.components.shape[0],)
+        ):
+            raise ValueError(f"source {name} must match its surface capacity")
+        if destination_array is not None and destination_array.size and destination_array.shape != (width * capacity,):
+            raise ValueError(f"destination {name} must match its surface capacity")
+        source_metadata.append(source_array)
+        destination_metadata.append(destination_array)
     if capacity:
         wp.launch(
             _copy_surface_topology,
@@ -73,6 +113,7 @@ def _copy_topology(destination, source, triangle_count):
                 source.components,
                 source.kind,
                 source.reference_area,
+                *source_metadata,
                 count,
                 destination.vertex_nodes,
                 destination.weights,
@@ -80,41 +121,12 @@ def _copy_topology(destination, source, triangle_count):
                 destination.components,
                 destination.kind,
                 destination.reference_area,
+                *destination_metadata,
             ],
             device=destination.vertex_nodes.device,
         )
     destination.count.fill_(count)
     destination.error.zero_()
-
-
-@wp.func
-def _closest_barycentric(p: wp.vec3, a: wp.vec3, b: wp.vec3, c: wp.vec3):
-    ab, ac, ap = b - a, c - a, p - a
-    d1, d2 = wp.dot(ab, ap), wp.dot(ac, ap)
-    if d1 <= 0.0 and d2 <= 0.0:
-        return wp.vec3(1.0, 0.0, 0.0)
-    bp = p - b
-    d3, d4 = wp.dot(ab, bp), wp.dot(ac, bp)
-    if d3 >= 0.0 and d4 <= d3:
-        return wp.vec3(0.0, 1.0, 0.0)
-    vc = d1 * d4 - d3 * d2
-    if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0:
-        v = d1 / (d1 - d3)
-        return wp.vec3(1.0 - v, v, 0.0)
-    cp = p - c
-    d5, d6 = wp.dot(ab, cp), wp.dot(ac, cp)
-    if d6 >= 0.0 and d5 <= d6:
-        return wp.vec3(0.0, 0.0, 1.0)
-    vb = d5 * d2 - d1 * d6
-    if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0:
-        w = d2 / (d2 - d6)
-        return wp.vec3(1.0 - w, 0.0, w)
-    va = d3 * d6 - d5 * d4
-    if va <= 0.0 and d4 >= d3 and d5 >= d6:
-        w = (d4 - d3) / (d4 - d3 + d5 - d6)
-        return wp.vec3(0.0, 1.0 - w, w)
-    inverse = 1.0 / (va + vb + vc)
-    return wp.vec3(1.0 - (vb + vc) * inverse, vb * inverse, vc * inverse)
 
 
 @wp.kernel(enable_backward=False)
@@ -139,13 +151,11 @@ def _surface_points(
 def _surface_bounds(
     points: wp.array[wp.vec3],
     count: wp.array[int],
-    components: wp.array[int],
     lower: wp.array[wp.vec3],
     upper: wp.array[wp.vec3],
     normal: wp.array[wp.vec3],
     area: wp.array[float],
     groups: wp.array[int],
-    multiple_components: wp.array[int],
 ):
     triangle = wp.tid()
     lower[triangle] = wp.vec3(1.0e10)
@@ -163,8 +173,6 @@ def _surface_bounds(
             area[triangle] = 0.5 * size
             normal[triangle] = n / size
             groups[triangle] = 0
-            if components[triangle] != components[0]:
-                wp.atomic_max(multiple_components, 0, 1)
 
 
 @wp.kernel(enable_backward=False)
@@ -190,64 +198,6 @@ def _floor_rows(
         normals[row] = wp.vec3(0.0, 0.0, 1.0)
         gaps[row] = points[row][2] - height
         stiffness[row] = density * areas[row // 3] / 3.0
-
-
-@wp.kernel(enable_backward=False)
-def _piece_rows(
-    bvh: wp.uint64,
-    nodes: wp.array2d[int],
-    weights: wp.array[wp.vec4],
-    components: wp.array[int],
-    points: wp.array[wp.vec3],
-    normals: wp.array[wp.vec3],
-    areas: wp.array[float],
-    count: wp.array[int],
-    multiple_components: wp.array[int],
-    row_offset: int,
-    radius: float,
-    density: float,
-    indices: wp.array2d[int],
-    coefficients: wp.array2d[float],
-    contact_normals: wp.array[wp.vec3],
-    gaps: wp.array[float],
-    stiffness: wp.array[float],
-):
-    source = wp.tid()
-    if source < count[0] and multiple_components[0] != 0 and areas[source] > 0.0:
-        p = (points[3 * source] + points[3 * source + 1] + points[3 * source + 2]) / 3.0
-        query = wp.bvh_query_aabb(bvh, p - wp.vec3(radius), p + wp.vec3(radius))
-        candidate, target = int(0), int(-1)
-        best = radius * radius
-        barycentric = wp.vec3(0.0)
-        while wp.bvh_query_next(query, candidate):
-            if candidate < count[0] and components[candidate] != components[source] and areas[candidate] > 0.0:
-                a, b, c = points[3 * candidate], points[3 * candidate + 1], points[3 * candidate + 2]
-                bary = _closest_barycentric(p, a, b, c)
-                delta = p - (bary[0] * a + bary[1] * b + bary[2] * c)
-                distance = wp.dot(delta, delta)
-                if distance < best:
-                    target, best, barycentric = candidate, distance, bary
-        # Pick the nearest surface before testing normals. Searching only for
-        # opposing faces incorrectly contacts the back side of a nearby piece.
-        if target >= 0 and wp.dot(normals[source], normals[target]) < -0.1:
-            row = row_offset + source
-            for corner in range(3):
-                for k in range(4):
-                    slot = 4 * corner + k
-                    indices[row, slot] = nodes[3 * source + corner, k]
-                    coefficients[row, slot] = weights[3 * source + corner][k] / 3.0
-                    indices[row, 12 + slot] = nodes[3 * target + corner, k]
-                    coefficients[row, 12 + slot] = -barycentric[corner] * weights[3 * target + corner][k]
-            normal = normals[target]
-            closest = (
-                barycentric[0] * points[3 * target]
-                + barycentric[1] * points[3 * target + 1]
-                + barycentric[2] * points[3 * target + 2]
-            )
-            contact_normals[row] = normal
-            gaps[row] = wp.dot(p - closest, normal)
-            # Both sides are sampled, so halve their quadrature contribution.
-            stiffness[row] = 0.5 * density * areas[source]
 
 
 @wp.kernel(enable_backward=False)
@@ -345,6 +295,12 @@ class CutSurfaceContact:
     Recreate this helper when surface or particle capacity changes. The surface
     count and mappings can change in place between captured steps. ``evaluate``
     returns forces; it does not modify positions or the integrator's state.
+    ``reference_q`` supplies immutable material coordinates for all reserved
+    basis nodes, including future copies, so cut-lip orientation survives cuts.
+    By default the initial positions supply those coordinates.
+    Optional ``node_components`` marks active mechanical nodes with nonnegative
+    labels and unused reserve nodes with -1. This lets the guard preserve a
+    common translation when every active node is free, including interior nodes.
     """
 
     def __init__(
@@ -358,11 +314,15 @@ class CutSurfaceContact:
         piece_stiffness: float = 2.0e7,
         damping_ratio: float = 0.5,
         search_radius: float = 0.03,
+        contact_thickness: float = 0.0005,
+        reference_q: wp.array | None = None,
+        node_components: wp.array | None = None,
     ):
         for name, value in (
             ("ground_stiffness", ground_stiffness),
             ("piece_stiffness", piece_stiffness),
             ("damping_ratio", damping_ratio),
+            ("contact_thickness", contact_thickness),
         ):
             if not math.isfinite(value) or value < 0.0:
                 raise ValueError(f"{name} must be finite and nonnegative")
@@ -372,9 +332,17 @@ class CutSurfaceContact:
         self.inverse_mass = particle_inv_mass
         self.ground_height, self.ground_stiffness = float(ground_height), float(ground_stiffness)
         self.piece_stiffness, self.damping_ratio = float(piece_stiffness), float(damping_ratio)
+        self._piece_contact_enabled = True
         self.search_radius = float(search_radius)
+        if contact_thickness >= search_radius:
+            raise ValueError("contact thickness must be smaller than the search radius")
+        self.contact_thickness = float(contact_thickness)
         self.capacity = surface.components.shape[0]
-        rows = 4 * self.capacity
+        self.row_count = 9 * self.capacity
+        rows = self.row_count
+        self.vertex_ids = wp.array(
+            build_surface_vertex_ids(surface, int(surface.count.numpy()[0])), dtype=int, device=self.device
+        )
         self.points = wp.zeros(3 * self.capacity, dtype=wp.vec3, device=self.device)
         self.normals = wp.zeros(self.capacity, dtype=wp.vec3, device=self.device)
         self.areas = wp.zeros(self.capacity, dtype=float, device=self.device)
@@ -384,26 +352,44 @@ class CutSurfaceContact:
         # chain. Distinct inactive sort groups keep refits bounded; queries
         # still traverse the complete tree and do not filter by these groups.
         self.groups = wp.zeros(self.capacity, dtype=int, device=self.device)
-        # Recompute on device so the same graph skips pointless self queries
-        # before separation and immediately enables them after a topology edit.
-        self.multiple_components = wp.zeros(1, dtype=int, device=self.device)
         self.indices = wp.zeros((rows, 24), dtype=int, device=self.device)
         self.coefficients = wp.zeros((rows, 24), dtype=float, device=self.device)
         self.contact_normals = wp.zeros(rows, dtype=wp.vec3, device=self.device)
         self.gaps = wp.zeros(rows, dtype=float, device=self.device)
         self.stiffness = wp.zeros(rows, dtype=float, device=self.device)
+        # Geometry-valid rows survive force activation filtering: the actual
+        # FEM proposal can close a gap that the old velocity did not predict.
+        self.sample_stiffness = wp.zeros_like(self.stiffness)
         self.damping = wp.zeros(rows, dtype=float, device=self.device)
         self.normal_velocity = wp.zeros(rows, dtype=float, device=self.device)
         self.node_stiffness = wp.zeros(particle_q.shape[0], dtype=float, device=self.device)
         self.node_damping = wp.zeros_like(self.node_stiffness)
-        # Device-side diagnostics: ground rows, then inter-piece rows.
+        # Device-side diagnostics: ground rows, then self/piece contact rows.
         self.active_rows = wp.zeros(2, dtype=int, device=self.device)
         self.forces = wp.zeros_like(particle_q)
         self._update_surface(particle_q)
         self.bvh = wp.Bvh(self.lower, self.upper, groups=self.groups) if self.capacity else None
+        self.collision_guard = CutSelfCollision(
+            surface,
+            self.vertex_ids,
+            particle_inv_mass,
+            search_radius=search_radius,
+            particle_q=particle_q,
+            reference_q=reference_q,
+            node_components=node_components,
+            translation_axes=(True, True, not bool(self.ground_stiffness)),
+        )
+        self.projection = CutContactProjection(
+            self.indices,
+            self.coefficients,
+            self.contact_normals,
+            self.gaps,
+            self.sample_stiffness,
+            particle_inv_mass,
+            row_offset=3 * self.capacity,
+        )
 
     def _update_surface(self, q):
-        self.multiple_components.zero_()
         if not self.capacity:
             return
         wp.launch(
@@ -418,13 +404,11 @@ class CutSurfaceContact:
             inputs=[
                 self.points,
                 self.surface.count,
-                self.surface.components,
                 self.lower,
                 self.upper,
                 self.normals,
                 self.areas,
                 self.groups,
-                self.multiple_components,
             ],
             device=self.device,
         )
@@ -438,7 +422,12 @@ class CutSurfaceContact:
         """
         if int(capacity) != capacity or capacity < triangle_count:
             raise ValueError("reserved surface capacity must fit its active triangles")
-        surface = type(source).allocate(int(capacity), source.vertex_nodes.device)
+        reference_weights = getattr(source, "reference_weights", None)
+        surface = type(source).allocate(
+            int(capacity),
+            source.vertex_nodes.device,
+            consistent_mass=reference_weights is not None and reference_weights.size > 0,
+        )
         _copy_topology(surface, source, triangle_count)
         return surface
 
@@ -449,8 +438,20 @@ class CutSurfaceContact:
         errors leave the current surface unchanged. Particle inverse masses
         must also be updated in their original buffer by the owning model.
         """
+        ids = build_surface_vertex_ids(source, triangle_count)
+        if triangle_count > self.capacity:
+            raise ValueError("surface topology exceeds contact capacity")
         _copy_topology(self.surface, source, triangle_count)
+        # Source reserves may be larger than the live contact surface.
+        self.vertex_ids.fill_(-1)
+        if triangle_count:
+            wp.copy(
+                self.vertex_ids,
+                wp.array(ids[: 3 * triangle_count], dtype=int, device=self.device),
+                count=3 * triangle_count,
+            )
         self._update_surface(particle_q)
+        self.collision_guard.update_topology(particle_q=particle_q)
         if self.bvh is not None:
             # A refit preserves the original leaf order. Newly active triangles
             # need a fresh spatial hierarchy, retaining its allocated storage.
@@ -465,6 +466,42 @@ class CutSurfaceContact:
         self._update_surface(q)
         return self.points
 
+    @property
+    def collision_alpha(self):
+        """Device scalar: accepted fraction after removing eligible common translation."""
+        return self.collision_guard.alpha
+
+    @property
+    def collision_counters(self):
+        """Device counters: tested pairs, touching pairs, unresolved input pairs."""
+        return self.collision_guard.counters
+
+    def truncate(self, previous_q: wp.array, trial_q: wp.array, trial_qd: wp.array, dt: float):
+        """Guard the full FEM/volume-corrected displacement on the embedded boundary.
+
+        Apply after every position correction, before committing the next state.
+        Setting ``piece_stiffness=0`` or evaluating with ``piece_contact=False``
+        disables both surface response and this guard. Recapture CUDA graphs
+        after changing these host-side switches.
+        """
+        if self.piece_stiffness and self._piece_contact_enabled:
+            self.collision_guard.truncate(previous_q, trial_q, trial_qd, dt)
+        else:
+            self.collision_alpha.fill_(1.0)
+            self.collision_counters.zero_()
+            self.collision_guard.translation.zero_()
+
+    def project(self, previous_q: wp.array, trial_q: wp.array, trial_qd: wp.array, dt: float):
+        """Apply mass-weighted self-contact response to the current FEM proposal.
+
+        Evaluate rows at ``previous_q`` first. Follow this response with the
+        volume correction and :meth:`truncate` before committing positions.
+        """
+        if self.piece_stiffness and self._piece_contact_enabled:
+            self.projection.project(previous_q, trial_q, trial_qd, dt)
+        else:
+            self.projection.maximum_violation.zero_()
+
     def evaluate(self, q: wp.array, qd: wp.array, dt: float, *, piece_contact: bool = True) -> wp.array:
         """Return mapped contact forces [N] without allocating or synchronizing.
 
@@ -472,15 +509,18 @@ class CutSurfaceContact:
             q: Basis node positions [m].
             qd: Basis node velocities [m/s].
             dt: Integration timestep [s].
-            piece_contact: Enable collisions between distinct component labels.
+            piece_contact: Enable nonincident surface contact, including the
+                subsequent projection and displacement guard for this step.
         """
         if not math.isfinite(dt) or dt <= 0.0:
             raise ValueError("contact timestep must be finite and positive")
+        self._piece_contact_enabled = bool(piece_contact)
+        self.collision_guard.translation_axes = wp.vec3(1.0, 1.0, 0.0 if self.ground_stiffness else 1.0)
         self.forces.zero_()
         self.active_rows.zero_()
         if not self.capacity:
             return self.forces
-        self.stiffness.zero_()
+        self.sample_stiffness.zero_()
         self.node_stiffness.zero_()
         self.node_damping.zero_()
         self._update_surface(q)
@@ -500,39 +540,42 @@ class CutSurfaceContact:
                     self.coefficients,
                     self.contact_normals,
                     self.gaps,
-                    self.stiffness,
+                    self.sample_stiffness,
                 ],
                 device=self.device,
             )
         if piece_contact and self.piece_stiffness:
             self.bvh.refit()
             wp.launch(
-                _piece_rows,
-                dim=self.capacity,
+                surface_contact_rows,
+                dim=6 * self.capacity,
                 inputs=[
                     self.bvh.id,
                     self.surface.vertex_nodes,
                     self.surface.weights,
-                    self.surface.components,
+                    self.vertex_ids,
                     self.points,
                     self.normals,
+                    self.collision_guard.reference_points,
+                    self.collision_guard.reference_normals,
                     self.areas,
                     self.surface.count,
-                    self.multiple_components,
                     3 * self.capacity,
                     self.search_radius,
+                    self.contact_thickness,
                     self.piece_stiffness,
                     self.indices,
                     self.coefficients,
                     self.contact_normals,
                     self.gaps,
-                    self.stiffness,
+                    self.sample_stiffness,
                 ],
                 device=self.device,
             )
+        wp.copy(self.stiffness, self.sample_stiffness)
         wp.launch(
             _contact_bounds,
-            dim=4 * self.capacity,
+            dim=self.row_count,
             inputs=[
                 self.indices,
                 self.coefficients,
@@ -552,7 +595,7 @@ class CutSurfaceContact:
         )
         wp.launch(
             _scatter_contacts,
-            dim=4 * self.capacity,
+            dim=self.row_count,
             inputs=[
                 self.indices,
                 self.coefficients,

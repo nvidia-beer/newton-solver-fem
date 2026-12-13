@@ -378,7 +378,10 @@ def _clip_fragment(
     # A face clipped to an edge may have emitted vertices but no valid face.
     # Remove those before collecting the cap or repeatedly clipping this hull.
     _simplify_fragment(target, j)
-    cap, cap_count, center = target.face_count[j], int(0), wp.vec3d(0.0)
+    # A plain assignment loads the count; bound in a tuple assignment, cap would stay a reference to
+    # face_count[j], which is stored again below.
+    cap = target.face_count[j]
+    cap_count, center = int(0), wp.vec3d(0.0)
     for vertex in range(target.vertex_count[j]):
         point = target.vertices[j, vertex]
         if wp.abs(wp.dot(point, plane)) <= wp.max(tolerance, wp.float64(1.0e-13)):

@@ -123,7 +123,7 @@ elif ((raw_command)); then
 else
     selection_args=(--select)
     if (($#)); then
-        selection_args+=("$1")
+        selection_args+=("$@")
         shift
     fi
     selection=$(python3 "$examples_main" "${selection_args[@]}")

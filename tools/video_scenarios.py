@@ -62,8 +62,11 @@ def frame_label(name, example):
         if losses:
             return f"Live inference after Adam | objective: {losses[0]:.2f} to {losses[-1]:.2f}"
         return "Live controller inference"
+    if name == "neural_soft_optimizer":
+        if example.neural:
+            return f"Neural soft optimizer | {example.substeps} substeps of {example.iterations} network iterations"
+        return f"SolverFEM | {example.substeps} substeps of up to {example.iterations} CG iterations"
+    if name == "tensor_core_mlp":
+        sizes = "-".join(map(str, example.mlp.sizes))
+        return f"{type(example.mlp).__name__} {sizes} | {example.model.particle_count:,} particles"
     return "Tet4 and Hex8 | gravity and floor contact"
-
-
-def recording_metadata(name, example):
-    return None

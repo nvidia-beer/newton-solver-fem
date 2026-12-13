@@ -92,7 +92,8 @@ def record(name, options):
     temporary = output / f".{name}.tmp.mp4"
     hooks_path = ROOT / "tools" / "video_scenarios.py"
     hooks = runpy.run_path(str(hooks_path)) if hooks_path.exists() else {}
-    arguments = profile.get("args", []) + options.arguments
+    # Explicit former defaults keep future recordings on the documented setup.
+    arguments = profile.get("args", []) + profile.get("replay_args", []) + options.arguments
     caption = profile.get("caption", description)
     writer = Clip(temporary, fps)
     start = time.perf_counter()

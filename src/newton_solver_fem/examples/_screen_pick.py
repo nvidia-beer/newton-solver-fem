@@ -130,6 +130,15 @@ class ScreenPickTool:
         self._clear_drag()
         self._middle_press = None
 
+    def release(self, index):
+        """Drop the marker of pin ``index`` after the backend released that hold by itself.
+
+        The markers are compacted as the backend compacts its holds: the last marker takes the freed place.
+        """
+        if 0 <= index < len(self.pins):
+            self.pins[index] = self.pins[-1]
+            self.pins.pop()
+
     def reset(self):
         """Cancel the current drag and clear markers after resetting backend pins."""
         self.cancel()

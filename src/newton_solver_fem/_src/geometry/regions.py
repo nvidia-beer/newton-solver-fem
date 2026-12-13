@@ -64,6 +64,8 @@ def _open(path):
 def _catalog(stage):
     root = stage.GetDefaultPrim()
     raw = root.GetAttribute("fem:regionManifest").Get() if root else None
+    if raw is None and root:
+        raw = root.GetAttribute("suturebot:regionManifest").Get()
     if raw is None:
         raise ValueError("USD default prim must contain fem:regionManifest")
     regions = tuple(
@@ -93,12 +95,20 @@ def list_mesh_regions(path: str | Path) -> tuple[MeshRegion, ...]:
 
 
 def _ids(prim, attribute, count):
-    values = np.asarray(prim.GetAttribute(attribute).Get())
+    values = np.asarray(_region_attribute(prim, attribute))
     if values.shape != (count,) or not np.issubdtype(values.dtype, np.integer):
         raise ValueError(f"{prim.GetPath()}: invalid {attribute}")
     if np.any(values < 0) or len(np.unique(values)) != count:
         raise ValueError(f"{prim.GetPath()}: {attribute} must contain unique nonnegative IDs")
     return values.astype(np.int64)
+
+
+def _region_attribute(prim, attribute):
+    """Accept the original SutureBot namespace without rewriting asset bytes."""
+    values = prim.GetAttribute(attribute).Get()
+    if values is None and attribute.startswith("fem:"):
+        values = prim.GetAttribute("suturebot:" + attribute[4:]).Get()
+    return values
 
 
 def _keys(faces):
@@ -221,7 +231,7 @@ def load_mesh_regions(path: str | Path, region_ids=None) -> RegionMesh:
         gids = _ids(prim, "fem:globalVertexIndices", len(vertices))
         tids = _ids(prim, "fem:globalTetrahedronIndices", len(tets))
         boundary = _indices(prim.GetAttribute("surfaceFaceVertexIndices").Get(), 3, len(vertices))
-        cuts = np.asarray(prim.GetAttribute("fem:boundaryIsCutInterface").Get())
+        cuts = np.asarray(_region_attribute(prim, "fem:boundaryIsCutInterface"))
         if cuts.shape != (len(boundary),) or cuts.dtype != np.bool_:
             raise ValueError(f"Region {region.id}: invalid boundary cut flags")
         expected, _ = _boundary(tets)

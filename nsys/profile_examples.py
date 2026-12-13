@@ -88,10 +88,12 @@ def video_examples(root=ROOT):
         sidecar = media / f"{name}.json"
         recorded = json.loads(sidecar.read_text()) if sidecar.is_file() else {}
         config = configs.get(name, {})
-        # The sidecar describes the clip actually displayed; config also holds
-        # current scripted controls and is checked against it before running.
-        arguments = scene_arguments(recorded.get("arguments", config.get("args", [])))
-        if recorded and arguments != scene_arguments(config.get("args", [])):
+        # Preserve the actual capture command. Optional replay_args spell out
+        # its former defaults after a CLI change; new captures record them too.
+        original_arguments = scene_arguments(config.get("args", []))
+        arguments = scene_arguments(config.get("args", []) + config.get("replay_args", []))
+        recorded_arguments = scene_arguments(recorded.get("arguments", original_arguments))
+        if recorded and recorded_arguments not in (original_arguments, arguments):
             raise ValueError(f"{name}: video arguments differ from docs/videos.json; refresh the video metadata first")
         frames = recorded.get("frames", config.get("frames", 240))
         if recorded and frames != config.get("frames", frames):

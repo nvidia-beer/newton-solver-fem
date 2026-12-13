@@ -26,5 +26,22 @@
       "--test"
     ],
     "caption": "Fresh live inference after one Adam update, using all 1,986 vertices, 5,354 tetrahedra and 80 substeps per frame."
+  },
+  "neural_soft_optimizer": {
+    "frames": 300,
+    "fps": 60,
+    "args": [
+      "--test"
+    ],
+    "caption": "Baymax falls 0.2 m onto a floor without friction, stepped by the neural soft optimizer with self-contact at its default budget. The run ends with --test, which accepts only a body that lies at rest and whose centre of mass has not moved sideways."
+  },
+  "tensor_core_mlp": {
+    "frames": 300,
+    "fps": 60,
+    "args": [
+      "--test"
+    ],
+    "poster_frame": 120,
+    "caption": "262,144 particles contract onto a ring and turn around its axis. Four times per frame a multi-layer perceptron 6-128-128-3 on tensor cores gives every particle its force from its position and velocity. The run ends with --test, which steps the same frames with the float32 kernels and accepts only forces of the two networks that agree within 32 float16 roundings."
   }
 }

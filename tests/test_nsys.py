@@ -108,6 +108,18 @@ class TestProfiling(unittest.TestCase):
             _, entries = profiling.video_examples(root)
             self.assertEqual(list(entries), ["recorded"])
             self.assertEqual(entries["recorded"]["arguments"], ["--test"])
+            original_sidecar = (media / "recorded.json").read_text()
+            replay_arguments = ["--support", "free", "--no-gravity"]
+            config.write_text(
+                json.dumps({"recorded": {"frames": 30, "args": ["--test"], "replay_args": replay_arguments}})
+            )
+            _, entries = profiling.video_examples(root)
+            self.assertEqual(entries["recorded"]["arguments"], ["--test", *replay_arguments])
+            self.assertEqual((media / "recorded.json").read_text(), original_sidecar)
+            # Future captures contain the explicit defaults in their real argv.
+            (media / "recorded.json").write_text(json.dumps({"frames": 30, "arguments": ["--test", *replay_arguments]}))
+            _, entries = profiling.video_examples(root)
+            self.assertEqual(entries["recorded"]["arguments"], ["--test", *replay_arguments])
             config.write_text(json.dumps({"recorded": {"frames": 30, "args": ["--different"]}}))
             with self.assertRaisesRegex(ValueError, "video arguments differ"):
                 profiling.video_examples(root)

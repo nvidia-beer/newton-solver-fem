@@ -3,6 +3,9 @@
 
 """Implicit world attachments to physical material points in clipped P1 tets."""
 
+import math
+from types import SimpleNamespace
+
 import numpy as np
 import warp as wp
 
@@ -196,6 +199,20 @@ def _check_patch(grip: int, parents: wp.array[int], enabled: wp.array[int], stat
 
 
 @wp.kernel(enable_backward=False)
+def _capture_static_parents(
+    grip: int,
+    triangles: wp.array[int],
+    owners: wp.array[int],
+    parents: wp.array[int],
+    enabled: wp.array[int],
+):
+    sample = wp.tid()
+    slot = grip * _SAMPLES + sample
+    if enabled[slot] != 0:
+        parents[slot] = owners[triangles[sample]]
+
+
+@wp.kernel(enable_backward=False)
 def _remap(
     geometry: FragmentArrays,
     fragment_nodes: wp.array2d[int],
@@ -292,6 +309,38 @@ def _advance_targets(requested: wp.array[wp.vec3], driven: wp.array[wp.vec3], dt
 
 
 @wp.kernel(enable_backward=False)
+def _limit_targets(
+    nodes: wp.array2d[int],
+    weights: wp.array[wp.vec4],
+    enabled: wp.array[int],
+    fractions: wp.array[float],
+    offsets: wp.array[wp.vec3],
+    q: wp.array[wp.vec3],
+    reach: float,
+    driven: wp.array[wp.vec3],
+):
+    # The springs of a grip pull with stiffness * share * (driven - center) in total, where share is the sum
+    # of the area fractions of its enabled anchors, at most one, and center their weighted mean position
+    # minus offset. Keeping driven within reach of center bounds that force by stiffness * reach.
+    grip = wp.tid()
+    center, share = wp.vec3(0.0), float(0.0)
+    for sample in range(_SAMPLES):
+        slot = grip * _SAMPLES + sample
+        if enabled[slot] != 0:
+            point = wp.vec3(0.0)
+            for corner in range(4):
+                point += weights[slot][corner] * q[nodes[slot, corner]]
+            center += fractions[slot] * (point - offsets[slot])
+            share += fractions[slot]
+    if share > 0.0:
+        center /= share
+        delta = driven[grip] - center
+        distance = wp.length(delta)
+        if distance > reach:
+            driven[grip] = center + delta * (reach / distance)
+
+
+@wp.kernel(enable_backward=False)
 def _add_forces(
     nodes: wp.array2d[int],
     weights: wp.array[wp.vec4],
@@ -320,6 +369,78 @@ def _add_forces(
         # completes the solver's translation-invariant elastic predictor.
         force = weight * (stiffness * (target - point) - (dt * stiffness + damping) * qd[node])
         wp.atomic_add(forces, node, force)
+
+
+@wp.func
+def _hold_error(
+    slot: int,
+    nodes: wp.array2d[int],
+    weights: wp.array[wp.vec4],
+    offsets: wp.array[wp.vec3],
+    driven: wp.array[wp.vec3],
+    q: wp.array[wp.vec3],
+):
+    error = -wp.vec3d(driven[slot // _SAMPLES]) - wp.vec3d(offsets[slot])
+    for corner in range(4):
+        error += wp.float64(weights[slot][corner]) * wp.vec3d(q[nodes[slot, corner]])
+    return error
+
+
+@wp.kernel
+def _add_energy(
+    nodes: wp.array2d[int],
+    weights: wp.array[wp.vec4],
+    enabled: wp.array[int],
+    fractions: wp.array[float],
+    offsets: wp.array[wp.vec3],
+    driven: wp.array[wp.vec3],
+    q: wp.array[wp.vec3],
+    stiffness: float,
+    energy: wp.array[wp.float64],
+):
+    slot = wp.tid()
+    if enabled[slot] != 0:
+        error = _hold_error(slot, nodes, weights, offsets, driven, q)
+        scale = wp.float64(stiffness) * wp.float64(fractions[slot])
+        wp.atomic_add(energy, 0, wp.float64(0.5) * scale * wp.dot(error, error))
+
+
+@wp.kernel(enable_backward=False)
+def _add_energy_gradient(
+    nodes: wp.array2d[int],
+    weights: wp.array[wp.vec4],
+    enabled: wp.array[int],
+    fractions: wp.array[float],
+    offsets: wp.array[wp.vec3],
+    driven: wp.array[wp.vec3],
+    q: wp.array[wp.vec3],
+    stiffness: float,
+    energy: wp.array[wp.float64],
+    gradient: wp.array[wp.vec3],
+):
+    slot = wp.tid()
+    if enabled[slot] != 0:
+        error = _hold_error(slot, nodes, weights, offsets, driven, q)
+        scale = wp.float64(stiffness) * wp.float64(fractions[slot])
+        wp.atomic_add(energy, 0, wp.float64(0.5) * scale * wp.dot(error, error))
+        for corner in range(4):
+            wp.atomic_add(gradient, nodes[slot, corner], wp.vec3(scale * wp.float64(weights[slot][corner]) * error))
+
+
+@wp.kernel(enable_backward=False)
+def _add_diagonal(
+    nodes: wp.array2d[int],
+    weights: wp.array[wp.vec4],
+    enabled: wp.array[int],
+    fractions: wp.array[float],
+    stiffness: float,
+    diagonal: wp.array[float],
+):
+    slot = wp.tid()
+    if enabled[slot] != 0:
+        for corner in range(4):
+            weight = weights[slot][corner]
+            wp.atomic_add(diagonal, nodes[slot, corner], stiffness * fractions[slot] * weight * weight)
 
 
 @wp.kernel(enable_backward=False)
@@ -361,15 +482,43 @@ class MaterialHolds:
     over existing tetrahedral sparse blocks. Targets are rate limited to avoid
     teleporting tiny elements. No state or surface arrays are downloaded while
     dragging or simulating.
+
+    ``maximum_force`` [N] bounds the total spring force of each grip: after the
+    rate-limited advance of a substep, the driven target is drawn back to within
+    ``maximum_force / stiffness`` [m] of the grip, the area-weighted mean of its
+    anchors minus their offsets at the positions the substep starts from. A
+    request that the body cannot follow then presses or pulls with at most that
+    force at those positions; the requested target is kept, and the driven
+    target goes on towards it once the body gives way. The bound is on the sum
+    over the anchors of a grip at the start of a substep, not on the force of
+    one anchor and not on the force after the step has moved the body (up to
+    1.4 times the limit was measured at the end of a frame of the neural soft
+    optimizer), and the damper of ``add_forces`` is not part of it. The default,
+    infinity, applies no limit.
     """
 
-    def __init__(self, device, *, capacity=16, stiffness=10000.0, damping=20.0, maximum_speed=1.0, radius=0.08):
+    def __init__(
+        self,
+        device,
+        *,
+        capacity=16,
+        stiffness=10000.0,
+        damping=20.0,
+        maximum_speed=1.0,
+        radius=0.08,
+        maximum_force=math.inf,
+    ):
+        if not maximum_force > 0.0:
+            raise ValueError("Hold force limit must be positive")
+        if math.isfinite(maximum_force) and not stiffness > 0.0:
+            raise ValueError("A hold force limit requires a positive stiffness")
         self.device = wp.get_device(device)
         self.capacity = int(capacity)
         self.samples_per_grip = _SAMPLES
         self.anchor_capacity = self.capacity * _SAMPLES
         self.radius = float(radius)
         self.stiffness, self.damping, self.maximum_speed = float(stiffness), float(damping), float(maximum_speed)
+        self.maximum_force = float(maximum_force)
         self.nodes = wp.zeros((self.anchor_capacity, 4), dtype=int, device=device)
         self.parents = wp.zeros(self.anchor_capacity, dtype=int, device=device)
         self.weights = wp.zeros(self.anchor_capacity, dtype=wp.vec4, device=device)
@@ -387,6 +536,54 @@ class MaterialHolds:
         self._triangles = wp.zeros(_SAMPLES, dtype=int, device=device)
         self._position = wp.zeros(1, dtype=wp.vec3, device=device)
         self.count, self.active = 0, None
+        self._tet_surface = None
+
+    def set_tet_surface(self, tetrahedra, triangles, fixed_vertices=()):
+        """Bind a static Tet4 boundary for :meth:`begin_surface`, outside capture.
+
+        Every boundary vertex uses its owning tet's ordered four-node basis.
+        This retains the same finite-patch sampling as clipped material holds,
+        without allocating cutting geometry or downloading positions on press.
+        """
+        tetrahedra = np.asarray(tetrahedra, dtype=np.int32)
+        triangles = np.asarray(triangles, dtype=np.int32)
+        if tetrahedra.ndim != 2 or tetrahedra.shape[1] != 4 or triangles.ndim != 2 or triangles.shape[1] != 3:
+            raise ValueError("Static holds require Tet4 cells and triangular boundary faces")
+        if not len(tetrahedra) or not len(triangles) or np.any(tetrahedra < 0) or np.any(triangles < 0):
+            raise ValueError("Static hold topology must be nonempty with nonnegative indices")
+        faces = tetrahedra[:, ((1, 2, 3), (0, 3, 2), (0, 1, 3), (0, 2, 1))].reshape(-1, 3)
+        dtype = np.dtype([("a", "<i4"), ("b", "<i4"), ("c", "<i4")])
+        keys = np.ascontiguousarray(np.sort(faces, axis=1)).view(dtype).reshape(-1)
+        query = np.ascontiguousarray(np.sort(triangles, axis=1)).view(dtype).reshape(-1)
+        order = np.argsort(keys)
+        left, right = (
+            np.searchsorted(keys[order], query, side="left"),
+            np.searchsorted(keys[order], query, side="right"),
+        )
+        if np.any(right - left != 1):
+            raise ValueError("Each hold triangle must have one unique tetrahedral owner")
+        owners = (order[left] // 4).astype(np.int32)
+        nodes = np.repeat(tetrahedra[owners], 3, axis=0)
+        weights = (nodes == triangles.reshape(-1, 1)).astype(np.float32)
+        if not np.all(weights.sum(axis=1) == 1):
+            raise ValueError("Hold triangles require distinct valid tetrahedral nodes")
+        self.clear()
+        self._tet_free = ~np.isin(triangles, fixed_vertices).all(axis=1)
+        self._tet_owners = wp.array(owners, dtype=int, device=self.device)
+        self._tet_surface = SimpleNamespace(
+            vertex_nodes=wp.array(nodes, dtype=int, device=self.device),
+            weights=wp.array(weights, dtype=wp.vec4, device=self.device),
+            components=wp.array(np.where(self._tet_free, 0, -1), dtype=int, device=self.device),
+            count=wp.array([len(triangles)], dtype=int, device=self.device),
+        )
+
+    def begin_surface(self, triangle, barycentric, point, q):
+        """Begin a persistent hold on the bound static tetrahedral surface."""
+        if self._tet_surface is None:
+            raise RuntimeError("Bind a static tetrahedral surface before picking")
+        if not 0 <= triangle < len(self._tet_free) or not self._tet_free[triangle]:
+            return False
+        return self.begin(self._tet_surface, None, triangle, barycentric, point, q)
 
     def begin(self, surface, geometry, triangle, barycentric, point, q):
         self.cancel()
@@ -448,12 +645,22 @@ class MaterialHolds:
             ],
             device=self.device,
         )
-        wp.launch(
-            _capture_parents,
-            dim=geometry.capacity,
-            inputs=[grip, geometry.arrays, self.parents, self.nodes, self.enabled],
-            device=self.device,
-        )
+        if geometry is None:
+            if surface is not self._tet_surface:
+                raise ValueError("Geometry-free holds require the bound static surface")
+            wp.launch(
+                _capture_static_parents,
+                dim=_SAMPLES,
+                inputs=[grip, self._triangles, self._tet_owners, self.parents, self.enabled],
+                device=self.device,
+            )
+        else:
+            wp.launch(
+                _capture_parents,
+                dim=geometry.capacity,
+                inputs=[grip, geometry.arrays, self.parents, self.nodes, self.enabled],
+                device=self.device,
+            )
         wp.launch(
             _check_patch, dim=_SAMPLES, inputs=[grip, self.parents, self.enabled, self._status], device=self.device
         )
@@ -492,17 +699,15 @@ class MaterialHolds:
         self.active = None
 
     def cancel(self):
+        # The dragged grip is the last one: begin appends it, and no release moves it from there.
         if self.active is not None:
             wp.launch(_disable, dim=_SAMPLES, inputs=[self.active, self.enabled], device=self.device)
             self.count -= 1
             self.active = None
 
-    def remove(self, index: int) -> bool:
-        """Release one finished grip, replacing its slot with the last grip."""
-        if self.active is not None or not 0 <= index < self.count:
-            return False
-        last = self.count - 1
-        if index != last:
+    def _take_slot(self, index: int, source: int) -> None:
+        """Move grip ``source`` to slot ``index`` and switch the anchors of slot ``source`` off."""
+        if index != source:
             for values in (
                 self.nodes,
                 self.parents,
@@ -516,13 +721,57 @@ class MaterialHolds:
                 width = 4 if values.ndim == 2 else 1
                 array = values.flatten() if values.ndim == 2 else values
                 size = _SAMPLES * width
-                wp.copy(array, array, dest_offset=index * size, src_offset=last * size, count=size)
+                wp.copy(array, array, dest_offset=index * size, src_offset=source * size, count=size)
             for values in (self.requested, self.driven):
-                wp.copy(values, values, dest_offset=index, src_offset=last, count=1)
+                wp.copy(values, values, dest_offset=index, src_offset=source, count=1)
         for enabled in (self.enabled, self._backup_enabled):
-            wp.launch(_disable, dim=_SAMPLES, inputs=[last, enabled], device=self.device)
-        self.count = last
+            wp.launch(_disable, dim=_SAMPLES, inputs=[source, enabled], device=self.device)
+
+    def remove(self, index: int) -> bool:
+        """Release one finished grip, replacing its slot with the last grip."""
+        if self.active is not None or not 0 <= index < self.count:
+            return False
+        self.count -= 1
+        self._take_slot(index, self.count)
         return True
+
+    def release_empty(self) -> list[int]:
+        """Release every grip without an enabled anchor; return the indices of the finished ones among them.
+
+        A cut that removes the material under a grip disables its anchors, see :meth:`remap`. Such a grip
+        pulls on nothing, and until it is released it is counted in ``count`` and takes one of the
+        ``capacity`` slots. Call this after a cut is accepted, when ``remap`` or ``stage_remap`` will not be
+        undone by :meth:`restore`. The finished grips are released from the last to the first, each as
+        :meth:`remove` releases one: the last finished grip takes the freed slot. A caller that keeps one
+        record per finished grip compacts it the same way, index by index in the returned order. A grip that
+        is being dragged stays the last grip, behind the finished ones; without an anchor it is cancelled,
+        and ``active`` is None afterwards. The anchor flags of the grips in use are read back here, so this
+        is for the host, not for a recorded graph.
+        """
+        if not self.count:
+            return []
+        if self.device.is_cuda:
+            flags = self.enabled[: self.count * _SAMPLES].numpy()
+        else:
+            flags = self.enabled.numpy()[: self.count * _SAMPLES]
+        held = flags.reshape(self.count, _SAMPLES).any(axis=1)
+        if self.active is not None and not held[self.active]:
+            self.cancel()
+        dragged = self.active is not None
+        finished = self.count - dragged
+        released = []
+        # From the last finished grip down: the grip that takes a freed slot has then been looked at.
+        for index in range(finished - 1, -1, -1):
+            if not held[index]:
+                finished -= 1
+                self._take_slot(index, finished)
+                if dragged:
+                    self._take_slot(finished, finished + 1)
+                released.append(index)
+        self.count = finished + dragged
+        if dragged:
+            self.active = finished
+        return released
 
     def clear(self):
         self.enabled.zero_()
@@ -578,12 +827,7 @@ class MaterialHolds:
         solver.refresh_preconditioner()
 
     def add_forces(self, q, qd, forces, dt):
-        wp.launch(
-            _advance_targets,
-            dim=self.capacity,
-            inputs=[self.requested, self.driven, dt, self.maximum_speed],
-            device=self.device,
-        )
+        self.advance_targets(dt, q)
         wp.launch(
             _add_forces,
             dim=self.anchor_capacity,
@@ -601,5 +845,92 @@ class MaterialHolds:
                 self.damping,
                 dt,
             ],
+            device=self.device,
+        )
+
+    def advance_targets(self, dt, q=None):
+        """Advance rate-limited targets once per physical substep, before G(X).
+
+        With a finite ``maximum_force`` the positions ``q`` [m] that the substep
+        starts from are required: every driven target is then kept within
+        ``maximum_force / stiffness`` [m] of its grip at ``q``. Without a limit
+        ``q`` is not read.
+        """
+        if not math.isfinite(dt) or dt <= 0:
+            raise ValueError("Hold timestep must be finite and positive")
+        wp.launch(
+            _advance_targets,
+            dim=self.capacity,
+            inputs=[self.requested, self.driven, dt, self.maximum_speed],
+            device=self.device,
+        )
+        if math.isfinite(self.maximum_force):
+            if q is None:
+                raise ValueError("A hold force limit requires the positions of the substep")
+            wp.launch(
+                _limit_targets,
+                dim=self.capacity,
+                inputs=[
+                    self.nodes,
+                    self.weights,
+                    self.enabled,
+                    self.fractions,
+                    self.offsets,
+                    q,
+                    self.maximum_force / self.stiffness,
+                ],
+                outputs=[self.driven],
+                device=self.device,
+            )
+
+    def add_energy_gradient(self, q, energy, gradient):
+        """Add conservative hold energy [J] and gradient [N] at candidate q.
+
+        Targets, anchor weights and physical state remain unchanged. Damping
+        and the linearly implicit predictor correction are deliberately absent.
+        """
+        wp.launch(
+            _add_energy_gradient,
+            dim=self.anchor_capacity,
+            inputs=[
+                self.nodes,
+                self.weights,
+                self.enabled,
+                self.fractions,
+                self.offsets,
+                self.driven,
+                q,
+                self.stiffness,
+                energy,
+                gradient,
+            ],
+            device=self.device,
+        )
+
+    def add_energy(self, q, energy):
+        """Add the same conservative energy with Warp reverse-mode support."""
+        wp.launch(
+            _add_energy,
+            dim=self.anchor_capacity,
+            inputs=[
+                self.nodes,
+                self.weights,
+                self.enabled,
+                self.fractions,
+                self.offsets,
+                self.driven,
+                q,
+                self.stiffness,
+                energy,
+            ],
+            device=self.device,
+        )
+
+    def add_diagonal(self, diagonal):
+        """Add each node's isotropic hold Hessian diagonal [N/m]."""
+        wp.launch(
+            _add_diagonal,
+            dim=self.anchor_capacity,
+            inputs=[self.nodes, self.weights, self.enabled, self.fractions, self.stiffness, diagonal],
             device=self.device,
         )

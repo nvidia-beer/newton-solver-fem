@@ -2,5 +2,26 @@
 """Self-contained sparse FEM solvers for Newton."""
 
 from .fem import FEMBuilder, LinearFEMData, SolverFEM, SolverLinearFEM
+from .neural_soft_optimizer import (
+    IncrementalPotential,
+    NetworkWeights,
+    SelfContact,
+    SolverNeuralSoftOptimizer,
+    area_lumped_stiffness,
+    load_weights,
+    save_weights,
+)
 
-__all__ = ["FEMBuilder", "LinearFEMData", "SolverFEM", "SolverLinearFEM"]
+__all__ = [
+    "FEMBuilder",
+    "IncrementalPotential",
+    "LinearFEMData",
+    "NetworkWeights",
+    "SelfContact",
+    "SolverFEM",
+    "SolverLinearFEM",
+    "SolverNeuralSoftOptimizer",
+    "area_lumped_stiffness",
+    "load_weights",
+    "save_weights",
+]

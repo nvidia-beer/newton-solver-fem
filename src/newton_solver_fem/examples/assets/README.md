@@ -1,4 +1,4 @@
-# FEM geometry assets
+# FEM example assets
 
 `tet_box`, `tet_sphere`, `tet_baymax`, `hex_cube`, `hex_pyramid`, and `hex_tire`
 contain volume connectivity and authored boundary triangles for the showcase.
@@ -9,4 +9,17 @@ These assets retain the Newton Developers' Apache-2.0 attribution.
 Materials are assigned by simulation code. Only interactive cutting changes
 mesh topology during simulation; no asset generator runs at startup.
 
-This package bundles only the generic FEM showcase and numerical-test meshes.
+`neural_soft_optimizer.npz` holds the network weights of the neural soft
+optimizer: 113,574 parameters at width 96 and depth 1, in the format of
+`save_weights`. They were trained from scratch, without any released NeDO
+weights, for 140,000 steps with the scene ranges, mesh pool and schedule of
+`tools/train_neural_soft_optimizer.py --scenes baymax --steps 140000 --budgets 5 10 20`
+(seed 317), on the bundled tetrahedral meshes and on blocks that the tool
+generates. That run used the torch trainer of an earlier version; the present
+tool trains in Warp kernels from other initial weights and does not repeat
+it. These ranges are centred on the Baymax example, and five of the
+twelve mesh slots are its mesh: the weights are specialised to that scene and
+were not tested on others. They are licensed Apache-2.0 like the code.
+
+This package bundles only the generic FEM showcase meshes, the numerical-test
+meshes and these weights.

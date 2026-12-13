@@ -32,11 +32,15 @@ def map_triplet_blocks(
 
 @wp.kernel(enable_backward=False)
 def accumulate_triplet_blocks(
+    skip_first: int,
+    skip_count: int,
     slots: wp.array[int],
     triplets: wp.array[wp.mat33f],
     values: wp.array[wp.mat33f],
 ):
     index = wp.tid()
+    if index >= skip_first:
+        index += skip_count
     slot = slots[index]
     if slot < 0:
         return
@@ -57,3 +61,10 @@ def accumulate_triplet_blocks(
     ):
         return
     wp.atomic_add(values, slot, block)
+
+
+@wp.kernel(enable_backward=False)
+def clear_stored_blocks(offsets: wp.array[int], row_count: int, values: wp.array[wp.mat33f]):
+    index = wp.tid()
+    if index < offsets[row_count]:
+        values[index] = wp.mat33f(0.0)

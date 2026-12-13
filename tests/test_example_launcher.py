@@ -1,0 +1,178 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise example discovery and shell forwarding without simulation imports."""
+
+import contextlib
+import io
+import json
+import os
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+
+class TestExampleLauncher(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.directory = Path(self.temporary.name)
+        self.checkout = self.directory / "checkout with spaces"
+        self.checkout.mkdir()
+        self.root = Path(__file__).resolve().parents[1]
+        self.package = "launcher_fixture"
+        self.examples = self.checkout / "src" / self.package / "examples"
+        self.examples.mkdir(parents=True)
+        for directory in (self.examples, self.examples.parent):
+            (directory / "__init__.py").write_text("")
+        self.launcher = self.examples / "__main__.py"
+        shutil.copyfile(self.root / "src/newton_solver_fem/examples/__main__.py", self.launcher)
+        (self.checkout / "pyproject.toml").write_text('[project]\nname = "launcher-fixture"\n')
+        shutil.copyfile(self.root / "run.sh", self.checkout / "run.sh")
+        shutil.copytree(self.root / "docker", self.checkout / "docker")
+        for name, headless in (("alpha", False), ("beta", True), ("gamma", False)):
+            (self.examples / f"example_{name}.py").write_text(
+                f'"""Example {name}."""\nHEADLESS = {headless}\n'
+                'raise RuntimeError("must not import while listing")\n'
+                'if __name__ == "__main__":\n    pass\n'
+            )
+        self.environment = os.environ.copy()
+        self.environment["PYTHONPATH"] = str(self.checkout / "src")
+        self.environment.pop("DISPLAY", None)
+        self.environment.pop("SOLVER_IMAGE", None)
+        self.commands = self.directory / "commands"
+        self.commands.mkdir()
+        self.environment["PATH"] = str(self.commands) + os.pathsep + self.environment["PATH"]
+        for command in ("uv", "docker"):
+            path = self.commands / command
+            path.write_text("#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n")
+            path.chmod(0o755)
+
+    def invoke(self, *arguments, check=True):
+        return subprocess.run(
+            [sys.executable, str(self.launcher), *arguments],
+            cwd=self.directory,
+            env=self.environment,
+            capture_output=True,
+            text=True,
+            check=check,
+        )
+
+    def test_real_listing_names_the_bundled_examples(self):
+        result = subprocess.run(
+            ["bash", str(self.root / "run.sh"), "--list"], capture_output=True, text=True, check=True
+        )
+        self.assertEqual(
+            [line.split(")", 1)[1].split()[0] for line in result.stdout.splitlines()],
+            ["diffsim_bear", "linear_fem", "linear_fem_baymax_cut", "neural_soft_optimizer", "tensor_core_mlp"],
+        )
+
+    def test_removed_examples_are_rejected_before_loading_simulation(self):
+        functions = runpy.run_path(str(self.root / "src/newton_solver_fem/examples/__main__.py"))
+        for name in ("pad", "baymax", "learned_fem_pad", "learned_fem_baymax"):
+            with self.subTest(name=name), contextlib.redirect_stderr(io.StringIO()), patch("runpy.run_module") as run:
+                with self.assertRaises(SystemExit) as error:
+                    functions["main"]([name])
+                self.assertEqual(error.exception.code, 2)
+                run.assert_not_called()
+
+    def test_discovery_remains_dynamic_without_importing_examples(self):
+        functions = runpy.run_path(str(self.launcher))
+        self.assertEqual(
+            functions["discover"](),
+            {
+                "alpha": ("Example alpha.", False, "example_alpha"),
+                "beta": ("Example beta.", True, "example_beta"),
+                "gamma": ("Example gamma.", False, "example_gamma"),
+            },
+        )
+        (self.examples / "example_added.py").write_text(
+            '"""Discovered later."""\nif __name__ == "__main__":\n    raise RuntimeError("not imported")\n'
+        )
+        self.assertIn("added", self.invoke("--list").stdout)
+
+    def test_interactive_selection_dispatches_directly(self):
+        functions = runpy.run_path(str(self.launcher))
+        stdin = io.StringIO("3\n")
+        stdin.isatty = lambda: True
+        output = io.StringIO()
+        with (
+            patch.object(sys, "stdin", stdin),
+            patch.object(sys, "argv", ["launcher"]),
+            contextlib.redirect_stderr(output),
+            patch("runpy.run_module") as run,
+        ):
+            functions["main"]([])
+            run.assert_called_once_with("launcher_fixture.examples.example_gamma", run_name="__main__")
+            self.assertEqual(sys.argv, ["launcher_fixture.examples.example_gamma"])
+        self.assertIn("Select example (1-3", output.getvalue())
+        self.assertEqual(output.getvalue().count("Select "), 1)
+
+    def test_named_and_numeric_examples_forward_arguments_exactly(self):
+        functions = runpy.run_path(str(self.launcher))
+        for name in ("alpha", "1"):
+            with self.subTest(name=name), patch.object(sys, "argv", ["launcher"]), patch("runpy.run_module") as run:
+                functions["main"]([name, "--viewer", "null", "--output", "path with spaces.usd"])
+                run.assert_called_once_with("launcher_fixture.examples.example_alpha", run_name="__main__")
+                self.assertEqual(sys.argv[1:], ["--viewer", "null", "--output", "path with spaces.usd"])
+
+    def test_help_and_invalid_selection_do_not_start_simulation(self):
+        result = self.invoke("--help")
+        self.assertIn("Use EXAMPLE --help for options.", result.stdout)
+        for arguments, message in (([], "Select an example"), (["unknown"], "Unknown example")):
+            result = self.invoke(*arguments, check=False)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(message, result.stderr)
+
+    def test_docker_selector_preserves_terminal_mode_and_arguments(self):
+        self.assertEqual(self.invoke("--select", "beta").stdout.strip(), "beta headless")
+        result = subprocess.run(
+            ["bash", str(self.checkout / "docker/run.sh"), "--cpu", "beta", "--num-frames", "2"],
+            cwd=self.directory,
+            env=self.environment,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        argv = json.loads(result.stdout)
+        self.assertNotIn("--hostname", argv)
+        self.assertNotIn("--viewer", argv)
+        image = argv.index("launcher-fixture:local")
+        self.assertEqual(
+            argv[image + 1 :],
+            ["python", "-m", "launcher_fixture.examples", "beta", "--device", "cpu", "--num-frames", "2"],
+        )
+
+    def test_root_wrapper_keeps_arguments_and_locates_spaced_checkout(self):
+        result = subprocess.run(
+            ["bash", str(self.checkout / "run.sh"), "alpha", "--output", "two words.usd"],
+            cwd=self.directory,
+            env=self.environment,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(
+            json.loads(result.stdout),
+            [
+                "run",
+                "--project",
+                str(self.checkout),
+                "--locked",
+                "--extra",
+                "examples",
+                "python",
+                "-m",
+                "launcher_fixture.examples",
+                "alpha",
+                "--output",
+                "two words.usd",
+            ],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

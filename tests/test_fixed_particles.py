@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import newton
 import numpy as np
 import warp as wp
+from test_fused_chebyshev import assert_half_copy
 from warp.sparse import bsr_from_triplets
 
 from newton_solver_fem import SolverFEM
@@ -139,6 +140,60 @@ class TestFixedParticles(unittest.TestCase):
                 actual.step(changed, actual_out, None, None, self.dt)
                 np.testing.assert_allclose(actual_out.particle_qd.numpy(), expected_out.particle_qd.numpy(), atol=1e-7)
 
+    def test_every_writer_of_matrix_values_leaves_the_solve_operator_their_projection(self):
+        if not wp.get_device(self.device).is_cuda:
+            self.skipTest("The CPU solves through the mask on the matrix itself: it has no derived operator")
+        # No step in between: a step compares storage only, so it would solve with an operator
+        # that a writer left behind its matrix.
+        model = self.model()
+        solver = self.solver(model)
+        fixed = solver._fixed_particles
+        state = model.state()
+        positions = model.particle_q.numpy().copy()
+
+        def written_by_a_caller():
+            solver.A_bsr.values.assign(0.5 * solver.A_bsr.values.numpy())
+            solver.refresh_preconditioner()
+
+        writers = (
+            ("the first refresh_tangent", lambda: solver.refresh_tangent(state.particle_q)),
+            ("refresh_tangent", lambda: solver.refresh_tangent(state.particle_q)),
+            ("rebuild_element_blocks", lambda: solver.rebuild_element_blocks(state.particle_q, self.dt)),
+            ("refresh_topology", lambda: solver.refresh_topology(state.particle_q)),
+            ("refresh_preconditioner", written_by_a_caller),
+        )
+        previous = dense(solver.A_bsr)
+        for name, write in writers:
+            with self.subTest(writer=name):
+                # Another deformation of the free nodes each time: other matrix values.
+                positions[2:] += ((0.004, -0.003, 0.002), (-0.002, 0.003, 0.004))
+                state.particle_q.assign(positions)
+                write()
+                physical = dense(solver.A_bsr)
+                self.assertFalse(np.array_equal(physical[6:, 6:], previous[6:, 6:]))
+                previous = physical
+                projected = np.zeros_like(physical)
+                projected[:6, :6] = np.eye(6)
+                projected[6:, 6:] = physical[6:, 6:]
+                self.assertIsNotNone(fixed._projected)
+                np.testing.assert_array_equal(dense(fixed._projected), projected)
+                np.testing.assert_array_equal(dense(fixed.compact_matrix), physical[6:, 6:])
+                self.assertIs(fixed.compact_half.matrix, fixed.compact_matrix)
+                assert_half_copy(fixed.compact_half)
+
+    def test_block_jacobi_of_the_free_nodes_reads_the_diagonal_of_the_rebuilt_operator(self):
+        solver = self.solver(self.model())
+        fixed, matrix = solver._fixed_particles, solver.A_bsr
+        ones = wp.array(np.ones((fixed.free.size, 3)), dtype=wp.vec3, device=self.device)
+        applied = wp.zeros_like(ones)
+        for scale in (1.0, 0.5):
+            # What prepare() does on CUDA for a matrix with another structure or storage: the
+            # inverse blocks of the free nodes get a new array, which the refreshes then write.
+            fixed._prepare_compact(matrix, matrix.offsets.numpy(), matrix.columns.numpy())
+            fixed.compact_diagonal.assign(np.tile(scale * np.eye(3), (fixed.free.size, 1, 1)))
+            solver._compact_jacobi(fixed).matvec(ones, ones, applied, 1.0, 0.0)
+            np.testing.assert_array_equal(applied.numpy(), scale)
+
     def test_invalid_indices_and_unsupported_modes_rejected(self):
         model = self.model()
         for indices in ((-1,), (4,), (1.0,), ((1, 2),), (True,)):
@@ -183,7 +238,8 @@ class TestFixedParticles(unittest.TestCase):
         x = wp.array(x_host, dtype=wp.vec3, device=self.device)
         y = wp.empty_like(x)
         z = wp.empty_like(x)
-        fixed.prepare(matrix)
+        if not fixed.prepare(matrix):
+            fixed.project(matrix)
         for alpha, beta, alias in ((1.0, 0.0, False), (-0.7, 0.3, False), (0.2, -0.4, True)):
             with self.subTest(alpha=alpha, beta=beta, alias=alias):
                 y.assign(y_host if beta else np.full_like(y_host, np.nan))
@@ -215,7 +271,7 @@ class TestFixedParticles(unittest.TestCase):
         self.assertIs(fixed.operator, original)
         if wp.get_device(self.device).is_cuda:
             with wp.ScopedCapture(device=self.device) as capture:
-                fixed.prepare(matrix)
+                fixed.project(matrix)
                 fixed.operator.matvec(x, y, z, 1.0, 0.0)
             matrix.values.assign(0.5 * matrix.values.numpy())
             wp.capture_launch(capture.graph)

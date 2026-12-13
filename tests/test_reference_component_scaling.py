@@ -82,7 +82,7 @@ class TestLinearFEMComponentScaling(unittest.TestCase):
             tol=1e-3,
             atol=0,
             check_every=0,
-            use_cuda_graph=False,
+            use_graph=False,
         )
         np.testing.assert_allclose(result.numpy(), exact, rtol=0, atol=0.03)
 
@@ -113,7 +113,7 @@ class TestLinearFEMComponentScaling(unittest.TestCase):
             tol=1e-3,
             atol=0,
             check_every=0,
-            use_cuda_graph=False,
+            use_graph=False,
             run=False,
         )
         solve()

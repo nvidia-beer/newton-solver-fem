@@ -1,14 +1,40 @@
 # SPDX-FileCopyrightText: Copyright (c) 2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Allocation-free CUDA mesh refit for the installed Warp Mesh/BVH layout.
+"""Allocation-free CUDA mesh refit for the native Mesh/BVH layout of Warp 1.20.0.
 
-Triangle bounds and bottom-up BVH updates follow Warp's native algorithms.
-The edge-length mean uses deterministic double-precision chunk reductions of
-identical float32 edge sums. Only its reduction roundoff differs from CUB scan.
-No stale bounds, normals or average edge length are retained. Winding-number
-meshes are explicitly unsupported because they need extra solid-angle refits.
-The native structs and refit algorithm are version guarded to Warp 1.17.0.
-This helper does not replace Mesh.refit or alter installed Warp.
+``Mesh.refit`` allocates scratch for a prefix scan, which a conditional CUDA graph
+body refuses. This helper repeats its steps (``wp_mesh_refit_device`` in Warp's
+``native/mesh.cu``) with kernels that reach the native structs: per triangle the
+edge lengths and the bounds, the mean edge length, the cleared child counters and
+the bottom-up refit of ``native/bvh.cu``, whose loop is repeated here unchanged.
+``refit`` only launches kernels and allocates nothing.
+
+Against ``Mesh.refit`` of Warp 1.20.0, on LBVH, SAH, median and cuBQL trees:
+
+* Equal bit for bit, by construction (minima and maxima round nothing): the
+  lower and upper bound of every triangle, which are the BVH's item bounds, the
+  lower and upper bound of every BVH node, and the child counters. Topology
+  (children, leaf flags, parents, root, primitive order) is read, never written.
+* Equal bit for bit in every trial, by measurement only (one float32 expression,
+  compiled by Warp's build there and at run time here): each triangle's sum of
+  edge lengths, seen as the average edge length of a mesh of one triangle.
+* Equal to rounding only: the average edge length of several triangles. Warp
+  adds the float32 sums in a float32 CUB prefix scan; here they are added in
+  float64, in chunks of 256 and then over the chunks, and the mean is rounded to
+  float32 once. The two differ by the rounding of Warp's float32 additions:
+  about 1e-6 relative, up to 18 float32 steps in the meshes measured (1 to
+  3000000 triangles; the largest gaps where many triangles are equal), while
+  this sum stays within one step of the exact mean of the float32 edge sums.
+  Warp's scan itself varies between refits of the same points on large meshes
+  (3 values, up to 3 units apart, in 300 refits of 110592 and of 307200
+  triangles); this sum does not.
+  ``mesh_query_point_sign_normal`` reads this mean as its welding tolerance.
+
+No stale bounds or average edge length are retained. Winding-number meshes are
+refused because their refit also updates solid-angle data. The native structs
+and the refit steps were compared with Warp 1.20.0 alone, and the constructor
+refuses every other version. This helper does not replace ``Mesh.refit`` or
+alter installed Warp.
 """
 
 import warp as wp
@@ -75,7 +101,7 @@ def set_mean(id: wp.uint64, partial: wp.array[wp.float64]):
     _set_mean(id, total)
 
 
-# The loop below is copied from Warp 1.17 native/bvh.cu bvh_refit_kernel.
+# The loop below is bvh_refit_kernel of Warp 1.20.0's native/bvh.cu; tests compare the two texts.
 # Retain its threadfence and last-child atomic handoff exactly.
 @wp.func_native("""
 #if defined(__CUDA_ARCH__)
@@ -193,6 +219,10 @@ def refit_leaves(id: wp.uint64):
     _refit_leaf(id, wp.tid())
 
 
+SUPPORTED_WARP = "1.20.0"
+"""The one Warp version whose native Mesh and BVH this module was compared with."""
+
+
 class GraphMeshRefit:
     """Persistent scratch for one fixed-topology, non-winding CUDA mesh.
 
@@ -203,8 +233,11 @@ class GraphMeshRefit:
     """
 
     def __init__(self, mesh):
-        if wp.__version__ != "1.17.0":
-            raise ValueError("GraphMeshRefit supports only the validated Warp 1.17.0 native Mesh/BVH layout")
+        if wp.__version__ != SUPPORTED_WARP:
+            raise ValueError(
+                f"GraphMeshRefit supports only the validated Warp {SUPPORTED_WARP} native Mesh/BVH layout, "
+                f"got Warp {wp.__version__}"
+            )
         if not mesh.device.is_cuda:
             raise ValueError("GraphMeshRefit requires a CUDA mesh")
         self.mesh = mesh

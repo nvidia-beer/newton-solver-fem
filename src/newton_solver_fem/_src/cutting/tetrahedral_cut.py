@@ -170,6 +170,46 @@ def _build_boundary(
             reference_area[triangle] = float(wp.length(wp.cross(second - first, third - first)) * wp.float64(0.5))
 
 
+# Entries of the status of a proposed edit, in the order of the diagnostics that ``propose`` returns.
+_STATUS = (
+    "geometry_error",
+    "connectivity_error",
+    "integration_error",
+    "surface_error",
+    "fragment_count",
+    "clone_count",
+    "triangle_count",
+    "changed_parents",
+)
+
+
+@wp.kernel(enable_backward=False)
+def _collect_status(
+    geometry_error: wp.array[int],
+    connectivity_error: wp.array[int],
+    integration_error: wp.array[int],
+    surface_error: wp.array[int],
+    fragment_count: wp.array[int],
+    clone_count: wp.array[int],
+    triangle_count: wp.array[int],
+    status: wp.array[int],
+):
+    status[0] = geometry_error[0]
+    status[1] = connectivity_error[0]
+    status[2] = integration_error[0]
+    status[3] = surface_error[0]
+    status[4] = fragment_count[0]
+    status[5] = clone_count[0]
+    status[6] = triangle_count[0]
+    status[7] = 0
+
+
+@wp.kernel(enable_backward=False)
+def _count_changed(changed: wp.array[int], status: wp.array[int]):
+    if changed[wp.tid()] != 0:
+        wp.atomic_add(status, 7, 1)
+
+
 class _BoundedConnectivity(FragmentConnectivityGPU):
     """Use bounded incident groups instead of a dense node-by-fragment table."""
 
@@ -342,6 +382,9 @@ class LinearTetCut:
         triangle_capacity = 12 * fragment_capacity if triangle_capacity is None else int(triangle_capacity)
         self.surface = LinearCutSurface.allocate(triangle_capacity, self.device, consistent_mass=consistent_mass)
         self._published_components = wp.zeros(fragment_capacity, dtype=int, device=self.device)
+        # The errors and counts of the last proposed edit, ``_STATUS``, gathered on the device by the edit
+        # itself so that the host reads them back at once.
+        self._status = wp.zeros(len(_STATUS), dtype=int, device=self.device)
         self._graphs = {}
         self._sphere = None
         self._sphere_graph = None
@@ -479,12 +522,28 @@ class LinearTetCut:
         )
         self._integrate(current)
         self._surface(current, self.candidate.nodes, self.candidate.material_components)
+        self._run(
+            _collect_status,
+            1,
+            [
+                current.error,
+                self.candidate.error,
+                self.integration_error,
+                self.surface.error,
+                current.count,
+                self.candidate.clone_count,
+                self.surface.count,
+                self._status,
+            ],
+        )
+        self._run(_count_changed, self.changed.shape[0], [self.changed, self._status])
         return current
 
     def propose(self, positions, polygons):
         """Propose one or more finite blade polygons; return compact diagnostics.
 
-        A metadata readback occurs after the captured geometry transaction.
+        One metadata readback occurs after the captured geometry transaction:
+        the edit gathers its errors and counts on the device.
         The caller owns sparse solver rebuilding and state transfer timing.
         """
         if positions.dtype != wp.vec3 or positions.shape != self._input_positions.shape:
@@ -511,24 +570,21 @@ class LinearTetCut:
                 wp.capture_launch(graph)
             else:
                 pending = self.launch(self._input_positions, len(patches))
-            error = int(pending.error.numpy()[0])
+            status = self._read_status()
+            error = status[0]
             if error not in (1, 2) or not self._grow_geometry(error):
                 break
         self._pending_interface_stride = 5 * self.max_patches * self.capacity
-        return self._diagnostics(pending)
+        return self._diagnostics(pending, status)
 
-    def _diagnostics(self, pending):
+    def _read_status(self):
+        """Read the errors and counts of the edit launched last back at once, in the order of ``_STATUS``."""
+        return tuple(int(value) for value in self._status.numpy())
+
+    def _diagnostics(self, pending, status):
+        """Return the diagnostics of the edit that left ``pending``, whose ``status`` was read back."""
         self._pending = pending
-        diagnostics = {
-            "geometry_error": int(pending.error.numpy()[0]),
-            "connectivity_error": int(self.candidate.error.numpy()[0]),
-            "integration_error": int(self.integration_error.numpy()[0]),
-            "surface_error": int(self.surface.error.numpy()[0]),
-            "fragment_count": int(pending.count.numpy()[0]),
-            "clone_count": int(self.candidate.clone_count.numpy()[0]),
-            "triangle_count": int(self.surface.count.numpy()[0]),
-            "changed_parents": int(np.count_nonzero(self.changed.numpy())),
-        }
+        diagnostics = dict(zip(_STATUS, status, strict=True))
         if any(
             diagnostics[name] for name in ("geometry_error", "connectivity_error", "integration_error", "surface_error")
         ):
@@ -553,8 +609,15 @@ class LinearTetCut:
         return self._complete_geometry(target)
 
     def prepare_sphere(self, work_capacity=256):
-        """Reserve local clipping scratch and capture an empty spherical edit."""
-        if self._sphere is not None:
+        """Reserve local clipping scratch and capture an empty spherical edit.
+
+        ``work_capacity`` is the length of the work list: the number of material fragments that the surface
+        of one convex tool, a sphere or a cylinder, may cross in one edit. A fragment that lies wholly inside
+        the tool is removed without a place on the list. A cutter that is prepared keeps a list of at least
+        that length and replaces a shorter one. An edit that crosses more fragments than the list holds grows
+        it, see :meth:`propose_sphere`; the list is shared by spheres and cylinders and never shrinks.
+        """
+        if self._sphere is not None and len(self._sphere.work) >= work_capacity:
             return
         self._prepare_subtractor(work_capacity)
 
@@ -664,14 +727,25 @@ class LinearTetCut:
         The inscribed icosahedron follows the complete start-to-end segment;
         tissue geometry and connectivity remain on the GPU. Publication uses
         the same transaction as a finite line incision.
+
+        A sphere whose surface crosses more material fragments than the
+        work list holds, 256 unless ``prepare_sphere`` reserved more, doubles
+        the list until it holds them and is proposed again, as a cylinder is:
+        whether a sphere is taken does not depend on the edits before it.
+        Every entry of the list reserves the scratch of fifty clipped copies
+        of a fragment, about 1.2 MiB. Where the list cannot grow, or the
+        device has less memory free than the longer list takes, the edit is
+        refused with a ``ValueError`` that names the fragments it crosses and
+        the length of the list.
         """
         from .sphere import spherical_sweep_planes  # noqa: PLC0415
 
         if positions.dtype != wp.vec3 or positions.shape != self._input_positions.shape:
             raise ValueError("positions must be vec3 coordinates for the full reserved node-copy pool")
-        self.prepare_sphere()
+        if self._sphere is None:
+            self.prepare_sphere()
         planes = spherical_sweep_planes(start, end, radius)
-        return self._propose_convex(positions, start, end, radius, planes, grow_work=False)
+        return self._propose_convex(positions, start, end, radius, planes)
 
     def prepare_cylinder(self, work_capacity=256):
         """Reserve a cylindrical edit using the shared convex subtraction graph."""
@@ -689,28 +763,52 @@ class LinearTetCut:
         if positions.dtype != wp.vec3 or positions.shape != self._input_positions.shape:
             raise ValueError("positions must be vec3 coordinates for the full reserved node-copy pool")
         planes = cylindrical_cut_planes(start, end, radius)
-        self.prepare_cylinder()
-        return self._propose_convex(positions, start, end, radius, planes, grow_work=True)
+        if self._sphere is None:
+            self.prepare_cylinder()
+        return self._propose_convex(positions, start, end, radius, planes)
 
-    def _propose_convex(self, positions, start, end, radius, planes, *, grow_work):
+    def _propose_convex(self, positions, start, end, radius, planes):
         while True:
             self._sphere.assign_planes(start, end, radius, planes)
             self._launch_convex(positions)
-            error = int(self.buffers[0].error.numpy()[0])
+            status = self._read_status()
+            error = status[0]
             if error in (1, 2) and (self._grow_convex_scratch() or self._grow_geometry(error)):
                 continue
-            if grow_work and error == 7:
+            if error == 7:
+                # The surface of the tool crosses more fragments than the work list holds: the list of spheres
+                # and cylinders doubles until it holds them, and never beyond the fragments of the body.
                 required = int(self._sphere.count.numpy()[0])
                 maximum = int(self.geometry.count.numpy()[0])
-                if len(self._sphere.work) < required <= maximum:
-                    capacity = len(self._sphere.work)
+                held = len(self._sphere.work)
+                reason = "the body has no more fragments than the list holds"
+                if held < required <= maximum:
+                    capacity = held
                     while capacity < required:
                         capacity *= 2
+                    capacity = min(capacity, maximum)
                     self.discard()
-                    self._prepare_subtractor(min(capacity, maximum))
-                    continue
+                    needed = capacity * self._sphere.entry_bytes
+                    if self.device.is_cuda and needed > self.device.free_memory:
+                        # On a device that shares its memory with the host, the reservation would not fail:
+                        # it would take the memory of everything else.
+                        reason = (
+                            f"a list of {capacity} entries takes {needed / 2**30:.1f} GiB, "
+                            f"and the device has {self.device.free_memory / 2**30:.1f} GiB free"
+                        )
+                    else:
+                        try:
+                            self._prepare_subtractor(capacity)
+                            continue
+                        except (MemoryError, RuntimeError) as failure:
+                            reason = f"a longer list could not be reserved ({failure})"
+                self.discard()
+                raise ValueError(
+                    f"the tool crosses {required} material fragments and its work list holds {held}: {reason}. "
+                    "LinearTetCut.prepare_sphere(work_capacity=...) reserves a longer list."
+                )
             break
-        return self._convex_diagnostics()
+        return self._convex_diagnostics(status)
 
     def _launch_convex(self, positions):
         wp.copy(self._input_positions, positions)
@@ -719,9 +817,9 @@ class LinearTetCut:
         else:
             self._launch_sphere()
 
-    def _convex_diagnostics(self):
+    def _convex_diagnostics(self, status):
         self._pending_interface_stride = 50 * self.capacity
-        return self._diagnostics(self.buffers[0])
+        return self._diagnostics(self.buffers[0], status)
 
     def _capture(self, patch_count):
         self.launch(self._input_positions, patch_count)

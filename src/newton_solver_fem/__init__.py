@@ -6,8 +6,10 @@ from ._src.cutting import (
     CutModel,
     CutSurfaceContact,
     CutVolumeGuard,
+    EmbeddedPlaneContact,
     LinearTetCut,
     MaterialHolds,
+    PlaneContact,
     TetrahedralTunnelGuide,
 )
 from ._src.geometry import (
@@ -24,10 +26,20 @@ from ._src.geometry import (
 from ._src.geometry.assets import detect_asset_type, load_asset, load_hex_assembly
 from ._src.solvers import (
     FEMBuilder,
+    IncrementalPotential,
     LinearFEMData,
+    NetworkWeights,
+    SelfContact,
     SolverFEM,
     SolverLinearFEM,
+    SolverNeuralSoftOptimizer,
+    area_lumped_stiffness,
+    load_weights,
+    save_weights,
 )
+from ._src.solvers import neural_soft_optimizer as _neural_soft_optimizer
+from ._src.solvers.neural_soft_optimizer import EmbeddedContactSurface
+from ._src.tensor_cores import Float32MLP, TensorCoreMLP
 
 __all__ = [
     "HexMesh",
@@ -50,7 +62,30 @@ __all__ = [
     "CutModel",
     "CutVolumeGuard",
     "MaterialHolds",
+    "PlaneContact",
+    "EmbeddedPlaneContact",
     "LinearTetCut",
     "TetrahedralTunnelGuide",
     "CutConnectivityDebug",
+    "SolverNeuralSoftOptimizer",
+    "SelfContact",
+    "EmbeddedContactSurface",
+    "IncrementalPotential",
+    "area_lumped_stiffness",
+    "NetworkWeights",
+    "load_weights",
+    "save_weights",
+    "Trainer",
+    "TrainingConfig",
+    "SceneDistribution",
+    "tetrahedral_block",
+    "TensorCoreMLP",
+    "Float32MLP",
 ]
+
+
+def __getattr__(name: str):
+    # The training names of the neural soft optimizer are loaded on first use.
+    if name in _neural_soft_optimizer.TRAINING_NAMES:
+        return getattr(_neural_soft_optimizer, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

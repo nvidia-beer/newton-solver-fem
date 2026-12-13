@@ -26,9 +26,12 @@ _SOLVER_NAMES = re.compile(r"\bnewton(?:_solver_[A-Za-z0-9_]+|-solver-[A-Za-z0-9
 
 
 class StandalonePackageTests(unittest.TestCase):
-    def test_only_the_three_fem_examples_are_discovered_from_the_package(self):
+    def test_only_the_bundled_fem_examples_are_discovered_from_the_package(self):
         examples = discover()
-        self.assertEqual(set(examples), {"linear_fem", "linear_fem_baymax_cut", "diffsim_bear"})
+        self.assertEqual(
+            set(examples),
+            {"linear_fem", "linear_fem_baymax_cut", "diffsim_bear", "neural_soft_optimizer", "tensor_core_mlp"},
+        )
         for description, _headless, module in examples.values():
             with self.subTest(module=module):
                 self.assertTrue(description.strip())

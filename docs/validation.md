@@ -28,6 +28,128 @@ disposable Warp cache was mounted. Test and recipe wall times include setup and 
 measurements. The older numerical and performance evidence below remains
 separate from these fresh package checks.
 
+## Neural soft optimizer against SolverFEM (2026-12-10)
+
+`tests/benchmark_neural_soft_optimizer.py` steps the Baymax drop of
+`neural_soft_optimizer` (8,965 vertices, 38,730 tetrahedra, 180 frames of
+1/60 s) with both solvers on an NVIDIA GB10 with Warp 1.17.0 and Newton 1.7.0;
+no other job used the GPU. The network runs as Warp kernels on tensor cores
+(FP16). The weights are the bundled ones, SHA-256 `ca530fbcb289…`.
+
+- The reference is explicit symplectic Euler with 1600 substeps per frame; it
+  differs from the run with 800 substeps by 0.0076 mm in the mean.
+- The error of a run is the RMS distance of its vertices to the reference, as
+  the mean over the frames.
+- The time is the mean wall time of one frame of physics as a captured graph
+  with a device synchronization; the best of three runs.
+- `SolverFEM` refreshes its tangent once per frame and leaves its iterations
+  early, as the example runs it. It becomes more accurate with more substeps:
+  172 / 97 / 45.4 / 26.5 / 16.7 / 9.94 / 5.47 / 2.87 mm in 1.61 / 2.00 / 2.55 /
+  3.10 / 4.19 / 6.38 / 10.68 / 19.26 ms at 1 / 2 / 4 / 8 / 16 / 32 / 64 / 128
+  substeps.
+- The comparison is at equal error: the time of `SolverFEM` is interpolated
+  between the two rows that bracket the error of the neural row, linearly in
+  the logarithms.
+
+Neural rows without truncation (`prevent_inversion=False`, no self-contact),
+which is the only mode that solves the model of the reference:
+
+| Substeps × iterations | Error [mm] | Time [ms] | SolverFEM at that error [ms] | Ratio |
+| --- | ---: | ---: | ---: | ---: |
+| 1 × 10 | 30.2 | 0.84 | 2.95 | 3.50 |
+| 2 × 5 | 17.6 | 0.95 | 4.05 | 4.27 |
+| 4 × 5 | 14.3 | 1.88 | 4.77 | 2.53 |
+| 4 × 10 | 10.6 | 3.62 | 6.04 | 1.67 |
+| 8 × 5 | 8.63 | 3.74 | 7.20 | 1.93 |
+| 1 × 20 (under-converged) | 11.9 | 1.62 | 5.52 | 3.40 |
+| 2 × 10 (under-converged) | 11.2 | 1.73 | 5.81 | 3.35 |
+| 4 × 20 (under-converged) | 7.90 | 6.72 | 7.78 | 1.16 |
+| 8 × 10 (under-converged) | 4.20 | 6.77 | 13.60 | 2.01 |
+
+The implicit Euler step itself, solved with 80 network iterations, has an error
+of 19.4 / 13.2 / 8.2 / 4.5 mm at 1 / 2 / 4 / 8 substeps. A row marked
+under-converged lies below that error: its lag cancels part of the error of the
+scheme, so it is not more accurate than its step.
+
+Limits of this result:
+
+- The weights were trained on the Baymax mesh with scene ranges around this
+  drop. No other mesh or scene was measured.
+- The reference has no self-contact and passes through itself after the landing
+  (up to 1,118 of 4,943 surface vertices inside a tetrahedron they do not
+  belong to), and 25 of its tetrahedra invert. The modes that the example runs
+  forbid both, so their error against this reference is not a solver error
+  alone and they are not compared:
+
+| Substeps × iterations | Inversion guard: error [mm], time [ms] | Guard and self-contact: error [mm], time [ms] |
+| --- | ---: | ---: |
+| 1 × 10 | 103, 1.24 | 51.0, 1.83 |
+| 2 × 5, the example's default | 96.2, 1.33 | 33.9, 1.98 |
+| 2 × 10 | 41.4, 2.49 | 23.0, 3.35 |
+| 4 × 5 | 43.1, 2.73 | 21.8, 3.60 |
+| 4 × 10 | 19.0, 4.90 | 21.2, 6.17 |
+| 8 × 5 | 28.8, 5.27 | 16.8, 6.78 |
+
+  `SolverFEM` with 4 × 30, which the example runs, took 2.45 ms in that run
+  (45.4 mm).
+
+The example itself, over 600 frames, most of them at rest: three instances were
+stepped in turn in one process, in an order that rotates from frame to frame;
+the time is the example's `physics_ms`. Mean per frame: the neural default with
+guard and self-contact 1.79 ms, the guard alone 1.41 ms, `SolverFEM` with
+4 × 30 2.41 ms. Median during the landing (frames 26 to 120): 2.05, 1.42 and
+2.52 ms. Median at rest (frames 301 to 600): 1.64, 1.40 and 2.23 ms. All three
+passed the example's final check.
+
+### Cutting example
+
+`tests/benchmark_cut.py --frames 300 --warmup 10` steps the body of
+`linear_fem_baymax_cut` headless through its three line strokes, on the same
+idle GPU, one pipeline per process: `SolverFEM` with 4 × 30 and without its
+self-collision (`--solver cg`), the neural solver with 2 × 5 without
+self-contact (`--solver neural`) and with it (`--self_collision`). The time is
+one frame of physics with a device synchronization, over the frames after the
+warm-up; a frame with a cut is counted apart.
+
+With `--cuts_at_start --interpenetration` the strokes are applied before the
+first frame, so all three step the same three pieces (40,034 fragments), and
+`tests/cut_interpenetration.py` counts, outside the timed intervals, the
+surface vertices that lie inside material they do not belong to:
+
+| Pipeline | Frame median / 95th percentile / max [ms] | Vertices deeper than 0.1 mm at frame 299 | Deepest [mm] |
+| --- | ---: | ---: | ---: |
+| `SolverFEM` 4 × 30 | 5.63 / 7.38 / 8.62 | 1,032 of 6,821 | 93.5 |
+| Neural 2 × 5 | 2.57 / 3.85 / 5.32 | 1,021 | 110.6 |
+| Neural 2 × 5 with self-contact | 4.35 / 11.41 / 16.21 | 5 | 0.15 |
+
+With the strokes at frames 30, 90 and 150, as in the example:
+
+| Pipeline | Frame without a cut, median / 95th percentile / max [ms] | Frames with a cut [ms] |
+| --- | ---: | ---: |
+| `SolverFEM` 4 × 30 | 6.07 / 6.99 / 8.61 | 648, 669, 689 |
+| Neural 2 × 5 | 2.57 / 3.44 / 4.08 | 80, 110, 79 |
+| Neural 2 × 5 with self-contact | 4.07 / 7.75 / 9.65 | 214, 316, 325 |
+
+Limits of this result:
+
+- One run per row and one sequence of three strokes. By the median the neural
+  solver with self-contact is 1.3 to 1.5 times faster than `SolverFEM` without
+  self-collision; its slowest frames are slower (95th percentile 11.4 against
+  7.4 ms with the strokes at the start).
+- With self-contact the deepest overlap during the run was 1.26 mm, at frame
+  60 of the samples taken every 30 frames. Edges that pierce triangles of
+  their own piece remain: 286 crossings at frame 299, against 466 for
+  `SolverFEM` and 523 for the neural solver without self-contact. These lie
+  between neighbours that the contact filter leaves out; see
+  [Self-contact of a cut body](method.md#self-contact-of-a-cut-body).
+- `SolverFEM` with its own self-collision was not part of these runs.
+- The rows are of the package of that date with Warp 1.17.0 and Newton 1.7.0.
+  The package requires Warp 1.20.0 and Newton 1.8.0, and its neural solver
+  takes less time for a frame and for a cut than these rows show; the times
+  in [Cutting example](method.md#cutting-example) are of the present package
+  and were taken on a GPU that other jobs shared, so they are not set in
+  these tables.
+
 ## Historical measurements
 
 The following retained measurements were collected on 2026-10-28 with Newton 1.7.0,
@@ -89,6 +211,7 @@ uv run --locked python -m unittest discover -s tests -v
 NEWTON_TEST_DEVICE=cuda:0 uv run --locked python -m unittest discover -s tests -v
 uv run --locked python tests/benchmark_showcase.py --device cuda:0 --warmup 30 --frames 300
 uv run --locked python tests/benchmark_cut.py --frames 300 --warmup 10 --validate_every_frame --output /tmp/fem-cut.json
+uv run --locked --extra examples python tests/benchmark_neural_soft_optimizer.py --tangent frame --cg 1:30 2:30 4:30 8:30 16:30 32:60 64:60 128:60 --modes none --repeats 3 --output /tmp/fem-neural.json
 uv run --locked python -m newton_solver_fem.examples diffsim_bear --device cuda:0 --train-iters 1 --sim-steps 300 --viewer null --num-frames 300 --save-weights /tmp/bear-policy.npz --test
 ```
 

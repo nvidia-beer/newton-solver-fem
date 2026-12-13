@@ -3,6 +3,7 @@
 
 """Integrate clipped material domains with SolverFEM's affine basis."""
 
+import math
 from copy import copy
 
 import newton
@@ -10,6 +11,14 @@ import numpy as np
 import warp as wp
 
 _ACTIVE = int(newton.ParticleFlags.ACTIVE)
+
+# The mass of a node is the sum of the shares of its fragments. Many threads add them, in an order that changes
+# from launch to launch and with the order in which a cut lists its fragments, and a single-precision sum
+# follows that order in its last bits. The shares are therefore added as 64-bit integers, which is exact in any
+# order, and the sum of a node is rounded to single precision once: two builds of one body and two orders of
+# its fragments give the same masses bit for bit. One unit is a power of two [kg], so a share is turned into
+# units without rounding above that unit; see CutModel.update for its size.
+_MASS_UNIT_BITS = 52
 
 
 @wp.kernel(enable_backward=False)
@@ -23,11 +32,13 @@ def _fragment_material(
     original_poses: wp.array[wp.mat33],
     density: float,
     material: wp.vec3,
+    units_per_kg: wp.float64,
+    largest_units: wp.float64,
     indices: wp.array2d[int],
     poses: wp.array[wp.mat33],
     materials: wp.array2d[float],
     volume_weights: wp.array[float],
-    masses: wp.array[float],
+    mass_units: wp.array[wp.int64],
 ):
     fragment = wp.tid()
     if fragment >= count:
@@ -47,18 +58,29 @@ def _fragment_material(
     for corner in range(4):
         node = nodes[fragment, corner]
         indices[fragment, corner] = node
-        wp.atomic_add(masses, node, density * mass_integrals[fragment][corner])
+        # The single-precision share [kg] as before, in whole units. A share that is not finite adds nothing,
+        # and a positive share adds at least one unit, so that a node with material keeps a positive mass.
+        share = wp.float64(density * mass_integrals[fragment][corner])
+        if wp.isfinite(share) and share != wp.float64(0.0):
+            units = wp.int64(wp.round(wp.clamp(share * units_per_kg, -largest_units, largest_units)))
+            if share > wp.float64(0.0) and units == wp.int64(0):
+                units = wp.int64(1)
+            wp.atomic_add(mass_units, node, units)
 
 
 @wp.kernel(enable_backward=False)
 def _active_mass(
+    mass_units: wp.array[wp.int64],
+    kg_per_unit: wp.float64,
     physical_mass: wp.array[float],
     masses: wp.array[float],
     inverse_masses: wp.array[float],
     flags: wp.array[int],
 ):
     node = wp.tid()
-    mass = physical_mass[node]
+    # The one rounding of the sum [kg] to single precision.
+    mass = wp.float32(wp.float64(mass_units[node]) * kg_per_unit)
+    physical_mass[node] = mass
     if mass > 0.0:
         masses[node] = mass
         inverse_masses[node] = 1.0 / mass
@@ -78,7 +100,15 @@ class CutModel:
     fragment. Its strain is constant, so its elastic integral is the parent
     tetrahedron's integral multiplied by the retained volume fraction. Nodal
     masses integrate the basis over the actual fragment; uniform quarter-mass
-    assignment would incorrectly move its center of mass.
+    assignment would incorrectly move its center of mass. The mass of a node
+    is the sum of the single-precision shares ``density * integral`` of its
+    fragments, added exactly as integers of a unit that is a power of two
+    [kg] and rounded to single precision once: it does not depend on the
+    order of the fragments or of the threads and repeats bit for bit. One
+    unit is at most ``2^-51`` of the largest share that a fragment can give,
+    density times the largest rest volume, and ``2^-(59 - b)`` of it for a
+    capacity of more than ``2^(b - 1)`` tetrahedra where that is larger. A
+    positive share below half a unit counts as one unit.
 
     Geometry and basis arrays remain device resident. ``build(capacity=...)``
     reserves a fixed tetrahedron capacity; ``update`` and ``copy_into`` preserve
@@ -123,6 +153,10 @@ class CutModel:
         if np.any(np.linalg.det(rest_edges) <= 0):
             raise ValueError("Original tetrahedra must have positive volume")
         self.base_model, self.device = base_model, base_model.device
+        # Bound [kg] of the share of a fragment in the mass of a node: a shape function integrates to no more
+        # than the volume of its tetrahedron. The integer sums of the node masses are scratch of one update.
+        self._largest_share = float(density) * float(np.linalg.det(rest_edges).max()) / 6.0
+        self._mass_units = wp.zeros(base_model.particle_count, dtype=wp.int64, device=self.device)
         self.original_elements = wp.array(elements, dtype=int, device=self.device)
         self.original_poses = wp.array(np.linalg.inv(rest_edges), dtype=wp.mat33, device=self.device)
         self.density = float(density)
@@ -185,6 +219,8 @@ class CutModel:
         model.particle_mass = wp.empty_like(model.cut_physical_mass)
         model.particle_inv_mass = wp.empty_like(model.cut_physical_mass)
         model.particle_flags = wp.empty(model.particle_count, dtype=int, device=self.device)
+        model.cut_topology_revision = 0
+        model.cut_topology_revision_device = wp.zeros(1, dtype=int, device=self.device)
         self.update(model, parents, fragment_nodes, fractions, mass_integrals, count)
         state = model.state()
         wp.copy(state.particle_q, q)
@@ -201,7 +237,12 @@ class CutModel:
         """
         self._validate_fragments(parents, fragment_nodes, fractions, mass_integrals, count, model.tet_count)
         self._validate_model(model)
-        model.cut_physical_mass.zero_()
+        # A share is at most 2^bits units, up to the rounding of the single-precision product, and is bounded
+        # at twice that. A node has no more shares than the model has tetrahedra, fewer than 2^bit_length of
+        # them: its sum stays below 2^62. The unit is the power of two [kg] that puts the largest share there.
+        bits = min(_MASS_UNIT_BITS, 60 - int(model.tet_count).bit_length())
+        units_per_kg = 2.0 ** (bits - math.frexp(self._largest_share)[1])
+        self._mass_units.zero_()
         wp.launch(
             _fragment_material,
             dim=model.tet_count,
@@ -215,21 +256,38 @@ class CutModel:
                 self.original_poses,
                 self.density,
                 self.material,
+                wp.float64(units_per_kg),
+                wp.float64(2.0 ** (bits + 1)),
                 model.tet_indices,
                 model.tet_poses,
                 model.tet_materials,
                 model.cut_volume_fractions,
-                model.cut_physical_mass,
+                self._mass_units,
             ],
             device=self.device,
         )
         wp.launch(
             _active_mass,
             dim=model.particle_count,
-            inputs=[model.cut_physical_mass, model.particle_mass, model.particle_inv_mass, model.particle_flags],
+            inputs=[
+                self._mass_units,
+                wp.float64(1.0 / units_per_kg),
+                model.cut_physical_mass,
+                model.particle_mass,
+                model.particle_inv_mass,
+                model.particle_flags,
+            ],
             device=self.device,
         )
         model.cut_fragment_count = count
+        self._advance_revision(model)
+
+    @staticmethod
+    def _advance_revision(model):
+        # Revisions belong to the destination, including rollback publication.
+        # Captured solves retain the old expected value and reject it.
+        model.cut_topology_revision += 1
+        model.cut_topology_revision_device.fill_(model.cut_topology_revision)
 
     @staticmethod
     def _array_names():
@@ -271,3 +329,4 @@ class CutModel:
         for name in self._array_names():
             wp.copy(getattr(destination, name), getattr(source, name))
         destination.cut_fragment_count = source.cut_fragment_count
+        self._advance_revision(destination)

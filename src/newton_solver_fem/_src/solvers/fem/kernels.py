@@ -18,7 +18,7 @@
 This module is the GPU half of :class:`SolverFEM`. Every kernel falls
 into one of the following physical roles:
 
-* **Time integration** — apply the solved ``Δv`` to ``(x, v)``.
+* **Time integration** — apply the solved displacement correction ``d = h Δv``.
 * **System-matrix assembly** — write per-element 3×3 blocks into the
   triplet arrays consumed by Warp's ``bsr_set_from_triplets``. The
   resulting ``A`` is a positive-semidefinite approximation to the implicit system.
@@ -28,13 +28,13 @@ into one of the following physical roles:
 Mathematical conventions
 ========================
 
-Linearly implicit step. With ``Δv = v_{n+1} − v_n``,
+Linearly implicit step. With ``d = h (v_{n+1} − v_n)``,
 
-    A · Δv = h · f_n − h² · K · v_n
+    A · d = h · b,  b = h · f_n − h² · K · v_n
     A = M + h² · K + h · C_s              (approximate PSD stiffness + spring damping)
 
-The position update is ``x_{n+1} = x_n + h · (v_n + Δv)``
-(``update_state`` kernel below).
+The position update is ``x_{n+1} = x_n + h · v_n + d`` and
+``v_{n+1} = v_n + d/h`` (``update_state_displacement`` below).
 
 Per-element BSR triplet layout
 ==============================
@@ -126,6 +126,30 @@ def update_state(
     vel = velocities_in[tid] + dv[tid]
     positions_out[tid] = positions_in[tid] + vel * dt
     velocities_out[tid] = vel
+
+
+@wp.kernel
+def scale_vectors(source: wp.array[wp.vec3], scale: float, target: wp.array[wp.vec3]):
+    """Scale into distinct storage; the linear map also supports taped stepping."""
+    node = wp.tid()
+    target[node] = scale * source[node]
+
+
+@wp.kernel
+def update_state_displacement(
+    displacement: wp.array[wp.vec3],
+    dt: wp.float32,
+    positions_in: wp.array[wp.vec3],
+    velocities_in: wp.array[wp.vec3],
+    positions_out: wp.array[wp.vec3],
+    velocities_out: wp.array[wp.vec3],
+):
+    """Apply the correction to ``x + h v``; it is not the total displacement."""
+    node = wp.tid()
+    correction = displacement[node]
+    velocity = velocities_in[node]
+    positions_out[node] = positions_in[node] + (dt * velocity + correction)
+    velocities_out[node] = velocity + correction / dt
 
 
 # =====================================================================
@@ -646,6 +670,8 @@ def build_system_matrix_tet_kernel(
     cols: wp.array[wp.int32],
     values: wp.array[wp.mat33f],
     dirty: wp.array[wp.int32],
+    slots: wp.array[wp.int32],
+    matrix: wp.array[wp.mat33f],
 ):
     """Per-tet Hessian: 4×4 = 16 nodal blocks of ``+h² · ∂²ψ/∂x_a∂x_b``.
 
@@ -675,6 +701,9 @@ def build_system_matrix_tet_kernel(
     ``dirty[tid] == 0`` means the deformation gradient has not changed
     enough since the last frame; the kernel returns early, leaving the
     stale (but correct) triplet values in place.
+
+    With a nonempty matrix, also accumulate blocks at the prepared slots.
+    This fuses element evaluation and numerical assembly without changing the tangent.
     """
     tid = wp.tid()
     if dirty[tid] == 0:
@@ -837,6 +866,10 @@ def build_system_matrix_tet_kernel(
             blk = block_offset + tid * 16 + a * 4 + b
             rows[blk] = row_a
             cols[blk] = col_b
+            if matrix.shape[0] > 0:
+                slot = slots[blk]
+                if slot >= 0:
+                    wp.atomic_add(matrix, slot, K_ab)
             values[blk] = wp.mat33f(
                 K_ab[0, 0],
                 K_ab[0, 1],
@@ -1812,6 +1845,39 @@ def normalize_linear_rhs(
 def restore_linear_increment(maximum: wp.array[float], increment: wp.array[wp.vec3]):
     node = wp.tid()
     increment[node] /= _linear_rhs_scale(maximum[0])
+
+
+@wp.kernel
+def normalize_displacement_rhs(
+    rhs: wp.array[wp.vec3],
+    maximum: wp.array[float],
+    dt: float,
+    velocity_guess: wp.array[wp.vec3],
+    normalized: wp.array[wp.vec3],
+    displacement: wp.array[wp.vec3],
+):
+    """Prepare ``A d = h b`` while honoring the public velocity warm start."""
+    node = wp.tid()
+    scale = _linear_rhs_scale(dt * maximum[0])
+    normalized[node] = (scale * dt) * rhs[node]
+    if maximum[0] == 0.0:
+        displacement[node] = wp.vec3(0.0)
+    else:
+        displacement[node] = (scale * dt) * velocity_guess[node]
+
+
+@wp.kernel
+def restore_displacement_increment(
+    maximum: wp.array[float],
+    dt: float,
+    displacement: wp.array[wp.vec3],
+    velocity_increment: wp.array[wp.vec3],
+):
+    """Restore physical metres and the compatible velocity increment [m/s]."""
+    node = wp.tid()
+    correction = displacement[node] / _linear_rhs_scale(dt * maximum[0])
+    displacement[node] = correction
+    velocity_increment[node] = correction / dt
 
 
 @wp.func

@@ -29,7 +29,8 @@ The entire solver reduces to three ideas:
    approximate positive-semidefinite tangent stiffness.
 
 2. **Implicit time step.** Advancing the state is one linear solve of an SPD
-   system ``A Δv = h f − h² K v``. ``A`` is mass plus a positive semidefinite
+   system ``A d = h b``, where ``d = h Δv`` and ``b = h f − h² K v``.
+   ``A`` is mass plus a positive semidefinite
    stiffness approximation and assembled spring damping. This is one
    linearization, not a converged nonlinear Backward-Euler solve.
 
@@ -41,8 +42,9 @@ Mathematical overview
 
 Each substep performs one Newton iteration of Backward Euler::
 
-    A · Δv = h · f_n − h² · H_pot · v_n
+    A · d = h · b,  b = h · f_n − h² · H_pot · v_n
     A = M + h² · H_pot + h · C        (PSD)
+    x_next = x + h · v + d,  v_next = v + d / h
 
 ``M`` is the lumped mass matrix, ``H_pot`` the elastic stiffness approximation,
 and ``C`` the assembled spring damping matrix. Material and mass-proportional
@@ -61,6 +63,7 @@ where P, S, R, T, H = particle/spring/tri/tet/hex counts.
 """
 
 import math
+from collections import OrderedDict
 
 import numpy as np
 import warp as wp
@@ -95,12 +98,13 @@ from .kernels import (
     eval_triangles,
     invert_block_diagonal_kernel,
     maximum_rhs_component,
-    normalize_linear_rhs,
-    restore_linear_increment,
-    update_state,
+    normalize_displacement_rhs,
+    restore_displacement_increment,
+    update_state_displacement,
 )
+from .packed_bsr import packed_aslinearoperator
 from .soft_surface_contacts import SoftBodySurfaceContacts
-from .sparse_update import accumulate_triplet_blocks, map_triplet_blocks
+from .sparse_update import accumulate_triplet_blocks, clear_stored_blocks, map_triplet_blocks
 
 PARTICLE_FLAG_ACTIVE = int(ParticleFlags.ACTIVE)
 
@@ -272,6 +276,11 @@ class SolverFEM(SolverBase):
         self.solver_type = solver_type
         self.linear_solver_maxiter = linear_solver_maxiter
         self.linear_solver_use_cuda_graph = bool(linear_solver_use_cuda_graph)
+        self.linear_solver_chebyshev_degree = 0
+        self.linear_solver_chebyshev_ratio = 256.0
+        self.linear_solver_compact = True
+        self._chebyshev_instances = {}
+        self._fsai = None
         # 0 = graph-capturable, with device-side early exit when conditional
         # graphs are enabled and supported; otherwise runs the full budget.
         # >0 = host-side residual checks, which are not graph-capturable.
@@ -326,7 +335,8 @@ class SolverFEM(SolverBase):
             device=model.device,
             nnz_capacity=num_blocks,
         )
-        # Build the system matrix once at construction; it is never rebuilt.
+        self.A_bsr.values.zero_()
+        # Build the initial system matrix.
         self._build_constant_matrix(model, dt)
         bsr_set_from_triplets(
             dest=self.A_bsr,
@@ -340,7 +350,9 @@ class SolverFEM(SolverBase):
         self._fixed_particles = FixedParticles(model, self.A_bsr, fixed_indices) if fixed_indices.size else None
         self.M_bsr = self._build_preconditioner()
         self.dv = wp.zeros(model.particle_count, dtype=wp.vec3, device=model.device)
+        self.dx = wp.zeros_like(self.dv)
         self._normalized_rhs = wp.empty_like(self.dv)
+        self._normalized_increment = self.dx
         self._rhs_maximum = wp.zeros(1, dtype=float, device=model.device)
         # Scratch reused across steps so nothing allocates inside a captured graph.
         self._force_bufs: dict[str, wp.array] = {}
@@ -360,6 +372,8 @@ class SolverFEM(SolverBase):
         self._gravity_arr: wp.array | None = None
         self._lin_solver = None
         self._lin_solver_key = None
+        self._linear_workspace_storage = None
+        self._linear_workspaces = OrderedDict()
         self._component_scaling = None
         self._tangent_triplet_slots = None
         self._topology_storage = self._topology_signature()
@@ -437,6 +451,7 @@ class SolverFEM(SolverBase):
         """Clear reusable numerical workspaces after the caller resets state."""
         super().reset(state, world_mask, flags)
         self.dv.zero_()
+        self.dx.zero_()
         self._normalized_rhs.zero_()
         self._rhs_maximum.zero_()
         for force in self._force_bufs.values():
@@ -477,8 +492,18 @@ class SolverFEM(SolverBase):
 
     @property
     def velocity_increment(self):
-        """Persistent solved velocity increment, also used for capture snapshots."""
+        """Solved ``d / h`` [m/s]; writable warm start and capture snapshot."""
         return self.dv
+
+    @property
+    def displacement_increment(self):
+        """Solved correction ``d`` [m] to ``x + h v``, a borrowed read-only view.
+
+        This is not the total displacement ``x_next - x``. Set numerical warm
+        starts through :attr:`velocity_increment`; each solve converts them
+        using its timestep. Storage is reused by subsequent solves/captures.
+        """
+        return self.dx
 
     def prepare_step(self, state_in, control, contacts, dt, *, external_forces=None):
         """Prepare reusable affine mechanics without integrating physical state.
@@ -588,7 +613,7 @@ class SolverFEM(SolverBase):
                 device=model.device,
             )
 
-    def _write_element_blocks(self, particle_q: wp.array[wp.vec3], dt: float) -> None:
+    def _write_element_blocks(self, particle_q: wp.array[wp.vec3], dt: float, *, matrix=None) -> None:
         model = self.model
         if model.tet_count > 0:
             wp.launch(
@@ -607,6 +632,8 @@ class SolverFEM(SolverBase):
                     self.bsr_cols,
                     self.bsr_values,
                     self._tet_all_dirty,
+                    self._tangent_triplet_slots if matrix is not None else None,
+                    matrix,
                 ],
                 device=model.device,
             )
@@ -685,6 +712,8 @@ class SolverFEM(SolverBase):
         # while a CUDA graph is active; other types reallocate M_bsr.
         if update_preconditioner or self.preconditioner_type == "block_diag":
             self._refresh_preconditioner()
+        else:
+            self._project_tangent()
 
     def _rebuild_tet_blocks(self, *args, **kwargs) -> None:
         """Deprecated alias for :meth:`_rebuild_element_blocks`."""
@@ -819,6 +848,7 @@ class SolverFEM(SolverBase):
             # A guess for another h can dwarf the new RHS and lose its initial
             # residual to cancellation. This is Krylov workspace, not velocity.
             self.dv.zero_()
+            self.dx.zero_()
             self._build_constant_matrix(model, dt, particle_q=particle_q)
         if self._tangent_triplet_slots is None:
             if capturing:
@@ -844,13 +874,21 @@ class SolverFEM(SolverBase):
             self._lin_solver_key = None
             self.dt = dt
             return
+        wp.launch(
+            clear_stored_blocks,
+            dim=self.A_bsr.values.shape[0],
+            inputs=[self.A_bsr.offsets, self.A_bsr.nrow, self.A_bsr.values],
+            device=model.device,
+        )
+        # A timestep change already wrote every triplet above. Otherwise Tet4
+        # evaluation assembles its blocks directly, avoiding a second read pass.
+        tet_blocks = 0 if changed_dt else 16 * model.tet_count
         if not changed_dt:
-            self._write_element_blocks(particle_q, dt)
-        self.A_bsr.values.zero_()
+            self._write_element_blocks(particle_q, dt, matrix=self.A_bsr.values)
         wp.launch(
             accumulate_triplet_blocks,
-            dim=self.bsr_rows.size,
-            inputs=[self._tangent_triplet_slots, self.bsr_values, self.A_bsr.values],
+            dim=self.bsr_rows.size - tet_blocks,
+            inputs=[self._tet_bsr_offset, tet_blocks, self._tangent_triplet_slots, self.bsr_values, self.A_bsr.values],
             device=model.device,
         )
         self._refresh_preconditioner()
@@ -919,6 +957,7 @@ class SolverFEM(SolverBase):
             self._streaming.update(particle_q, dt, sources=element_sources)
             self._refresh_preconditioner()
             self.dv.zero_()
+            self.dx.zero_()
             return
         self._build_constant_matrix(model, dt, particle_q=particle_q)
         bsr_set_from_triplets(
@@ -936,8 +975,11 @@ class SolverFEM(SolverBase):
             inputs=[self.bsr_rows, self.bsr_cols, self.A_bsr.offsets, self.A_bsr.columns, self._tangent_triplet_slots],
             device=model.device,
         )
+        if self._fixed_particles is not None:
+            self._fixed_particles._projected_key = None
         self._refresh_preconditioner()
         self.dv.zero_()
+        self.dx.zero_()
 
     def step(
         self,
@@ -953,7 +995,9 @@ class SolverFEM(SolverBase):
         """Advance one linearly implicit substep.
 
         The fast path evaluates forces into ``state_in.particle_f = h · Σf``, then
-        solves ``A · Δv = particle_f − h² K v``. The system matrix ``A`` is constant
+        solves ``A · d = h (particle_f − h² K v)`` for ``d = h Δv``.
+        Positions advance by ``h v + d`` and velocities by ``d / h``.
+        The system matrix ``A`` is constant
         (built once at construction from rest-pose element Hessians); call
         :meth:`refresh_tangent` before ``step()`` if you need the
         tangent refreshed from the current deformed configuration.
@@ -973,6 +1017,8 @@ class SolverFEM(SolverBase):
                 Persistent input storage is supported by CUDA graph capture.
         """
         self.validate_observables(observables, contacts)
+        if not math.isfinite(dt) or dt <= 0.0:
+            raise ValueError("dt must be finite and positive")
         model = self.model
         if external_forces is not None and (
             external_forces.shape != state_in.particle_f.shape
@@ -1102,6 +1148,8 @@ class SolverFEM(SolverBase):
                     self.bsr_cols,
                     self.bsr_values,
                     self._tet_all_dirty,
+                    None,
+                    None,
                 ],
                 device=model.device,
             )
@@ -1182,6 +1230,8 @@ class SolverFEM(SolverBase):
         """
         if self.preconditioner_type != "block_diag":
             self.M_bsr = preconditioner(self.A_bsr, ptype=self.preconditioner_type)
+            self._lin_solver = None
+            self._project_tangent()
             return
 
         if self._streaming is not None:
@@ -1200,6 +1250,186 @@ class SolverFEM(SolverBase):
             device=self.model.device,
         )
 
+        self._project_tangent()
+        if self._fixed_particles is not None:
+            self._fixed_particles.gather_diagonal(self._pc_inv_diag)
+        self._refresh_chebyshev()
+
+    def _prepare_free_operator(self) -> bool:
+        """Make the operator of the free nodes follow the structure and storage of the matrix.
+
+        A host comparison while they are unchanged; a rebuild, outside capture, drops the
+        Krylov workspace that was bound to the operator before.
+
+        Returns:
+            True if the operator was rebuilt, which also projects the matrix values into it.
+        """
+        rebuilt = self._fixed_particles.prepare(self.A_bsr)
+        if rebuilt:
+            self._lin_solver = None
+            self._lin_solver_key = None
+            # Before any capture: the captured hold updates and projections then rebuild it.
+            self._fsai = self._make_fsai()
+        return rebuilt
+
+    def _project_tangent(self) -> None:
+        """Give the operator of the free nodes the matrix values just written.
+
+        Issued by whatever writes them, in the same body: a captured tangent refresh
+        projects in every replay, and no step does.
+        """
+        if self._fixed_particles is not None and not self._prepare_free_operator():
+            self._fixed_particles.project(self.A_bsr)
+            if self._fsai is not None:
+                self._fsai.build()
+
+    def _fused_compact(self, operator):
+        """Whether ``operator`` is the packed compact operator of a CUDA solve without gradients."""
+        fixed = self._fixed_particles
+        return (
+            fixed is not None
+            and fixed.compact_matrix is not None
+            and operator is fixed.compact_operator
+            and getattr(operator, "_packed_bsr_group_size", None) == 16
+            and self.model.device.is_cuda
+            and not self.differentiable
+            and not getattr(self.model, "requires_grad", False)
+            and differentiation.active_tape() is None
+        )
+
+    def _make_fsai(self):
+        """The block FSAI of a new compact matrix, built from its values; ``None`` off the fused compact solve."""
+        fixed = self._fixed_particles
+        if self.linear_solver_chebyshev_degree < 2 or not self._fused_compact(fixed.compact_operator):
+            return None
+        from .fsai import BlockFSAI  # noqa: PLC0415
+
+        try:
+            return BlockFSAI(fixed.compact_matrix, fixed.compact_half, fixed.free_world, fixed.solving)
+        except ValueError:
+            # A lower pattern wider than the largest FSAI tile keeps the Chebyshev preconditioner.
+            return None
+
+    def _chebyshev_preconditioner(self, operator, inverse_diagonal):
+        """Create or reuse a Chebyshev acceleration of the block-Jacobi inverse."""
+        from .chebyshev import ChebyshevJacobi  # noqa: PLC0415
+
+        operator = aslinearoperator(operator)
+        key = (
+            id(operator),
+            inverse_diagonal.ptr,
+            int(self.linear_solver_chebyshev_degree),
+            float(self.linear_solver_chebyshev_ratio),
+        )
+        instance = self._chebyshev_instances.get(key)
+        if instance is None:
+            if len(self._chebyshev_instances) >= 4:
+                self._chebyshev_instances.clear()
+            factory = ChebyshevJacobi
+            options = {}
+            fixed = self._fixed_particles
+            if self._fused_compact(operator) and inverse_diagonal is fixed.compact_diagonal:
+                from .fused_chebyshev import FusedPackedChebyshev  # noqa: PLC0415
+
+                factory = FusedPackedChebyshev
+                options = {
+                    "half": fixed.compact_half,
+                    "compact": True,
+                    "bound_source": (self.A_bsr, fixed.mask, self._pc_inv_diag),
+                    "row_world": fixed.free_world,
+                    "solving": fixed.solving,
+                }
+            instance = factory(
+                operator,
+                inverse_diagonal,
+                degree=int(self.linear_solver_chebyshev_degree),
+                ratio=float(self.linear_solver_chebyshev_ratio),
+                device=self.model.device,
+                **options,
+            )
+            self._chebyshev_instances[key] = instance
+            self._refresh_chebyshev()
+        return instance
+
+    def _refresh_chebyshev(self):
+        # The spectral bound always comes from the assembled matrix and its
+        # full-indexed inverse diagonal: the free-free blocks are identical in
+        # the compact formulation, so one bound serves every instance.
+        fixed = None if self._fixed_particles is None else self._fixed_particles.mask
+        for instance in self._chebyshev_instances.values():
+            instance.refresh(self.A_bsr, fixed=fixed, bound_diagonal=self._pc_inv_diag)
+
+    def _compact_jacobi(self, fixed):
+        operator = getattr(fixed, "compact_preconditioner", None)
+        if operator is None or operator.shape[0] != fixed.free.size:
+            count = fixed.free.size
+            diagonal = fixed.compact_diagonal
+
+            def compact_jacobi_mv(x, y, z, alpha, beta):
+                wp.launch(
+                    kernel=block_jacobi_mv_kernel,
+                    dim=count,
+                    inputs=[diagonal, x, y, z, wp.float32(alpha), wp.float32(beta)],
+                    device=self.model.device,
+                )
+
+            operator = LinearOperator((count, count), wp.vec3, self.model.device, compact_jacobi_mv)
+            fixed.compact_preconditioner = operator
+        return operator
+
+    def _linear_workspace_key(self, operator, inverse, settings):
+        """Cache only nondifferentiable CG scratch bound to stable storage.
+
+        Coupling tightens the inner tolerance during a difficult physical
+        interval and restores it afterward. Those levels need distinct Krylov
+        functors, but not a fresh allocation every time a level returns.
+        Tangent values may change in place; replacing their storage or the
+        fixed-particle operator must select a new workspace. During capture,
+        retain the workspace explicitly prepared by the graph's owner.
+        """
+        if (
+            self.model.device.is_capturing
+            or self.differentiable
+            or getattr(self.model, "requires_grad", False)
+            or differentiation.active_tape() is not None
+            or self.solver_type != "cg"
+            or self.linear_solver_check_every != 0
+            or self.preconditioner_type != "block_diag"
+            or self._streaming is not None
+            or self._component_scaling is not None
+        ):
+            return None
+
+        def storage(array):
+            return None if array is None else (array.ptr, array.shape, array.strides, array.dtype)
+
+        matrix, fixed = self.A_bsr, self._fixed_particles
+        arrays = [
+            matrix.offsets,
+            matrix.columns,
+            matrix.values,
+            self._pc_inv_diag,
+            self._normalized_rhs,
+            self._normalized_increment,
+        ]
+        if fixed is not None:
+            for name in ("compact_rhs", "compact_increment", "compact_diagonal"):
+                arrays.append(getattr(fixed, name, None))
+            compact = fixed.compact_matrix
+            if compact is not None:
+                arrays.extend((compact.offsets, compact.columns, compact.values))
+        return (
+            settings,
+            id(operator),
+            id(inverse),
+            None if fixed is None else id(fixed.compact_operator),
+            matrix.nrow,
+            matrix.ncol,
+            matrix.nnz,
+            float(self.linear_solver_chebyshev_ratio),
+            tuple(storage(array) for array in arrays),
+        )
+
     def _linear_solver_settings(self, tolerance=None):
         """Numerical settings shared by normal and captured solve workspaces."""
         use_cuda_graph = (
@@ -1214,19 +1444,68 @@ class SolverFEM(SolverBase):
             self.linear_solver_check_every,
             self.linear_solver_tolerance if tolerance is None else tolerance,
             use_cuda_graph,
+            int(self.linear_solver_chebyshev_degree) if use_cuda_graph else 0,
+            bool(self.linear_solver_compact and use_cuda_graph),
         )
 
     def _make_linear_solver(self, operator, inverse, settings, *, rhs=None, increment=None):
         """Allocate persistent Krylov scratch without running a discarded solve."""
-        kind, maxiter, check_every, tolerance, use_cuda_graph = settings
+        kind, maxiter, check_every, tolerance, use_cuda_graph, chebyshev_degree, compact = settings
+        standard = (
+            kind == "cg"
+            and inverse is self.M_bsr
+            and self.preconditioner_type == "block_diag"
+            and self._pc_inv_diag is not None
+            and self._streaming is None
+        )
+        fixed = self._fixed_particles
+        compact_solve = (
+            compact
+            and standard
+            and rhs is None
+            and increment is None
+            and fixed is not None
+            and getattr(fixed, "compact_operator", None) is not None
+            and operator is fixed.operator
+        )
+        chebyshev = None
+        if compact_solve:
+            fixed.gather_diagonal(self._pc_inv_diag)
+            operator = fixed.compact_operator
+            rhs, increment = fixed.compact_rhs, fixed.compact_increment
+            inverse = self._compact_jacobi(fixed)
+            if chebyshev_degree >= 2:
+                if self._fsai is None and not self.model.device.is_capturing:
+                    # The degree was set after the operator of the free nodes was made. The factor
+                    # is laid out from host copies of the matrix structure, so not inside a capture.
+                    self._fsai = self._make_fsai()
+                fsai = self._fsai if self._fused_compact(operator) else None
+                chebyshev = fsai or self._chebyshev_preconditioner(operator, fixed.compact_diagonal)
+                inverse = chebyshev.preconditioner
+        elif chebyshev_degree >= 2 and standard:
+            # Same matrix, right-hand side and stopping rule; only the SPD
+            # preconditioner improves. See chebyshev.py for the construction.
+            inverse = self._chebyshev_preconditioner(operator, self._pc_inv_diag).preconditioner
+        if (
+            standard
+            and fixed is None
+            and operator is self.A_bsr
+            and self.model.device.is_cuda
+            and not self.differentiable
+            and not getattr(self.model, "requires_grad", False)
+            and differentiation.active_tape() is None
+        ):
+            # Free bodies need the same packed product as constrained solves,
+            # without allocating a second matrix or identity gather/scatter.
+            # The persistent Krylov functor owns this wrapper; its workspace
+            # key already invalidates on replacement of A_bsr's storage.
+            operator = packed_aslinearoperator(self.A_bsr)
         solve = {"cg": cg, "bicgstab": bicgstab, "gmres": gmres, "cr": cr}.get(kind)
         if solve is None:
             raise ValueError(f"Invalid solver type: {kind}")
         if self.model.device.is_cpu and kind == "cg":
             operator = aslinearoperator(operator)
             if operator.batch_offsets is None:
-                # Warp's unbatched CPU tiled dot repeats each tile per lane.
-                # One scalar-DOF batch selects its direct CPU reduction.
                 scalar_count = 3 * self.model.particle_count
                 operator = LinearOperator(
                     operator.shape,
@@ -1236,20 +1515,28 @@ class SolverFEM(SolverBase):
                     batch_offsets=wp.array([0, scalar_count], dtype=int, device=self.model.device),
                     max_batch_length=scalar_count,
                 )
-        return solve(
+        functor = solve(
             operator,
             self._normalized_rhs if rhs is None else rhs,
-            self.dv if increment is None else increment,
+            self._normalized_increment if increment is None else increment,
             tol=tolerance,
-            # Warp otherwise defaults atol to tol. A 0.01 N*s absolute
-            # threshold suppresses gravity for small physical masses.
+            # Warp otherwise defaults atol to tol. An absolute threshold
+            # suppresses gravity for small physical masses and timesteps.
             atol=0.0,
             maxiter=maxiter,
             M=inverse,
             check_every=check_every,
-            use_cuda_graph=use_cuda_graph,
+            # Warp 1.20 names this use_graph; True would also capture on the CPU, so it stays a bool that
+            # _linear_solver_settings only sets for CUDA devices with conditional graphs.
+            use_graph=use_cuda_graph,
             run=False,
         )
+        # Callers pass M explicitly on every call; record the preconditioner
+        # this workspace was built around so they apply the same one.
+        functor.bound_preconditioner = inverse
+        functor.compact_solve = compact_solve
+        functor.bound_rhs = self._normalized_rhs if rhs is None else rhs
+        return functor
 
     def implicit_integration(
         self,
@@ -1258,9 +1545,11 @@ class SolverFEM(SolverBase):
         state_out: State,
         dt: float,
     ) -> None:
-        """Solve ``A · Δv = h*f - h²*K*v`` and integrate ``v``, ``x``.
+        """Solve ``A · d = h b``, ``b = h*f - h²*K*v``, then apply ``d``.
 
         ``state_in.particle_f`` must already be pre-multiplied by ``dt``.
+        It retains impulse units after the predictor; only the solve workspace
+        is multiplied by another ``h``. ``d`` corrects the predictor ``x + h v``.
         The predictor uses the assembled tet/hex and spring stiffness. The
         legacy triangle-only diagonal approximation has no off-diagonal
         elastic predictor and retains its existing integration behavior.
@@ -1293,9 +1582,7 @@ class SolverFEM(SolverBase):
         inverse = self.M_bsr
         if self._fixed_particles is not None:
             self._fixed_particles.project_rhs(rhs)
-            if self._fixed_particles.prepare(self.A_bsr):
-                self._lin_solver = None
-                self._lin_solver_key = None
+            self._prepare_free_operator()
             operator = self._fixed_particles.operator
         if self._component_scaling is not None:
             matrix = self.A_bsr if self._streaming is None else self._streaming.compact_matrix
@@ -1311,22 +1598,47 @@ class SolverFEM(SolverBase):
             device=model.device,
         )
         wp.launch(
-            normalize_linear_rhs,
+            normalize_displacement_rhs,
             dim=model.particle_count,
-            inputs=[rhs, self._rhs_maximum, self._normalized_rhs, self.dv],
+            inputs=[rhs, self._rhs_maximum, dt, self.dv, self._normalized_rhs, self.dx],
             device=model.device,
         )
+        if self._fixed_particles is not None:
+            # Compact scatter writes free nodes only. A caller-provided guess
+            # must not leave a correction on stationary nodes in either view.
+            self._fixed_particles.project_rhs(self.dx)
         # Persistent functor: the one-shot solver functions allocate their scratch
         # buffers on every call, which is not safe inside a captured CUDA graph.
         key = self._linear_solver_settings()
-        if self._lin_solver is None or self._lin_solver_key != key:
-            self._lin_solver = self._make_linear_solver(operator, inverse, key)
-            self._lin_solver_key = key
-        result = self._lin_solver(b=self._normalized_rhs, M=inverse)
+        workspace_key = self._linear_workspace_key(operator, inverse, key)
+        if self._lin_solver is None:
+            self._linear_workspaces.clear()
+        if (
+            self._lin_solver is None
+            or self._lin_solver_key != key
+            or (workspace_key is not None and workspace_key != self._linear_workspace_storage)
+        ):
+            workspace = None if workspace_key is None else self._linear_workspaces.get(workspace_key)
+            if workspace is None:
+                workspace = self._make_linear_solver(operator, inverse, key)
+                if workspace_key is not None:
+                    self._linear_workspaces[workspace_key] = workspace
+                    while len(self._linear_workspaces) > 8:
+                        self._linear_workspaces.popitem(last=False)
+            elif workspace_key is not None:
+                self._linear_workspaces.move_to_end(workspace_key)
+            self._lin_solver, self._lin_solver_key = workspace, key
+            self._linear_workspace_storage = workspace_key
+        compact = self._lin_solver.compact_solve
+        if compact:
+            self._fixed_particles.gather_solve_operands(self._normalized_rhs, self.dx)
+        result = self._lin_solver(b=self._lin_solver.bound_rhs, M=self._lin_solver.bound_preconditioner)
+        if compact:
+            self._fixed_particles.scatter_increment(self.dx)
         wp.launch(
-            restore_linear_increment,
+            restore_displacement_increment,
             dim=model.particle_count,
-            inputs=[self._rhs_maximum, self.dv],
+            inputs=[self._rhs_maximum, dt, self.dx, self.dv],
             device=model.device,
         )
 
@@ -1335,10 +1647,10 @@ class SolverFEM(SolverBase):
             self.last_cg_iters = int(result[0])
 
         wp.launch(
-            kernel=update_state,
+            kernel=update_state_displacement,
             dim=model.particle_count,
             inputs=[
-                self.dv,
+                self.dx,
                 dt,
                 state_in.particle_q,
                 state_in.particle_qd,

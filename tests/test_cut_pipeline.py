@@ -56,6 +56,15 @@ def _example(device=None):
             viewer.close()
 
 
+def _kept(array):
+    """A host copy of a Warp array that later edits and steps do not change.
+
+    On the CPU ``numpy()`` is a view of the array: a value kept as a view follows every later change, and an
+    assertion that compares it with the array compares the array with itself.
+    """
+    return array.numpy().copy()
+
+
 def _blade(ymax=0.2):
     polygon = np.asarray(((0.003, -0.2, 0.8), (0.003, ymax, 0.8), (0.003, ymax, 1.3), (0.003, -0.2, 1.3)))
     return polygon[np.asarray(((0, 1, 2), (0, 2, 3)))]
@@ -140,13 +149,11 @@ class TestCutPipeline(unittest.TestCase):
             objects, pointers = _persistent_objects(example), _persistent_pointers(example)
             geometry = example.cutter.geometry
             geometry_arrays = {
-                name: getattr(geometry, name).numpy()
+                name: _kept(getattr(geometry, name))
                 for name in ("parent", "nodeindices", "vertices", "faces", "vertex_count", "face_count", "count")
             }
-            model_arrays = {
-                name: getattr(example.model, name).numpy() for name in example._model_factory._array_names()
-            }
-            q, qd = example.state_0.particle_q.numpy(), example.state_0.particle_qd.numpy()
+            model_arrays = {name: _kept(getattr(example.model, name)) for name in example._model_factory._array_names()}
+            q, qd = _kept(example.state_0.particle_q), _kept(example.state_0.particle_qd)
             volume = example.solver.compute_volume(example.state_0)
             surface, surface_count = _surface_faces(example), int(example.surface.count.numpy()[0])
             fragment_count, revision = example.fragment_count, example.cut_revision
@@ -185,10 +192,10 @@ class TestCutPipeline(unittest.TestCase):
     def test_finite_incisions_preserve_mass_state_and_reset(self):
         with _example() as example:
             self.assertIsInstance(example.solver, SolverLinearFEM)
-            original_q = example.state_0.particle_q.numpy()
+            original_q = _kept(example.state_0.particle_q)
             velocity = original_q * (0.2, 0.1, -0.3) + (1.0, 0.5, -0.1)
             example.state_0.particle_qd.assign(velocity)
-            old_mass = example.model.cut_physical_mass.numpy()
+            old_mass = _kept(example.model.cut_physical_mass)
             old_volume = example.solver.compute_volume(example.state_0)
             self.assertAlmostEqual(old_volume, 0.001, places=8)
             self.assertAlmostEqual(example.solver.get_initial_volume(), old_volume, places=8)
@@ -233,7 +240,7 @@ class TestCutPipeline(unittest.TestCase):
 
     def test_rejected_patch_keeps_live_state_and_topology(self):
         with _example() as example:
-            before = example.state_0.particle_q.numpy()
+            before = _kept(example.state_0.particle_q)
             model, geometry = example.model, example.cutter.geometry
             self.assertFalse(example.cut(np.zeros((2, 3, 3))))
             self.assertTrue(example.cut_error)

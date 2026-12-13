@@ -152,6 +152,7 @@ def _select(
     tolerance: wp.float64,
     work: wp.array[int],
     count: wp.array[int],
+    changed: wp.array[int],
 ):
     fragment = wp.tid()
     if fragment >= source.count[0] or source.error[0] != 0:
@@ -174,6 +175,8 @@ def _select(
     for axis in range(3):
         if upper[axis] <= tool_lower[axis] or lower[axis] >= tool_upper[axis]:
             separated = True
+    # Whether every vertex lies inside every plane of the tool by more than the margin of the test below.
+    inside = bool(True)
     if not separated:
         for plane_index in range(plane_count[0]):
             direction = planes[plane_index]
@@ -184,19 +187,28 @@ def _select(
                 point = wp.vec3d(positions[source.nodeindices[fragment, corner]])
                 plane[corner] = wp.dot(point - center[0], normal) - radius[0] * direction[3]
                 position_scale = wp.max(position_scale, wp.dot(wp.abs(point), wp.abs(normal)))
-            minimum = wp.float64(1.0e30)
+            minimum, maximum = wp.float64(1.0e30), wp.float64(-1.0e30)
             for vertex in range(source.vertex_count[fragment]):
-                minimum = wp.min(minimum, wp.dot(source.vertices[fragment, vertex], plane))
+                value = wp.dot(source.vertices[fragment, vertex], plane)
+                minimum, maximum = wp.min(minimum, value), wp.max(maximum, value)
             # Current mechanical positions are float32. Recutting a sidewall
             # separated only by their rounding error creates near-coincident
             # cap planes and unresolvable slivers. Reject that grazing case
             # before topology work; actual clipping retains double precision.
             coordinate_error = wp.float64(2.384185791015625e-7) * position_scale
-            if minimum >= -wp.max(tolerance, coordinate_error):
+            margin = wp.max(tolerance, coordinate_error)
+            if minimum >= -margin:
                 separated = True
                 break
+            if maximum >= -margin:
+                inside = False
     if separated:
         _append(source, fragment, target)
+    elif inside and _volume_device(source, fragment) > wp.float64(1.0e-12):
+        # No plane crosses the fragment: the clipping would keep nothing of it. It is removed whole here and
+        # takes no place on the work list, whose every entry reserves the scratch of fifty clipped copies.
+        # A fragment of 1e-12 m^3 or less takes the list: _validate_subtraction keeps the smallest ones.
+        wp.atomic_max(changed, source.parent[fragment], 1)
     else:
         slot = wp.atomic_add(count, 0, 1)
         if slot >= work.shape[0]:
@@ -362,7 +374,10 @@ def _partition_cap(
     # The complementary coplanar polygons keep neighboring pieces connected.
     face = geometry.face_count[fragment] - 1
     count = geometry.face_size[fragment, face]
-    axis, interface = geometry.face_axis[fragment, face], geometry.face_interface[fragment, face]
+    # One name per statement: a tuple assignment binds each name to the array element itself, and this face
+    # is removed and its slot written again below before the names are read for the last time.
+    axis = geometry.face_axis[fragment, face]
+    interface = geometry.face_interface[fragment, face]
     for index in range(count):
         polygon_a[fragment, index] = geometry.vertices[fragment, geometry.faces[fragment, face, index]]
     geometry.face_count[fragment] = face
@@ -640,6 +655,10 @@ class SphereSubtractor:
             wp.empty((work_capacity * 50, scratch_vertex_capacity), dtype=wp.vec4d, device=self.device)
             for _ in range(3)
         ]
+        # Device memory [bytes] that one entry of the work list reserves: its rows of the arrays above.
+        rows = [self.work, self.ordered_planes, self.removed, self.expected_removed, self.kept, self.discarded]
+        rows += [value for scratch in self.scratch for value in vars(scratch).values() if isinstance(value, wp.array)]
+        self.entry_bytes = sum(array.capacity for array in (*rows, *self.polygons)) // work_capacity
 
     def assign(self, center, radius, end=None):
         """Set the sphere sweep endpoints [m] and positive radius [m]."""
@@ -718,6 +737,7 @@ class SphereSubtractor:
                 tolerance,
                 self.work,
                 self.count,
+                changed,
             ],
         )
         run(

@@ -3,9 +3,10 @@
 """Owned rollout data and checked sparse adjoints of the production cached system.
 
 The matrix is a fixed input to each recorded linearization. This differentiates
-A dv = h f(q,v,a) - h² K v, not a nonlinear equilibrium or truncated Krylov
-iteration. Reassembly within a tape is rejected by the solver. Matrix revisions
-are shared by recorded substeps, while forces and state copies are owned per step.
+A dx = h b, where b = h f(q,v,a) - h² K v and dx = h dv, not a nonlinear
+equilibrium or truncated Krylov iteration. Reassembly within a tape is rejected
+by the solver. Matrix revisions are shared by recorded substeps, while forces
+and state copies are owned per step.
 """
 
 from contextlib import contextmanager
@@ -22,12 +23,13 @@ from .kernels import (
     maximum_rhs_component,
     normalize_linear_rhs,
     restore_linear_increment,
-    update_state,
+    scale_vectors,
+    update_state_displacement,
 )
 
 
 def active_tape():
-    # Warp 1.17 has public Tape.record_func but no active-tape/suspend accessor.
+    # Warp 1.20 has public Tape.record_func but no active-tape/suspend accessor.
     return wp._src.context.runtime.tape
 
 
@@ -134,8 +136,11 @@ def residual_norms(
 
 
 @wp.kernel(enable_backward=False)
-def record_residual(norms: wp.array[wp.float64], kind: int, stats: wp.array[wp.float64]):
-    residual, scale = wp.sqrt(norms[0]), wp.sqrt(norms[1])
+def record_residual(norms: wp.array[wp.float64], physical_scale: float, kind: int, stats: wp.array[wp.float64]):
+    # Keep the absolute convergence budget in the original velocity equation's
+    # units, including its adjoint, after the displacement reparameterization.
+    factor = wp.float64(physical_scale)
+    residual, scale = factor * wp.sqrt(norms[0]), factor * wp.sqrt(norms[1])
     ratio = residual / wp.max(scale, wp.float64(1.0e-30))
     budget = wp.float64(2.0e-5) * scale + wp.float64(1.0e-10)
     violation = residual / budget
@@ -169,7 +174,8 @@ class MatrixSnapshot:
                 maxiter=solver.linear_solver_maxiter,
                 M=self.preconditioner(matrix, solver.preconditioner_type),
                 check_every=0,
-                use_cuda_graph=self.device.is_cuda and wp.is_conditional_graph_supported(),
+                # False on the CPU: True would capture a graph there too (Warp 1.20).
+                use_graph=self.device.is_cuda and wp.is_conditional_graph_supported(),
                 run=False,
             )
             for matrix in (self.matrix, self.transpose)
@@ -196,18 +202,33 @@ class MatrixSnapshot:
 
         return LinearOperator(shape=(self.n, self.n), dtype=wp.vec3, device=self.device, matvec=multiply)
 
-    def solve(self, rhs, output, transpose=False):
+    def solve(self, rhs, output, transpose=False, *, residual_scale=1.0):
         # A checked solve is a function of this RHS, independent of which
         # forward or adjoint solve used the shared workspace previously.
         # In particular, frame checkpoint recomputation must not inherit an
         # adjoint-sized warm start from the preceding reverse frame.
         self.solution.zero_()
         self.maximum.zero_()
-        wp.launch(maximum_rhs_component, self.n, inputs=[rhs, self.maximum], device=self.device)
-        wp.launch(normalize_linear_rhs, self.n, inputs=[rhs, self.maximum, self.rhs, self.solution], device=self.device)
+        # Scalar equation normalization keeps the same Krylov magnitudes and
+        # absolute residual floor as the former velocity solve. Forward dx uses
+        # scale=1/h; its adjoint uses h because dx.grad = dv.grad/h.
+        wp.launch(scale_vectors, self.n, inputs=[rhs, residual_scale], outputs=[self.rhs], device=self.device)
+        wp.launch(maximum_rhs_component, self.n, inputs=[self.rhs, self.maximum], device=self.device)
+        wp.launch(
+            normalize_linear_rhs,
+            self.n,
+            inputs=[self.rhs, self.maximum, self.rhs, self.solution],
+            device=self.device,
+        )
         (self.backward_solver if transpose else self.forward_solver)(b=self.rhs)
         wp.launch(restore_linear_increment, self.n, inputs=[self.maximum, self.solution], device=self.device)
-        wp.copy(output, self.solution)
+        wp.launch(
+            scale_vectors,
+            self.n,
+            inputs=[self.solution, 1.0 / residual_scale],
+            outputs=[output],
+            device=self.device,
+        )
         matrix = self.transpose if transpose else self.matrix
         self.norms.zero_()
         wp.launch(
@@ -216,7 +237,9 @@ class MatrixSnapshot:
             inputs=[matrix.offsets, matrix.columns, matrix.values, output, rhs, self.norms],
             device=self.device,
         )
-        wp.launch(record_residual, 1, inputs=[self.norms, int(transpose), self.stats], device=self.device)
+        wp.launch(
+            record_residual, 1, inputs=[self.norms, residual_scale, int(transpose), self.stats], device=self.device
+        )
 
 
 def _owned(array, *, grad, target=None):
@@ -343,7 +366,9 @@ def step(solver, state_in, state_out, control, contacts, dt, external_forces):
         ]
     finally:
         solver._force_bufs, solver._recording_forces = old_buffers, old_recording
-    force, rhs, dv = [_buffer(solver, key, q, grad) for key in ("force", "rhs", "dv")]
+    force, rhs, displacement_rhs, dx = [
+        _buffer(solver, key, q, grad) for key in ("force", "rhs", "displacement_rhs", "dx")
+    ]
     wp.launch(sum_forces, q.size, inputs=[*forces, external, dt], outputs=[force], device=q.device)
     if solver.model.tet_count or solver.hex_count or solver.model.spring_count:
         wp.launch(
@@ -363,28 +388,35 @@ def step(solver, state_in, state_out, control, contacts, dt, external_forces):
             )
     else:
         wp.launch(copy_vectors, q.size, inputs=[force], outputs=[rhs], device=q.device)
+    wp.launch(scale_vectors, q.size, inputs=[rhs, dt], outputs=[displacement_rhs], device=q.device)
     with without_tape():
-        matrix.solve(rhs, dv)
-        # Keep the public velocity_increment telemetry consistent with both
-        # execution modes; the tape retains its separate owned increment.
-        wp.copy(solver.dv, dv)
-        adjoint = wp.empty_like(dv) if grad else None
+        matrix.solve(displacement_rhs, dx, residual_scale=1.0 / abs(dt))
+        # Public increment telemetry is separate from the tape-owned dx.
+        wp.copy(solver.dx, dx)
+        wp.launch(scale_vectors, q.size, inputs=[dx, 1.0 / dt], outputs=[solver.dv], device=q.device)
+        adjoint = wp.empty_like(dx) if grad else None
     if grad:
 
         def backward():
             if solver._differentiation_revision != matrix.revision:
                 raise RuntimeError("FEM model/matrix changed after recording; rerun the forward tape before backward")
             with without_tape():
-                matrix.solve(dv.grad, adjoint, transpose=True)
-                wp.launch(accumulate_vectors, rhs.size, inputs=[adjoint], outputs=[rhs.grad], device=rhs.device)
+                matrix.solve(dx.grad, adjoint, transpose=True, residual_scale=abs(dt))
+                wp.launch(
+                    accumulate_vectors,
+                    rhs.size,
+                    inputs=[adjoint],
+                    outputs=[displacement_rhs.grad],
+                    device=rhs.device,
+                )
                 if not solver.defer_differentiation_checks:
                     check(solver)
 
-        tape.record_func(backward, [rhs, dv])
+        tape.record_func(backward, [displacement_rhs, dx])
     wp.launch(
-        update_state,
+        update_state_displacement,
         q.size,
-        inputs=[dv, dt, q, v],
+        inputs=[dx, dt, q, v],
         outputs=[state_out.particle_q, state_out.particle_qd],
         device=q.device,
     )

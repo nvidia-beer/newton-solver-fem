@@ -1,4 +1,4 @@
-"""Discover and run example_*.py entry points, including nested categories."""
+"""Discover and run bundled examples without importing simulation code for menus."""
 
 import argparse
 import ast
@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 def discover():
-    """Read entry points and descriptions without importing simulation code."""
+    """Return stable (description, headless, module) entries for public tooling."""
     examples = {}
     root = Path(__file__).parent
     for path in sorted(root.rglob("example_*.py")):
@@ -61,13 +61,16 @@ def choose(examples):
         print("Invalid selection.", file=sys.stderr)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Use EXAMPLE --help for options.",
+    )
     parser.add_argument("--list", action="store_true", help="List discovered examples and exit.")
     parser.add_argument("--select", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("example", nargs="?", help="Example name; omit to choose interactively.")
     parser.add_argument("arguments", nargs=argparse.REMAINDER, help="Arguments passed to the chosen example.")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         examples = discover()
     except ValueError as error:
@@ -81,14 +84,17 @@ def main():
         show(examples, file=sys.stderr)
         parser.error("Select an example by name, or run in a terminal for the menu.")
     name = args.example if args.example is not None else choose(examples)
+    if name.isdigit() and 1 <= int(name) <= len(examples):
+        name = list(examples)[int(name) - 1]
     if name not in examples:
         parser.error(f"Unknown example {name!r}. Choose: {', '.join(examples)}")
+    _, headless, module = examples[name]
     if args.select:
         # Docker uses this before opening a container or requiring a display.
-        print(name, "headless" if examples[name][1] else "viewer")
+        print(name, "headless" if headless else "viewer")
         return
     package = __package__ or Path(__file__).parent.parent.name + ".examples"
-    module = f"{package}.{examples[name][2]}"
+    module = f"{package}.{module}"
     sys.argv = [module, *args.arguments]
     runpy.run_module(module, run_name="__main__")
 

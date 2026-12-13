@@ -33,6 +33,14 @@ def phase(name, module="", owner=""):
         return "optimization"
     if name in {"cut", "refresh_topology", "update_topology"}:
         return "cut_topology"
+    if owner in {"CutSurfaceContact", "CutContactProjection", "CutSelfCollision"} and name in {
+        "evaluate",
+        "project",
+        "truncate",
+    }:
+        return "contact"
+    if owner == "CutVolumeGuard" and name == "apply":
+        return "volume_guard"
     if name in {
         "collide",
         "_contact_response",
@@ -310,7 +318,7 @@ def profile(options):
         )
     if any(arg.startswith("--benchmark") for arg in options.arguments):
         raise ValueError("Newton --benchmark adds frame synchronization; use the profiler's boundary timing instead")
-    arguments = [*video.get("args", []), *options.arguments, "--device", options.device]
+    arguments = [*video.get("args", []), *video.get("replay_args", []), *options.arguments, "--device", options.device]
     module = f"{package}.examples.{relative_module}"
     import nvtx
     import warp as wp
