@@ -16,8 +16,9 @@ weights, for 140,000 steps with the scene ranges, mesh pool and schedule of
 `tools/train_neural_soft_optimizer.py --scenes baymax --steps 140000 --budgets 5 10 20`
 (seed 317), on the bundled tetrahedral meshes and on blocks that the tool
 generates. That run used the torch trainer of an earlier version; the present
-tool trains in Warp kernels from other initial weights and does not repeat
-it. These ranges are centred on the Baymax examples, and five of the
+tool trains with torch autograd as well, from other initial weights, and does
+not repeat it bit for bit (`docs/validation.md` has one run of it with these
+options). These ranges are centred on the Baymax examples, and five of the
 twelve mesh slots are its mesh: the weights are specialised to that scene and
 were not tested on others. `soft_baymax_neural --train-steps` trains them
 further on its own body and leaves this file as it is. They are licensed

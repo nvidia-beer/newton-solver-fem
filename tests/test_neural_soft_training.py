@@ -4,11 +4,13 @@
 
 import contextlib
 import dataclasses
+import functools
 import importlib.util
 import io
 import json
 import math
 import os
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -22,7 +24,7 @@ import warp as wp
 
 from newton_solver_fem import boundary_faces
 from newton_solver_fem._src.solvers.neural_soft_optimizer import training
-from newton_solver_fem._src.solvers.neural_soft_optimizer.declaration import bundled
+from newton_solver_fem._src.solvers.neural_soft_optimizer.declaration import NetworkDeclaration
 from newton_solver_fem._src.solvers.neural_soft_optimizer.detection import SurfaceContactDetector
 from newton_solver_fem._src.solvers.neural_soft_optimizer.energy import IncrementalPotential
 from newton_solver_fem._src.solvers.neural_soft_optimizer.weights import (
@@ -38,7 +40,15 @@ _SPEC = importlib.util.spec_from_file_location(
 TOOL = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(TOOL)
 
+_REFERENCE = runpy.run_path(str(Path(__file__).with_name("neural_soft_reference.py")))
+VARIANT, needs_torch = _REFERENCE["VARIANT"], _REFERENCE["needs_torch"]
+VARIANT_FILE = Path(__file__).resolve().parents[1] / "tools/network_variant.py"
+
 DEVICE = os.environ.get("NEWTON_TEST_DEVICE", "cpu")
+
+bundled = NetworkDeclaration.bundled
+trainer_of = functools.partial(training.Trainer, declaration=bundled(16), device=DEVICE)
+"""A trainer on ``DEVICE`` of the bundled family at width 16, where a test names no other network."""
 
 
 def small_block(seed: int, cells=(3, 3, 3)):
@@ -87,25 +97,28 @@ def small_trainer(seed=0, *, pool=2, batch=2, steps=40, budgets=(3,), horizons=(
         batch_size=batch,
         iteration_budgets=budgets,
         horizons=horizons,
-        width=16,
         seed=seed,
         **settings,
     )
     meshes = [small_block(seed + slot) for slot in range(pool)]
-    return training.Trainer(meshes, config, distribution or training.SceneDistribution(), device=DEVICE)
+    return trainer_of(meshes, config, distribution or training.SceneDistribution())
 
 
 def episodes_of(mesh, *contact):
     """The episodes of a pool on ``mesh`` with one slot per flag of ``contact``, True for a slot with self-contact,
-    or of one slot without it. The test gives them scenes of its own."""
+    or of one slot without it, built as a trainer builds them. The test gives them scenes of its own."""
     contact = list(contact) or [False]
-    config = training.TrainingConfig(
-        steps=1, pool_size=len(contact), batch_size=1, iteration_budgets=(1,), horizons=(1,), width=8
-    )
-    trainer = training.Trainer(
-        [mesh] * len(contact), config, training.SceneDistribution(), self_contact=contact, device=DEVICE
-    )
-    return trainer.episodes
+    body = training.Body(*mesh)
+    count, distribution = len(body.points), training.SceneDistribution()
+    first = count * np.arange(len(contact), dtype=np.int32)
+    pool = training.PoolArrays.allocate(first, count * len(contact), wp.get_device(DEVICE))
+    surface = None
+    if any(contact):
+        rest_exclusion = distribution.contact_lengths(body.median_edge)[2]
+        surface = training.ContactSurface(body.tets, body.points, rest_exclusion_radius=rest_exclusion, device=DEVICE)
+    return [
+        training.Episode(body, surface if flag else None, distribution, pool, slot) for slot, flag in enumerate(contact)
+    ]
 
 
 def host(array):
@@ -118,9 +131,26 @@ def parameters_of(trainer):
     return trainer.weights().arrays
 
 
+def raw_parameters(trainer):
+    """Host copies of the network's parameters by name, as they stand: ``weights()`` refuses non-finite ones."""
+    return {name: value.cpu().numpy().copy() for name, value in trainer.network.state_dict().items()}
+
+
 def gradients_of(trainer):
-    """Host copies of the parameter gradients of the last training step, summed over its batch."""
-    return trainer.network.parameter_gradients()
+    """Host copies of the parameter gradients of the last training step: the sum over its batch, which a step
+    that reached the optimizers has divided by the batch size."""
+    return {name: value.grad.cpu().numpy().copy() for name, value in trainer.network.named_parameters()}
+
+
+def optimizer_steps(trainer):
+    """Number of steps that the optimizers have taken, which AdamW counts per parameter."""
+    return int(trainer.state().get("optimizer.adamw.scale_head.2.bias.step", 0))
+
+
+def proposed(trainer):
+    """Update [m] and new logarithm of the step scale of the batch that the trainer proposed last, in float64."""
+    _, _, _, update, new_log_scale = trainer._torch._batch
+    return update.detach().double().cpu().numpy(), new_log_scale.detach().double().cpu().numpy()
 
 
 def perturb(trainer, seed):
@@ -135,7 +165,15 @@ def perturb(trainer, seed):
         name: array + (0.05 * rng.standard_normal(array.shape)).astype(np.float32)
         for name, array in weights.arrays.items()
     }
-    trainer.network.set_weights(NetworkWeights(weights.declaration, arrays))
+    trainer.set_weights(NetworkWeights(weights.declaration, arrays))
+
+
+def spoil(trainer, name, value):
+    """Give the first entry of the parameter ``name`` the non-finite ``value``, as a step would leave it."""
+    weights = trainer.weights()
+    # The weights were checked when they were built; set_weights takes the arrays as they are now.
+    weights.arrays[name].flat[0] = value
+    trainer.set_weights(weights)
 
 
 def assert_same_state(case, state, expected):
@@ -772,7 +810,7 @@ class TestInitialWeights(unittest.TestCase):
     def test_linear_layers_are_uniform_in_their_bound_norms_the_identity_and_the_last_layers_start_at_no_step(self):
         for width, depth in ((96, 1), (16, 3)):
             with self.subTest(width=width, depth=depth):
-                weights = training.initial_weights(width, depth, np.random.default_rng(7))
+                weights = training.initial_weights(bundled(width, depth), np.random.default_rng(7))
                 shapes = bundled(width, depth).shapes
                 self.assertEqual(weights.declaration.stages, bundled(width, depth).stages)
                 self.assertEqual({name: array.shape for name, array in weights.arrays.items()}, shapes)
@@ -797,15 +835,16 @@ class TestInitialWeights(unittest.TestCase):
                 self.assertLess(abs(float(drawn.mean())), error * math.sqrt(1.0 / 3.0))
                 self.assertLess(abs(float(np.square(drawn).mean()) - 1.0 / 3.0), error * math.sqrt(4.0 / 45.0))
                 self.assertGreater(float(np.abs(drawn).max()), 0.99)
-        again = training.initial_weights(96, 1, np.random.default_rng(7))
-        other = training.initial_weights(96, 1, np.random.default_rng(8))
+        again = training.initial_weights(bundled(96, 1), np.random.default_rng(7))
+        other = training.initial_weights(bundled(96, 1), np.random.default_rng(8))
         name = "blocks.0.mlp.0.weight"
         np.testing.assert_array_equal(
-            again.arrays[name], training.initial_weights(96, 1, np.random.default_rng(7)).arrays[name]
+            again.arrays[name], training.initial_weights(bundled(96, 1), np.random.default_rng(7)).arrays[name]
         )
         self.assertFalse(np.array_equal(again.arrays[name], other.arrays[name]))
 
 
+@needs_torch
 class TestTrainer(unittest.TestCase):
     def test_parameter_gradients_are_the_finite_differences_of_the_potentials_after_the_update(self):
         distribution = training.SceneDistribution(spring_probability=0.0)
@@ -813,7 +852,7 @@ class TestTrainer(unittest.TestCase):
         perturb(trainer, 0)
         trainer.step()
         trainer.step()
-        episodes, pool, network = trainer.episodes, trainer.pool, trainer.network
+        episodes, pool = trainer.episodes, trainer.pool
         scenes = [episode.scene for episode in episodes]
         # At the initial step scale of 0.1 mm the float32 rounding of the positions hides the change of the
         # potential under a parameter change; at 3 cm it is resolved.
@@ -825,22 +864,23 @@ class TestTrainer(unittest.TestCase):
         self.assertEqual(record["valid_episodes"], 2)
         self.assertEqual([episode.scene for episode in episodes], scenes)
         self.assertEqual([episode.iteration for episode in episodes], [3, 3])
-        gradients = gradients_of(trainer)
+        # The optimizers took the sum over the two episodes divided by the batch size.
+        gradients = {name: 2.0 * gradient for name, gradient in gradients_of(trainer).items()}
 
         # The step has moved the iterates and the parameters; the inputs it read are put back.
         for name, values in inputs.items():
             getattr(pool, name).assign(values)
-        network.active.fill_(1)
-        rows = [network.rows(slot) for slot in range(2)]
+        count = len(episodes[0].body.points)
+        rows = [slice(slot * count, (slot + 1) * count) for slot in range(2)]
         free = [~episode.scene.fixed for episode in episodes]
         x = inputs["x"].astype(np.float64)
 
         def outputs(arrays):
             """Direction and step scale per axis of each episode with the parameters ``arrays``, in float64."""
-            network.set_weights(NetworkWeights(weights.declaration, arrays))
-            network.forward(pool.gradient, pool.last_gradient, pool.last_update, pool.log_scale, pool.fixed)
-            update = host(network.update).astype(np.float64)
-            scale = np.exp(host(network.new_log_scale).astype(np.float64))
+            trainer.set_weights(NetworkWeights(weights.declaration, arrays))
+            trainer._torch.propose([0, 1])
+            update, new_log_scale = proposed(trainer)
+            scale = np.exp(new_log_scale)
             return [update[rows[slot]] / scale[slot] for slot in range(2)], scale
 
         def potential(slot, update):
@@ -903,13 +943,25 @@ class TestTrainer(unittest.TestCase):
     def test_one_step_changes_every_parameter_at_the_scheduled_rate(self):
         trainer = small_trainer(1, steps=6, budgets=(8,), horizons=(4,))
         config = trainer.config
-        optimizers = trainer.optimizers
-        self.assertEqual((optimizers.batch_size, optimizers.weight_decay), (2, 1.0e-6))
-        self.assertEqual(len(optimizers.muon_names), 7)
-        self.assertEqual(sorted(optimizers.muon_names + optimizers.adam_names), sorted(parameters_of(trainer)))
+        # Muon trains the hidden weight matrices and AdamW the vectors and the last layer of each head.
+        trained_by = {
+            kind: [parameter for group in optimizer.param_groups for parameter in group["params"]]
+            for kind, optimizer in trainer.optimizers.items()
+        }
+        self.assertEqual(sorted(trained_by), ["adamw", "muon"])
+        self.assertEqual(
+            [optimizer.defaults["weight_decay"] for optimizer in trainer.optimizers.values()], [1.0e-6] * 2
+        )
+        adamw_names = trainer.network.adamw_names
+        self.assertEqual(len(trained_by["muon"]), 7)
+        self.assertEqual(len(trained_by["muon"]) + len(trained_by["adamw"]), len(parameters_of(trainer)))
+        for name, parameter in trainer.network.named_parameters():
+            last_layer = name in ("direction_head.2.weight", "scale_head.2.weight")
+            self.assertEqual(name in adamw_names, parameter.ndim == 1 or last_layer, name)
+            self.assertTrue(any(parameter is other for other in trained_by["adamw" if name in adamw_names else "muon"]))
 
         # The parameters a run starts with are those of its seed, drawn apart from the draws of the run.
-        initial = training.initial_weights(16, 1, np.random.default_rng((1, 1)))
+        initial = training.initial_weights(bundled(16, 1), np.random.default_rng((1, 1)))
         same_seed = parameters_of(small_trainer(1, steps=6, budgets=(8,), horizons=(4,)))
         other_seed = parameters_of(small_trainer(2, steps=6, budgets=(8,), horizons=(4,)))
         for name, value in parameters_of(trainer).items():
@@ -925,12 +977,12 @@ class TestTrainer(unittest.TestCase):
             rate = config.learning_rate(step)
             self.assertEqual(record["learning_rate"], rate)
             self.assertEqual(record["valid_episodes"], 2)
-            self.assertEqual((trainer.step_count, optimizers.steps), (step, step))
+            self.assertEqual((trainer.step_count, optimizer_steps(trainer)), (step, step))
             if step == 1:
                 trained = parameters_of(trainer)
                 gradients = gradients_of(trainer)
                 for name in trained:
-                    muon = name in optimizers.muon_names
+                    muon = name not in adamw_names
                     moved = np.abs(trained[name].astype(np.float64) - initial[name])
                     with self.subTest(parameter=name, muon=muon):
                         self.assertFalse(np.array_equal(trained[name], initial[name]))
@@ -945,8 +997,8 @@ class TestTrainer(unittest.TestCase):
 
         weights = trainer.weights()
         self.assertEqual(weights.declaration.stages, bundled(16, 1).stages)
-        final = trainer.network.layout.arrays(host(trainer.network.parameters))
-        self.assertEqual(set(weights.arrays), set(final))
+        final = raw_parameters(trainer)
+        self.assertEqual(list(weights.arrays), list(final))
         for name, array in weights.arrays.items():
             np.testing.assert_array_equal(array, final[name])
 
@@ -1019,7 +1071,7 @@ class TestTrainer(unittest.TestCase):
 
         clean, _, _, record, both = run({})
         self.assertEqual(record["valid_episodes"], 2)
-        self.assertEqual(clean.optimizers.steps, 3)
+        self.assertEqual(optimizer_steps(clean), 3)
         only = {}
         for slot, how in ((0, "positions"), (1, "step scale")):
             with self.subTest(poisoned=how):
@@ -1049,7 +1101,7 @@ class TestTrainer(unittest.TestCase):
         # With no sound episode the optimizers are not stepped.
         trainer, scenes, before, record, _ = run({0: "positions", 1: "step scale"})
         self.assertEqual(record["valid_episodes"], 0)
-        self.assertEqual((trainer.step_count, trainer.optimizers.steps), (3, 2))
+        self.assertEqual((trainer.step_count, optimizer_steps(trainer)), (3, 2))
         after = parameters_of(trainer)
         self.assertTrue(all(np.array_equal(after[name], before[name]) for name in after))
         self.assertTrue(
@@ -1068,23 +1120,24 @@ class TestTrainer(unittest.TestCase):
         arrays = dict(sound.arrays)
         arrays["direction_head.0.bias"] = np.full_like(arrays["direction_head.0.bias"], np.finfo(np.float32).max)
         self.assertTrue(np.all(arrays["direction_head.2.weight"] == 0.0))
-        trainer.network.set_weights(NetworkWeights(sound.declaration, arrays))
+        trainer.set_weights(NetworkWeights(sound.declaration, arrays))
         scenes = [episode.scene for episode in trainer.episodes]
         before = parameters_of(trainer)
 
         record = trainer.step()
         self.assertEqual(record["valid_episodes"], 0)
-        self.assertEqual(float(np.abs(host(trainer.network.update)).max()), 0.0)
+        update, new_log_scale = proposed(trainer)
+        self.assertEqual(float(np.abs(update).max()), 0.0)
         self.assertTrue(np.isfinite(host(trainer.pool.trial_gradient)).all())
-        self.assertTrue(np.isfinite(host(trainer.network.new_log_scale)).all())
+        self.assertTrue(np.isfinite(new_log_scale).all())
         self.assertFalse(np.isfinite(gradients_of(trainer)["direction_head.2.weight"]).all())
-        self.assertEqual((trainer.step_count, trainer.optimizers.steps), (1, 0))
+        self.assertEqual((trainer.step_count, optimizer_steps(trainer)), (1, 0))
         after = parameters_of(trainer)
         self.assertTrue(all(np.array_equal(after[name], before[name]) for name in after))
         self.assertTrue(
             all(episode.scene is not scene for episode, scene in zip(trainer.episodes, scenes, strict=True))
         )
-        trainer.network.set_weights(sound)
+        trainer.set_weights(sound)
         self.assertEqual(trainer.step()["valid_episodes"], 2)
         self.assertTrue(all(np.isfinite(value).all() for value in parameters_of(trainer).values()))
 
@@ -1099,28 +1152,27 @@ class TestTrainer(unittest.TestCase):
                 trainer = small_trainer(4, budgets=(8,), horizons=(4,))
                 perturb(trainer, 4)
                 trainer.step()
-                layout = trainer.network.layout
-                # Written into the buffer, as a step would leave it: set_weights refuses such parameters.
-                buffer = host(trainer.network.parameters)
-                buffer[layout.index[layout.slices[name].start]] = value
-                trainer.network.parameters.assign(buffer)
+                spoil(trainer, name, value)
+                spoiled = raw_parameters(trainer)
                 scenes = [episode.scene for episode in trainer.episodes]
                 iterations = [episode.iteration for episode in trainer.episodes]
-                x, optimizer = host(trainer.pool.x), trainer.optimizers.state()
+                x, optimizer = host(trainer.pool.x), trainer._torch.optimizer_state()
                 for _ in range(2):
                     with self.assertRaisesRegex(
                         RuntimeError, "parameter of the network is not finite at training step 2"
                     ):
                         trainer.step()
-                self.assertEqual(bool(np.isfinite(host(trainer.network.update)).all()), finite_updates)
+                self.assertEqual(bool(np.isfinite(proposed(trainer)[0]).all()), finite_updates)
                 self.assertEqual(trainer.step_count, 1)
                 self.assertTrue(
                     all(episode.scene is scene for episode, scene in zip(trainer.episodes, scenes, strict=True))
                 )
                 self.assertEqual([episode.iteration for episode in trainer.episodes], iterations)
                 np.testing.assert_array_equal(host(trainer.pool.x), x)
-                np.testing.assert_array_equal(host(trainer.network.parameters), buffer)
-                for key, entry in trainer.optimizers.state().items():
+                for key, entry in raw_parameters(trainer).items():
+                    np.testing.assert_array_equal(entry, spoiled[key], err_msg=key)
+                self.assertGreater(len(optimizer), 0)
+                for key, entry in trainer._torch.optimizer_state().items():
                     np.testing.assert_array_equal(entry, optimizer[key], err_msg=key)
 
     def test_floor_and_self_contact_stiffness_of_a_new_episode_carry_the_factor_of_the_ramp(self):
@@ -1129,9 +1181,9 @@ class TestTrainer(unittest.TestCase):
         distribution = training.SceneDistribution(floorless_probability=0.0)
         # A budget and a horizon of one replace both episodes in every step.
         config = training.TrainingConfig(
-            steps=12, pool_size=2, batch_size=2, iteration_budgets=(1,), horizons=(1,), ramp_steps=8, width=16, seed=3
+            steps=12, pool_size=2, batch_size=2, iteration_budgets=(1,), horizons=(1,), ramp_steps=8, seed=3
         )
-        trainer = training.Trainer([mesh, mesh], config, distribution, self_contact=[True, True], device=DEVICE)
+        trainer = trainer_of([mesh, mesh], config, distribution, self_contact=[True, True])
         first, second = trainer.episodes
         self.assertIs(first.body, second.body)
         self.assertIs(first.contact.detector.surface, second.contact.detector.surface)
@@ -1172,12 +1224,11 @@ class TestTrainer(unittest.TestCase):
             iteration_budgets=budgets,
             horizons=(1, 2),
             horizon_unlock_steps=10,
-            width=16,
             seed=5,
         )
         meshes = [small_block(5), (points, tets), small_block(6, cells=(2, 3, 2))]
         distribution = training.SceneDistribution(predeformed_probability=0.0)
-        trainer = training.Trainer(meshes, config, distribution, self_contact=[False, True, True], device=DEVICE)
+        trainer = trainer_of(meshes, config, distribution, self_contact=[False, True, True])
         perturb(trainer, 5)
         return trainer
 
@@ -1291,7 +1342,7 @@ class TestTrainer(unittest.TestCase):
                 other.load_checkpoint(path)
             arrays["version"] = np.int64(training.CHECKPOINT_VERSION + 1)
             write_checkpoint(path, arrays)
-            with self.assertRaisesRegex(ValueError, "has version 4; this trainer reads 3"):
+            with self.assertRaisesRegex(ValueError, "has version 5; this trainer reads 4"):
                 other.load_checkpoint(path)
             assert_same_state(self, other.state(), before)
 
@@ -1305,7 +1356,7 @@ class TestTrainer(unittest.TestCase):
             whole.step()
             trainer.step()
         before = trainer.state()
-        self.assertEqual((int(saved["step"]), int(saved["optimizer.steps"])), (5, 5))
+        self.assertEqual((int(saved["step"]), int(saved["optimizer.adamw.output_norm.bias.step"])), (5, 5))
 
         def entry(name, index, value):
             """The entry ``name`` of the saved state with one of its numbers replaced."""
@@ -1313,6 +1364,8 @@ class TestTrainer(unittest.TestCase):
             array[index] = value
             return {name: array}
 
+        matrix, vector = "input_encoder.0.weight", "input_encoder.0.bias"
+        average = saved[f"optimizer.adamw.{vector}.exp_avg"]
         budget, horizon, _, _ = saved["pool.2.schedule"].tolist()
         self.assertTrue(trainer.episodes[2].contact is not None and 7 not in trainer.config.iteration_budgets)
         other_kind = json.dumps(np.random.MT19937(1).state, default=np.ndarray.tolist)
@@ -1320,16 +1373,28 @@ class TestTrainer(unittest.TestCase):
         # in the order of this list, so the later ones are refused after others have been taken over.
         for changes, message in (
             (entry("network.output_norm.bias", 0, math.nan), "non-finite values"),
-            ({"step": np.int64(41)}, "counts 41 training steps and 5 optimizer steps"),
-            ({"optimizer.steps": np.int64(-5)}, "counts 5 training steps and -5 optimizer steps"),
-            ({"optimizer.steps": np.int64(6)}, "counts 5 training steps and 6 optimizer steps"),
+            ({"step": np.int64(41)}, "counts 41 training steps; a run of this trainer has at most 40"),
+            ({"step": np.int64(-1)}, "counts -1 training steps"),
             (entry("convergence.means", 0, math.nan), "convergence statistics"),
             (entry("convergence.samples", 1, 101), "convergence statistics"),
             ({"generator": np.array("not json")}, "no state of a PCG64 generator"),
             ({"generator": np.array(other_kind)}, "no state of a PCG64 generator"),
-            (entry("optimizer.muon.momentum", 0, math.nan), "'muon.momentum' holds numbers that are not finite"),
-            (entry("optimizer.adamw.first", -1, math.inf), "'adamw.first' holds numbers that are not finite"),
-            (entry("optimizer.adamw.second", -1, -1.0), "'adamw.second' holds numbers that are negative"),
+            (entry(f"optimizer.muon.{matrix}.momentum_buffer", 0, math.nan), f"state 'muon.{matrix}.momentum_buffer'"),
+            (entry(f"optimizer.adamw.{vector}.exp_avg_sq", -1, math.nan), f"state 'adamw.{vector}.exp_avg_sq'"),
+            # What no step of an optimizer leaves and what ends a run one or two steps on: a momentum or a first
+            # moment that is not finite, a negative second moment, and a step count that is no count.
+            (entry(f"optimizer.muon.{matrix}.momentum_buffer", 0, math.inf), f"state 'muon.{matrix}.momentum_buffer'"),
+            (entry(f"optimizer.adamw.{vector}.exp_avg", 0, -math.inf), f"state 'adamw.{vector}.exp_avg'"),
+            (entry(f"optimizer.adamw.{vector}.exp_avg_sq", 0, -1.0), f"state 'adamw.{vector}.exp_avg_sq'"),
+            (entry(f"optimizer.adamw.{vector}.step", (), -3.0), f"state 'adamw.{vector}.step'"),
+            (entry(f"optimizer.adamw.{vector}.step", (), 2.5), f"state 'adamw.{vector}.step'"),
+            (entry(f"optimizer.adamw.{vector}.step", (), math.inf), f"state 'adamw.{vector}.step'"),
+            ({f"optimizer.adamw.{vector}.exp_avg": average[:-1]}, "not float32 of the shape of that entry"),
+            ({f"optimizer.adamw.{vector}.exp_avg": average.astype(np.float64)}, "not float32 of the shape"),
+            ({f"optimizer.adamw.{vector}.step": average}, "not float32 of the shape of that entry"),
+            ({f"optimizer.muon.{vector}.momentum_buffer": average}, "is no entry that its optimizer holds"),
+            ({f"optimizer.adamw.{vector}.momentum_buffer": average}, "is no entry that its optimizer holds"),
+            ({"optimizer.adam.exp_avg": average}, "is no entry that its optimizer holds"),
             (entry("pool.0.schedule", 1, 4), "episode of slot 0 at iteration"),
             (entry("pool.2.schedule", 0, 7), "episode of slot 2 at iteration"),
             (entry("pool.2.schedule", 2, horizon), "episode of slot 2 at iteration"),
@@ -1341,10 +1406,20 @@ class TestTrainer(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     trainer.load_state({**saved, **changes})
                 assert_same_state(self, trainer.state(), before)
+        # A second moment without its step count is no state of AdamW; a parameter without any entry starts anew.
+        lacking = {name: value for name, value in saved.items() if name != f"optimizer.adamw.{vector}.step"}
+        with self.assertRaisesRegex(ValueError, rf"some entries of \['{vector}'\] for 'adamw' and not all"):
+            trainer.load_state(lacking)
+        assert_same_state(self, trainer.state(), before)
         # The refusals left the run where it was: it goes on like the run that was handed none of them.
         for _ in range(6):
             np.testing.assert_equal(trainer.step(), whole.step())
         assert_same_state(self, trainer.state(), whole.state())
+        # An infinite second moment is a state that a run leaves, behind a gradient beyond the root of the float32
+        # range: it loads.
+        moment = f"optimizer.adamw.{vector}.exp_avg_sq"
+        trainer.load_state({**saved, **entry(moment, 0, math.inf)})
+        self.assertEqual(trainer.state()[moment][0], math.inf)
         # The state without a spoiled entry loads, and three steps from it lead to the state of step 8 again.
         trainer.load_state(saved)
         for _ in range(3):
@@ -1373,11 +1448,10 @@ class TestTrainer(unittest.TestCase):
             def named(**parts):
                 return np.array(json.dumps({**identity, **parts}))
 
-            first = arrays["optimizer.adamw.first"]
-            write_checkpoint(
-                folder / "lacking.npz", {name: array for name, array in arrays.items() if array is not first}
-            )
-            write("misshapen.npz", **{"optimizer.adamw.first": first[:-1]})
+            moved = "network.direction_head.2.bias"
+            write_checkpoint(folder / "lacking.npz", {name: array for name, array in arrays.items() if name != moved})
+            write("misshapen.npz", **{moved: arrays[moved][:-1]})
+            write("optimizer.npz", **{"optimizer.adamw.nothing.exp_avg": arrays[moved]})
             # A version or an identity that is not the one number or the one text of a checkpoint.
             write("versions.npz", version=np.array([3, 3]))
             write("worded.npz", version=np.array("three"))
@@ -1387,6 +1461,7 @@ class TestTrainer(unittest.TestCase):
             without_config = {name: part for name, part in identity.items() if name != "config"}
             write("partial.npz", identity=np.array(json.dumps(without_config)))
             write("config.npz", identity=named(config=[1, 2]))
+            write("network.npz", identity=named(declaration={"stages": VARIANT.stages, "units": VARIANT.units}))
             write("meshes.npz", identity=named(meshes=identity["meshes"] * 2))
             write("flags.npz", identity=named(self_contact=[]))
             # One byte lost, inserted or changed where zipfile and NumPy raise something else than ValueError.
@@ -1399,17 +1474,17 @@ class TestTrainer(unittest.TestCase):
             # from a refused one would show.
             trainer.step()
             before = trainer.state()
-            moved = "network.direction_head.2.bias"
             self.assertFalse(np.array_equal(before[moved], arrays[moved]))
             headless = "without the version and the identity"
-            nameless = "identity without the configuration, the scene ranges, the meshes and the self-contact"
+            nameless = "identity without the configuration, the scene ranges, the network, the meshes and the self"
             for name, message in (
-                ("torch.pt", "written with torch by the trainer of an earlier version"),
+                ("torch.pt", headless),
                 ("bytes.npz", "not a complete .npz archive"),
                 ("cut.npz", "not a complete .npz archive"),
                 ("weights.npz", headless),
-                ("lacking.npz", r"does not fit this trainer: the entries \['optimizer.adamw.first'\]"),
-                ("misshapen.npz", r"does not fit this trainer: the entries \['optimizer.adamw.first'\]"),
+                ("lacking.npz", r"does not fit this trainer: the entries \['network.direction_head.2.bias'\]"),
+                ("misshapen.npz", r"does not fit this trainer: the entries \['network.direction_head.2.bias'\]"),
+                ("optimizer.npz", "optimizer state 'adamw.nothing.exp_avg' is no entry that its optimizer holds"),
                 ("versions.npz", headless),
                 ("worded.npz", headless),
                 ("numbered.npz", headless),
@@ -1417,6 +1492,7 @@ class TestTrainer(unittest.TestCase):
                 ("list.npz", nameless),
                 ("partial.npz", nameless),
                 ("config.npz", nameless),
+                ("network.npz", "was written for another network than the one this trainer trains"),
                 ("meshes.npz", "another pool: it names the meshes of 2 slots, and this trainer has 1"),
                 ("flags.npz", "another pool: it names the self-contact flags of 0 slots, and this trainer has 1"),
                 *((name, "is damaged: ") for name in damaged),
@@ -1470,11 +1546,11 @@ class TestTrainer(unittest.TestCase):
             # The gradient the network read and the step it took are the history of the next iteration, bitwise.
             np.testing.assert_array_equal(host(episode.last_gradient), gradient)
             np.testing.assert_array_equal(moved, iterate + update)
-            np.testing.assert_array_equal(update, host(trainer.network.update)[trainer.network.rows(0)])
+            np.testing.assert_array_equal(update, proposed(trainer)[0])
             # What the next iteration reads as the gradient is the one at the new iterate, and its step scale is
             # the one the network returned, which moved by an increment in (-3, 1) per axis.
             np.testing.assert_array_equal(host(episode.gradient), evaluate(episode, moved))
-            np.testing.assert_array_equal(host(episode.log_scale), host(trainer.network.new_log_scale))
+            np.testing.assert_array_equal(host(episode.log_scale), proposed(trainer)[1])
             increment = host(episode.log_scale) - scale
             self.assertTrue(np.all((increment > -3.0) & (increment < 1.0) & (increment != 0.0)))
 
@@ -1561,9 +1637,9 @@ class TestTrainer(unittest.TestCase):
         def goes_on(positions, **limits):
             """Whether the episode goes on after its first time step ended at ``positions`` [m]."""
             config = training.TrainingConfig(
-                steps=4, pool_size=1, batch_size=1, iteration_budgets=(1,), horizons=(4,), width=16, seed=3, **limits
+                steps=4, pool_size=1, batch_size=1, iteration_budgets=(1,), horizons=(4,), seed=3, **limits
             )
-            trainer = training.Trainer([mesh], config, training.SceneDistribution(), device=DEVICE)
+            trainer = trainer_of([mesh], config, training.SceneDistribution())
             episode = trainer.episodes[0]
             scene = episode.scene
             episode.x.assign(positions)
@@ -1619,12 +1695,12 @@ class TestTrainer(unittest.TestCase):
         # two are not full at rest and the trainer takes them.
         points, tets, upper = two_cubes(0.012)
         config = training.TrainingConfig(
-            steps=4, pool_size=1, batch_size=1, iteration_budgets=(1,), horizons=(4,), width=16, seed=3
+            steps=4, pool_size=1, batch_size=1, iteration_budgets=(1,), horizons=(4,), seed=3
         )
 
         def build(**ranges):
             distribution = training.SceneDistribution(predeformed_probability=0.0, **ranges)
-            return training.Trainer([(points, tets)], config, distribution, self_contact=[True], device=DEVICE)
+            return trainer_of([(points, tets)], config, distribution, self_contact=[True])
 
         roomy, tight = build(), build(contact_capacity=2)
         detector = roomy.episodes[0].contact.detector
@@ -1656,9 +1732,9 @@ class TestTrainer(unittest.TestCase):
         # rest, and the pairs in contact find no room.
         mesh = training.tetrahedral_block((8, 8, 1), (0.01, 0.01, 0.00125))
         config = training.TrainingConfig(
-            steps=4, pool_size=1, batch_size=1, iteration_budgets=(1,), horizons=(4,), width=16, seed=3
+            steps=4, pool_size=1, batch_size=1, iteration_budgets=(1,), horizons=(4,), seed=3
         )
-        trainer = training.Trainer([mesh], config, training.SceneDistribution(), self_contact=[True], device=DEVICE)
+        trainer = trainer_of([mesh], config, training.SceneDistribution(), self_contact=[True])
         episode = trainer.episodes[0]
         body, detector = episode.body, episode.contact.detector
         rest = wp.array(body.points, dtype=wp.vec3, device=DEVICE)
@@ -1696,12 +1772,12 @@ class TestTrainer(unittest.TestCase):
     def test_rows_that_are_full_at_rest_are_refused_when_the_trainer_is_built(self):
         mesh = training.tetrahedral_block((8, 8, 1), (0.01, 0.01, 0.00125))
         config = training.TrainingConfig(
-            steps=4, pool_size=2, batch_size=1, iteration_budgets=(1,), horizons=(4,), width=16, seed=3
+            steps=4, pool_size=2, batch_size=1, iteration_budgets=(1,), horizons=(4,), seed=3
         )
 
         def build(self_contact=(False, True), **ranges):
             distribution = training.SceneDistribution(**ranges)
-            return training.Trainer([mesh, mesh], config, distribution, self_contact=list(self_contact), device=DEVICE)
+            return trainer_of([mesh, mesh], config, distribution, self_contact=list(self_contact))
 
         # The lengths of Baymax on every mesh: the rows of the fine plate overflow before it deforms.
         message = (
@@ -1732,7 +1808,7 @@ class TestTrainer(unittest.TestCase):
 
         def build_stacked(**ranges):
             distribution = training.SceneDistribution(**ranges)
-            return training.Trainer([mesh, stacked], config, distribution, self_contact=[False, True], device=DEVICE)
+            return trainer_of([mesh, stacked], config, distribution, self_contact=[False, True])
 
         with self.assertRaisesRegex(
             ValueError,
@@ -1748,10 +1824,10 @@ class TestTrainer(unittest.TestCase):
     def test_a_mesh_that_does_not_fit_the_region_is_refused_when_the_trainer_is_built(self):
         def build(side, region=4.0, pool=1, **ranges):
             config = training.TrainingConfig(
-                steps=4, pool_size=pool, batch_size=1, iteration_budgets=(1,), horizons=(1,), width=8, region=region
+                steps=4, pool_size=pool, batch_size=1, iteration_budgets=(1,), horizons=(1,), region=region
             )
             meshes = [small_block(0)] * (pool - 1) + [training.tetrahedral_block((1, 1, 1), (side, side, side))]
-            return training.Trainer(meshes, config, training.SceneDistribution(**ranges), device=DEVICE)
+            return trainer_of(meshes, config, training.SceneDistribution(**ranges), declaration=bundled(8))
 
         # A mesh given in millimetres: no time step of it would end inside the region of 4 m.
         with self.assertRaisesRegex(
@@ -1864,12 +1940,12 @@ class TestTrainer(unittest.TestCase):
         points, tets, _ = two_cubes(0.006)
         cubes, block = (points, tets), small_block(0)
         config = training.TrainingConfig(
-            steps=8, pool_size=2, batch_size=2, iteration_budgets=(2,), horizons=(1,), width=16, seed=1
+            steps=8, pool_size=2, batch_size=2, iteration_budgets=(2,), horizons=(1,), seed=1
         )
 
         def build(meshes=(cubes, block), self_contact=(True, False), **ranges):
             distribution = training.SceneDistribution(**ranges)
-            return training.Trainer(list(meshes), config, distribution, self_contact=list(self_contact), device=DEVICE)
+            return trainer_of(list(meshes), config, distribution, self_contact=list(self_contact))
 
         saved = build()
         for _ in range(3):
@@ -1878,7 +1954,7 @@ class TestTrainer(unittest.TestCase):
             path = Path(folder) / "trainer.npz"
             saved.save_checkpoint(path)
             arrays, identity = read_checkpoint(path)
-            self.assertEqual(int(arrays["version"]), 3)
+            self.assertEqual(int(arrays["version"]), training.CHECKPOINT_VERSION)
             in_json = json.loads(json.dumps(dataclasses.asdict(training.SceneDistribution())))
             self.assertEqual(identity["distribution"], in_json)
             self.assertEqual([mesh[:2] for mesh in identity["meshes"]], [[54, 96], [64, 162]])
@@ -1918,16 +1994,16 @@ class TestTrainer(unittest.TestCase):
             self.assertEqual(same.step_count, 3)
 
     def test_pool_needs_one_mesh_and_one_self_contact_flag_per_slot(self):
-        config = training.TrainingConfig(steps=4, pool_size=2, batch_size=2, width=16)
+        config = training.TrainingConfig(steps=4, pool_size=2, batch_size=2)
         meshes = [small_block(0), small_block(1)]
         distribution = training.SceneDistribution()
         with self.assertRaises(ValueError):
-            training.Trainer(meshes[:1], config, distribution, device=DEVICE)
+            trainer_of(meshes[:1], config, distribution)
         with self.assertRaises(ValueError):
-            training.Trainer(meshes, config, distribution, self_contact=[True], device=DEVICE)
+            trainer_of(meshes, config, distribution, self_contact=[True])
 
     def test_training_lowers_the_residual_that_ten_iterations_leave(self):
-        # Ten seeds of this run ended between -1.24 and -1.05 on the CPU and between -1.17 and -1.06 on CUDA; the
+        # Ten seeds of this run ended between -1.21 and -1.07 on the CPU and between -1.24 and -1.04 on CUDA; the
         # untrained network, whose updates are zero, stays at 0. The bound means the residual at least halves.
         steps = 1000
         distribution = training.SceneDistribution(
@@ -1949,7 +2025,6 @@ class TestTrainer(unittest.TestCase):
             ramp_steps=steps // 5,
             initial_learning_rate=3.0e-3,
             final_learning_rate=3.0e-5,
-            width=16,
             seed=0,
         )
         rng = np.random.default_rng(0)
@@ -1957,7 +2032,7 @@ class TestTrainer(unittest.TestCase):
             training.tetrahedral_block((3, 3, 3), (0.2, 0.2, 0.2), grading=(1.0, 2.0, 1.0), jitter=0.1, rng=rng)
             for _ in range(4)
         ]
-        trainer = training.Trainer(meshes, config, distribution, device=DEVICE)
+        trainer = trainer_of(meshes, config, distribution)
         valid = 0
         for _ in range(steps):
             record = trainer.step()
@@ -1965,13 +2040,12 @@ class TestTrainer(unittest.TestCase):
         self.assertEqual(valid, 4 * steps)
         self.assertLess(record["convergence_10"], -0.3)
 
-    def test_a_deeper_and_narrower_network_trains_and_other_sizes_are_refused(self):
+    def test_a_deeper_and_narrower_network_trains_and_the_schedule_names_no_network(self):
         config = training.TrainingConfig(
-            steps=6, pool_size=2, batch_size=2, iteration_budgets=(2,), horizons=(1,), width=8, depth=3, seed=2
+            steps=6, pool_size=2, batch_size=2, iteration_budgets=(2,), horizons=(1,), seed=2
         )
-        trainer = training.Trainer(
-            [small_block(0), small_block(1)], config, training.SceneDistribution(), device=DEVICE
-        )
+        meshes = [small_block(0), small_block(1)]
+        trainer = trainer_of(meshes, config, training.SceneDistribution(), declaration=bundled(8, 3))
         perturb(trainer, 2)
         before = parameters_of(trainer)
         self.assertEqual(sum("blocks." in name and name.endswith("projection.weight") for name in before), 3)
@@ -1980,40 +2054,113 @@ class TestTrainer(unittest.TestCase):
         weights = trainer.weights()
         self.assertEqual(weights.declaration.stages, bundled(8, 3).stages)
         self.assertTrue(all(not np.array_equal(weights.arrays[name], before[name]) for name in before))
-        for settings, message in (
-            ({"width": 12}, "multiple of 8, got 12"),
-            ({"width": 0}, "multiple of 8, got 0"),
-            ({"width": 96.0}, "multiple of 8, got 96.0"),
-            ({"depth": 0}, "at least one graph block, got a depth of 0"),
-            ({"seed": -1}, "nonnegative integer, got -1"),
-        ):
-            with self.subTest(settings=settings), self.assertRaisesRegex(ValueError, message):
-                training.TrainingConfig(**settings)
+        # The network has one name, the declaration of the trainer: the schedule holds no size of it.
+        for size in ("width", "depth"):
+            with self.subTest(size=size), self.assertRaisesRegex(TypeError, f"unexpected keyword argument '{size}'"):
+                training.TrainingConfig(**{size: 8})
+        with self.assertRaisesRegex(ValueError, "nonnegative integer, got -1"):
+            training.TrainingConfig(seed=-1)
         self.assertEqual(training.TrainingConfig().seed, 20261210)
 
-    def test_package_and_trainer_work_where_torch_cannot_be_imported(self):
+    def test_a_trainer_given_a_declaration_trains_that_network_and_its_checkpoint_names_it(self):
+        def build(declaration, **settings):
+            config = training.TrainingConfig(
+                steps=6, pool_size=2, batch_size=2, iteration_budgets=(2,), horizons=(1,), seed=2, **settings
+            )
+            meshes = [small_block(0), small_block(1)]
+            return training.Trainer(
+                meshes, config, training.SceneDistribution(), declaration=declaration, device=DEVICE
+            )
+
+        trainer = build(VARIANT)
+        self.assertIs(trainer.declaration, VARIANT)
+        self.assertEqual(list(trainer.weights().arrays), list(VARIANT.shapes))
+        # The hidden matrices of this network: the encoder, the two rounds and the first layer of each head.
+        muon = sorted(set(VARIANT.shapes) - set(trainer.network.adamw_names))
+        expected = ["direction.0", "encoder", "rounds.0", "rounds.1", "scale_head.0"]
+        self.assertEqual(muon, [f"{name}.weight" for name in expected])
+        # A new network proposes no update: its last direction layer is zero, and the scale starts at ln 3.
+        initial = trainer.weights().arrays
+        self.assertFalse(initial["direction.1.weight"].any() or initial["direction.1.bias"].any())
+        self.assertFalse(initial["scale_head.2.weight"].any())
+        self.assertTrue(np.all(initial["scale_head.2.bias"] == np.float32(math.log(3.0))))
+        perturb(trainer, 2)
+        before = parameters_of(trainer)
+        for _ in range(6):
+            self.assertEqual(trainer.step()["valid_episodes"], 2)
+        after = trainer.weights()
+        self.assertEqual((after.declaration.stages, after.declaration.units), (VARIANT.stages, VARIANT.units))
+        self.assertTrue(all(not np.array_equal(after.arrays[name], before[name]) for name in before))
+
+        # A layer that no step leads from to the update keeps a zero gradient: without a weight decay it rests.
+        first, *later = VARIANT.stages
+        aside = NetworkDeclaration(((*first, ("linear", "aside"), ("store", 2)), *later), VARIANT.units | {"aside": 8})
+        resting = build(aside, weight_decay=0.0)
+        perturb(resting, 2)
+        before = parameters_of(resting)
+        for _ in range(3):
+            self.assertEqual(resting.step()["valid_episodes"], 2)
+        moved = [name for name, array in resting.weights().arrays.items() if not np.array_equal(array, before[name])]
+        self.assertEqual(sorted(set(before) - set(moved)), ["aside.bias", "aside.weight"])
+
+        other = build(None)
+        self.assertEqual(other.declaration.stages, bundled(96, 1).stages)
+        with self.assertRaisesRegex(ValueError, "declare another network than the one that is trained"):
+            other.set_weights(after)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "variant.npz"
+            trainer.save_checkpoint(path)
+            with self.assertRaisesRegex(ValueError, "was written for another network"):
+                other.load_checkpoint(path)
+            again = build(VARIANT)
+            again.load_checkpoint(path)
+            assert_same_state(self, again.state(), trainer.state())
+
+
+class TestWithoutTorch(unittest.TestCase):
+    def test_the_package_runs_where_torch_cannot_be_imported_and_training_says_what_to_install(self):
         # An entry of None in sys.modules makes every import of torch fail, as on a machine without it.
         script = "\n".join(
             (
-                "import sys",
+                "import runpy, sys",
                 "sys.modules['torch'] = None",
-                "import numpy as np",
                 "import newton_solver_fem",
                 "from newton_solver_fem import SceneDistribution, Trainer, TrainingConfig, tetrahedral_block",
+                "from newton_solver_fem.examples import example_soft_baymax_neural as example",
                 "import newton_solver_fem._src.solvers.neural_soft_optimizer.training as training",
                 "assert Trainer is training.Trainer",
-                "config = TrainingConfig(steps=2, pool_size=1, batch_size=1, iteration_budgets=(1,), horizons=(1,), width=8)",
+                "config = TrainingConfig(steps=2, pool_size=1, batch_size=1, iteration_budgets=(1,), horizons=(1,))",
                 "mesh = tetrahedral_block((2, 2, 2), (0.1, 0.1, 0.1))",
-                "trainer = Trainer([mesh], config, SceneDistribution(), device='cpu')",
-                "print(trainer.step()['valid_episodes'], trainer.weights().parameter_count)",
+                "tool = runpy.run_path(sys.argv[1])",
+                "tool['default_meshes'].__globals__['default_meshes'] = lambda rng: ([mesh] * 12, [False] * 12)",
+                "arguments = ['--steps', '2', '--output', 'w.npz', '--checkpoint', 'c.npz', '--device', 'cpu']",
+                "train = example.Example.create_parser().parse_args(['--train-steps', '2', '--device', 'cpu'])",
+                "for build in (",
+                "    lambda: Trainer([mesh], config, SceneDistribution(), device='cpu'),",
+                "    lambda: tool['main'](arguments),",
+                "    lambda: example.network_weights(train),",
+                "):",
+                "    try:",
+                "        build()",
+                "    except ImportError as error:",
+                "        print(error)",
                 "assert sys.modules['torch'] is None",
             )
         )
-        result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+        tool = Path(__file__).resolve().parents[1] / "tools/train_neural_soft_optimizer.py"
+        with tempfile.TemporaryDirectory() as folder:
+            result = subprocess.run(
+                [sys.executable, "-c", script, str(tool)], capture_output=True, text=True, check=False, cwd=folder
+            )
+            self.assertEqual(os.listdir(folder), [])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(
-            result.stdout.split()[-2:], ["1", str(sum(math.prod(s) for s in bundled(8, 1).shapes.values()))]
+        sentence = (
+            "Training the optimizer network needs PyTorch 2.10 or newer (torch.optim.Muon), which is not installed "
+            "here: it is the extra train of this project (uv sync --locked --extra examples --extra train; ./run.sh "
+            'adds it for --train-steps; a Docker image has it when built with --build-arg TRAIN="--extra train"); '
+            "running a network needs none."
         )
+        self.assertEqual(result.stdout.splitlines()[-3:], [sentence] * 3)
 
 
 def tiny_pool(rng):
@@ -2022,6 +2169,7 @@ def tiny_pool(rng):
     return blocks * 4, [True, True] + [False] * 10
 
 
+@needs_torch
 class TestTrainingTool(unittest.TestCase):
     def run_tool(self, folder, steps, *more, log_every=2):
         """Run the tool's ``main`` on the tiny pool; returns its exit code and what it printed."""
@@ -2146,11 +2294,7 @@ class TestTrainingTool(unittest.TestCase):
 
         def spoiled(trainer):
             if trainer.step_count == 5:
-                # Written into the buffer, as a step would leave it: set_weights refuses such parameters.
-                layout = trainer.network.layout
-                buffer = host(trainer.network.parameters)
-                buffer[layout.index[layout.slices["input_encoder.0.weight"].start]] = math.nan
-                trainer.network.parameters.assign(buffer)
+                spoil(trainer, "input_encoder.0.weight", math.nan)
             return step(trainer)
 
         with tempfile.TemporaryDirectory() as folder:
@@ -2300,19 +2444,54 @@ class TestTrainingTool(unittest.TestCase):
             self.assertEqual(code, 0)
             weights = load_weights(Path(folder) / "w.npz")
             self.assertEqual(weights.declaration.stages, bundled(16, 2).stages)
+            # The checkpoint names the network once, by its declaration, and refuses a run of another size.
             _, identity = read_checkpoint(Path(folder) / "c.npz")
-            self.assertEqual(
-                (identity["config"]["width"], identity["config"]["depth"], identity["config"]["seed"]), (16, 2, 3)
-            )
-        for size in (("--width", "12"), ("--depth", "0")):
+            self.assertEqual((identity["declaration"]["units"], identity["config"]["seed"]), (bundled(16, 2).units, 3))
+            self.assertFalse({"width", "depth"} & set(identity["config"]))
+            refused = io.StringIO()
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(refused):
+                self.run_tool(folder, 2, "--width", "16", "--seed", "3")
+            self.assertRegex(refused.getvalue(), "error: Checkpoint .* was written for another network")
+        for size in (("--width", "0"), ("--depth", "0")):
             refused = io.StringIO()
             with tempfile.TemporaryDirectory() as folder, self.subTest(size=size):
                 with self.assertRaises(SystemExit), contextlib.redirect_stderr(refused):
                     self.run_tool(folder, 2, *size)
                 self.assertEqual(os.listdir(folder), [])
-                self.assertIn(
-                    "multiple of 8" if size[0] == "--width" else "at least one graph block", refused.getvalue()
-                )
+                self.assertIn("width and depth must be positive integers", refused.getvalue())
+
+    def test_the_network_of_a_declaration_file_is_trained_and_a_resume_needs_the_same_network(self):
+        with tempfile.TemporaryDirectory() as folder:
+            code, _ = self.run_tool(folder, 4, "--declaration", str(VARIANT_FILE))
+            self.assertEqual(code, 0)
+            weights = load_weights(Path(folder) / "w.npz")
+            self.assertEqual((weights.declaration.stages, weights.declaration.units), (VARIANT.stages, VARIANT.units))
+            self.assert_weights_of_checkpoint(folder, 4)
+            _, identity = read_checkpoint(Path(folder) / "c.npz")
+            self.assertEqual(identity["declaration"]["units"], VARIANT.units)
+            # The checkpoint resumes with the file and refuses the bundled network of a run without it.
+            code, printed = self.run_tool(folder, 4, "--declaration", str(VARIANT_FILE))
+            self.assertEqual(code, 0)
+            self.assertIn("at step 4", printed)
+            refused = io.StringIO()
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(refused):
+                self.run_tool(folder, 4)
+            self.assertRegex(refused.getvalue(), "error: Checkpoint .* was written for another network")
+        # A file names the whole network: a size of the bundled one beside it, or a file without one, ends the tool.
+        with tempfile.TemporaryDirectory() as folder:
+            empty = Path(folder) / "empty.py"
+            empty.write_text("DECLARATION = None\n")
+            for arguments, message in (
+                (("--declaration", str(VARIANT_FILE), "--width", "64"), "--width and --depth size the bundled network"),
+                (("--declaration", str(VARIANT_FILE), "--depth", "1"), "--width and --depth size the bundled network"),
+                (("--declaration", str(empty)), "empty.py names no NetworkDeclaration DECLARATION"),
+            ):
+                refused = io.StringIO()
+                with self.subTest(arguments=arguments):
+                    with self.assertRaises(SystemExit), contextlib.redirect_stderr(refused):
+                        self.run_tool(folder, 4, *arguments)
+                    self.assertEqual(os.listdir(folder), ["empty.py"])
+                    self.assertIn(message, refused.getvalue())
 
     def test_weights_and_checkpoint_are_complete_before_either_replaces_its_earlier_file(self):
         replace = os.replace

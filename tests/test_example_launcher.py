@@ -269,6 +269,25 @@ class TestExampleLauncher(unittest.TestCase):
             ],
         )
 
+    def test_root_wrapper_installs_the_training_extra_only_for_a_run_that_trains(self):
+        for arguments, extras in (
+            (["--train-steps", "5"], ["examples", "train"]),
+            (["--train-steps=5"], ["examples", "train"]),
+            (["--train-iters", "5"], ["examples"]),
+            (["--weights", "--train-steps.npz"], ["examples"]),
+        ):
+            with self.subTest(arguments=arguments):
+                result = subprocess.run(
+                    ["bash", str(self.checkout / "run.sh"), "alpha", *arguments],
+                    cwd=self.directory,
+                    env=self.environment,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                argv = json.loads(result.stdout)
+                self.assertEqual([argv[i + 1] for i, value in enumerate(argv) if value == "--extra"], extras)
+
 
 if __name__ == "__main__":
     unittest.main()

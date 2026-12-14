@@ -20,11 +20,11 @@ from newton_solver_fem import (
     EmbeddedContactSurface,
     EmbeddedPlaneContact,
     LinearTetCut,
+    NetworkDeclaration,
     NetworkWeights,
     SelfContact,
     SolverNeuralSoftOptimizer,
 )
-from newton_solver_fem._src.solvers.neural_soft_optimizer.declaration import bundled
 
 DEVICE = os.environ.get("NEWTON_TEST_DEVICE", "cpu")
 ON_CUDA = wp.get_device(DEVICE).is_cuda
@@ -89,7 +89,7 @@ def random_weights(seed, *, direction_gain=1.0, scale_increment=None, width=96, 
     """
     rng = np.random.default_rng(seed)
     arrays = {}
-    for name, shape in bundled(width, depth).shapes.items():
+    for name, shape in NetworkDeclaration.bundled(width, depth).shapes.items():
         if "norm" in name:
             values = rng.uniform(0.5, 1.5, shape) if name.endswith("weight") else rng.normal(0.0, 0.2, shape)
         else:
@@ -101,7 +101,7 @@ def random_weights(seed, *, direction_gain=1.0, scale_increment=None, width=96, 
     if scale_increment is not None:
         arrays["scale_head.2.weight"][:] = 0.0
         arrays["scale_head.2.bias"][:] = 2.0 * math.atanh(0.5 * (scale_increment + 1.0))
-    return NetworkWeights(bundled(width, depth), arrays)
+    return NetworkWeights(NetworkDeclaration.bundled(width, depth), arrays)
 
 
 class CutBody:

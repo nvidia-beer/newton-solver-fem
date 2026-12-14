@@ -83,8 +83,8 @@ def train_further(weights, args):
     The training is the self-supervised one of ``Trainer``: no data and no reference solver. Every episode is
     the Baymax with the material, damping, gravity, floor and substep of the options, thrown or laid on the
     floor in a random pose, every fifth with a spring pulling at a patch of its surface; all have self-contact.
-    The schedule is the end of a run: all horizons from the start and the contact stiffness in full. The same
-    options on the same device give the same weights bit for bit.
+    The schedule is the end of a run: all horizons from the start and the contact stiffness in full. The network
+    is the one that ``weights`` declare, trained in PyTorch; ``Trainer`` says what to install where it is missing.
     """
     # The scene of the options alone, without what the example does not have: a material that varies over the
     # body, no gravity, a tilted or missing floor, a fixed patch. Every fifth episode has a spring, as a hold pulls.
@@ -103,21 +103,23 @@ def train_further(weights, args):
         spring_probability=0.2,
         fixed_probability=0.0,
     )
-    arrays = weights.arrays
-    if "input_encoder.0.bias" not in arrays:
-        raise ValueError("--train-steps trains weights of the bundled network; these declare another network")
     config = TrainingConfig(
         steps=args.train_steps,
-        width=len(arrays["input_encoder.0.bias"]),
-        depth=sum(name.endswith(".projection.bias") for name in arrays),
         iteration_budgets=(args.solver_iterations,),
         horizon_unlock_steps=1,
         initial_learning_rate=TRAINING_RATE,
         ramp_start=1.0,
     )
     pool = config.pool_size
-    trainer = Trainer([load_baymax()] * pool, config, scenes, self_contact=[True] * pool, device=args.device)
-    trainer.network.set_weights(weights)
+    trainer = Trainer(
+        [load_baymax()] * pool,
+        config,
+        scenes,
+        self_contact=[True] * pool,
+        declaration=weights.declaration,
+        device=args.device,
+    )
+    trainer.set_weights(weights)
     print(f"Training {args.weights} further for {args.train_steps} steps on {pool} Baymax episodes.", flush=True)
     start = perf_counter()
     for step in range(1, args.train_steps + 1):
@@ -385,7 +387,7 @@ class Example(SoftBaymax):
             type=int,
             default=0,
             help="Train the weights further for this many steps on episodes of this Baymax before the body runs; "
-            "about 25 steps per second on an NVIDIA GB10 (default: %(default)s, no training).",
+            "about 30 steps per second on an NVIDIA GB10 (default: %(default)s, no training).",
         )
         parser.add_argument(
             "--save-weights", type=Path, help="Write the weights that step the body to this file, for --weights."

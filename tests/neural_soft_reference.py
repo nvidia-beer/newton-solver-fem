@@ -1,24 +1,25 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 # The network is adapted and modified from NeDO (https://github.com/zhojyu/nedo), Apache-2.0.
-"""Float64 NumPy reference of the optimizer network and of its backward pass, with the small cases the tests share.
+"""Float64 NumPy reference of the optimizer network and of the two rules of its backward pass, with the small cases
+the tests share.
 
-The network reads, for N vertices of B packed episodes, the gradient of the incremental potential, the gradient of
+The network reads, for the N vertices of one episode, the gradient of the incremental potential, the gradient of
 the iteration before and the update of the iteration before, and returns an update [m] per vertex and a new
-logarithm of the step scale [m] per episode and axis. It runs in three stages:
+logarithm of the step scale [m] per axis. It runs in three parts:
 
 * :func:`input_features` scales and clips the inputs; it has no parameters.
-* :func:`head_outputs` holds every parameter: the encoder, the graph blocks, the output LayerNorm and the two
-  heads. It returns a direction in (-1, 1) per vertex and axis and an increment in (-3, 1) per episode and axis.
+* The layers hold every parameter. They give a direction in (-1, 1) per vertex and axis and, through
+  :func:`scale_head`, an increment in (-3, 1) per axis.
 * :func:`compose` adds the increment to the logarithm of the step scale, floors it and scales the direction.
 
-:func:`forward` is their composition. The backward pass of the network is the derivative of that function except
-for three rules, each given here as a function: :func:`neighbour_mean_adjoint`, :func:`normalize_episodes` and
-:func:`normalize_rows`. :func:`expected_parameter_gradient` joins central differences of ``compose`` and of
-``head_outputs`` with those rules into the gradient of every parameter array.
+:func:`forward` writes the layers of the bundled family out by hand, and :func:`declared_forward` is the same
+frame around the stages of any declaration. The backward pass that trains the network is the derivative of that
+function except for two rules, each given here as a function: :func:`normalize_episodes` and
+:func:`normalize_rows`.
 
-The network has fixed rows and no other kind of inactive row: an implementation that keeps unused episodes in its
-arrays is compared on the episodes it uses, packed without the others.
+The network has fixed rows and no other kind of inactive row, and no episode reads another: an implementation
+that packs several episodes into its arrays is compared episode by episode.
 
 The constants below are written out and not imported from the package, so a constant changed there fails the
 comparison with this file.
@@ -31,7 +32,7 @@ the module in float64 on the CPU. Differences of the update are given in units o
 ``exp(new_log_scale)``, in which a direction is of order one.
 
 * :func:`forward`: random weights of widths 8, 16 and 96 at depths 1 and 2, a new network of the module, and the
-  bundled weights on the Baymax mesh of 8,965 vertices. The cases were one episode and three packed episodes; with
+  bundled weights on the Baymax mesh of 8,965 vertices. The cases were one episode and three packed episodes. With
   and without history; no, some and all rows fixed; gradient scales 1e-3, 1 and 50; a zero gradient with and
   without history; a quarter to half of the features beyond 9, where the soft clip saturates; the logarithm of
   the step scale at its floor on all axes and on two of the three. The update differed by at most 6.2e-15 and the
@@ -40,31 +41,27 @@ the module in float64 on the CPU. Differences of the update are given in units o
   file. Every case above was therefore compared twice, with the same result: this file given the float64 tiny
   against the module, and this file as it is against the module given the float32 tiny. In two of the cases the
   two bounds give updates more than a tenth of the step scale apart.
-* The three rules against the autograd functions of the module: at most 2.3e-16, also on a table that is not
-  symmetric, where the rule of the neighbour mean was 0.2 away from the derivative.
-* :func:`expected_parameter_gradient` against autograd, with upstream gradients on the update alone and on both
-  outputs: random weights of widths 8 and 12 at depths 1 and 2 and of width 16 at depth 1, and a new network of
-  the module, on 12 to 36 vertices in one to three episodes with the cases above, with an episode without
-  upstream gradient and with two episodes whose upstream gradients are a factor 1e6 apart; and at width 96 the
-  bundled weights and random ones on 24 vertices. No parameter array differed by more than 7e-9 of its largest
-  entry, and every array that autograd left zero was exactly zero.
+* The two rules against the autograd functions of the module: at most 2.3e-16.
 * The module in float32, the precision it trained and ran in, in the same cases: its update within 3.4e-6 and
-  its logarithm of the step scale within 3e-6 of this file, and every parameter-gradient array of its autograd
-  within 2e-6 of the largest entry of that array in float64. One case was worse, with 4e-5 in the logarithm of the
+  its logarithm of the step scale within 3e-6 of this file. One case was worse, with 4e-5 in the logarithm of the
   step scale: Baymax with a zero gradient and no history. All 8,965 hidden rows are equal there, and their float32
   mean, summed in sequence, was off by 2.6e-4.
 
-The torch module was retired after that comparison. This file is what remains of it as the function the Warp
-kernels of the inference and of the trainer are tested against.
+The Warp kernels of the solver and ``torch_network.TorchNetwork``, the module that the trainer differentiates, are
+tested against this file.
 """
 
 import dataclasses
+import importlib.util
 import math
-from collections.abc import Callable, Mapping, Sequence
+import runpy
+import unittest
+from collections.abc import Mapping
+from pathlib import Path
 
 import numpy as np
 
-from newton_solver_fem._src.solvers.neural_soft_optimizer.declaration import NetworkDeclaration, bundled
+from newton_solver_fem._src.solvers.neural_soft_optimizer.declaration import NetworkDeclaration
 from newton_solver_fem._src.solvers.neural_soft_optimizer.weights import NetworkWeights
 
 SENTINEL = -1
@@ -85,26 +82,8 @@ TINY = float(np.finfo(np.float32).tiny)
 The network runs in float32, where this is the bound that the torch module took from ``torch.finfo``.
 """
 
-DIFFERENCE_STEP = 3.0e-6
-"""Default step of the central differences, in the units of the varied quantity.
-
-Of the steps 1e-4 to 1e-7 this one and 1e-5 came closest to autograd in float64: a larger step leaves the error of
-the difference formula, a smaller one the rounding of the differences.
-"""
-
 Weights = Mapping[str, np.ndarray]
 """Parameters by name: ``NetworkWeights.arrays`` or float64 copies of them."""
-
-
-def episode_rows(episode_sizes: np.ndarray) -> list[slice]:
-    """Rows of each episode in the packed arrays: episode ``e`` holds ``episode_sizes[e]`` consecutive vertices."""
-    ends = np.cumsum(episode_sizes)
-    return [slice(int(end - size), int(end)) for size, end in zip(episode_sizes, ends, strict=True)]
-
-
-def episode_index(episode_sizes: np.ndarray) -> np.ndarray:
-    """Episode of each vertex, shape (N,)."""
-    return np.repeat(np.arange(len(episode_sizes)), episode_sizes)
 
 
 def block_count(weights: Weights) -> int:
@@ -149,98 +128,57 @@ def soft_clip(x: np.ndarray) -> np.ndarray:
     return SOFT_CLIP * np.tanh(x / SOFT_CLIP)
 
 
-def free_rms(gradient: np.ndarray, fixed: np.ndarray, episode_sizes: np.ndarray) -> np.ndarray:
-    """Root mean square of ``gradient`` (N, 3) over the free components of each episode, shape (B,).
+def free_rms(gradient: np.ndarray, fixed: np.ndarray) -> float:
+    """Root mean square of ``gradient`` (N, 3) over the free components of the episode.
 
-    With ``g`` the free rows of episode ``e``, ``p = max |g|`` over their components (1 where that is zero) and
+    With ``g`` the free rows, ``p = max |g|`` over their components (1 where that is zero) and
     ``c = max(3 * number of free rows, 1)``::
 
-        r_e = max(p * sqrt(max(sum((g / p)^2) / c, TINY)), TINY)
+        r = max(p * sqrt(max(sum((g / p)^2) / c, TINY)), TINY)
 
     That is ``sqrt(sum(g^2) / c)``, bounded below by ``TINY``; the division by the peak is the order in which the
     float32 network avoids squares outside its range. Fixed rows do not count.
     """
-    rms = []
-    for rows in episode_rows(episode_sizes):
-        free = gradient[rows][~fixed[rows]]
-        peak = np.abs(free).max(initial=0.0)
-        scaled = free / (peak if peak > 0.0 else 1.0)
-        mean_square = np.square(scaled).sum() / max(free.size, 1)
-        rms.append(max(peak * math.sqrt(max(mean_square, TINY)), TINY))
-    return np.array(rms)
+    free = gradient[~fixed]
+    peak = np.abs(free).max(initial=0.0)
+    scaled = free / (peak if peak > 0.0 else 1.0)
+    mean_square = np.square(scaled).sum() / max(free.size, 1)
+    return max(peak * math.sqrt(max(mean_square, TINY)), TINY)
 
 
-def input_features(
-    fixed: np.ndarray,
-    episode_sizes: np.ndarray,
-    gradient: np.ndarray,
-    last_gradient: np.ndarray,
-    last_update: np.ndarray,
-    log_scale: np.ndarray,
-) -> np.ndarray:
+def input_features(episode: "Episode") -> np.ndarray:
     """The nine inputs of each vertex, shape (N, 9).
 
-    For a free vertex ``i`` of episode ``e``, with ``r_e`` of :func:`free_rms` and the step scale
-    ``s_e = max(exp(log_scale_e), TINY)`` per axis::
+    For a free vertex ``i``, with ``r`` of :func:`free_rms` and the step scale ``s = max(exp(log_scale), TINY)``
+    per axis::
 
-        f_i = [soft_clip(gradient_i / r_e), soft_clip(last_gradient_i / r_e), soft_clip(last_update_i / s_e)]
+        f_i = [soft_clip(gradient_i / r), soft_clip(last_gradient_i / r), soft_clip(last_update_i / s)]
 
     The row of a fixed vertex is zero whatever its inputs hold.
     """
-    segments = episode_index(episode_sizes)
-    free = ~fixed[:, None]
+    free = ~episode.fixed[:, None]
     gradient, last_gradient, last_update = (
-        np.where(free, np.asarray(vector, dtype=np.float64), 0.0) for vector in (gradient, last_gradient, last_update)
+        np.where(free, np.asarray(vector, dtype=np.float64), 0.0)
+        for vector in (episode.gradient, episode.last_gradient, episode.last_update)
     )
-    rms = free_rms(gradient, fixed, episode_sizes)[segments, None]
-    step = np.maximum(np.exp(np.asarray(log_scale, dtype=np.float64)), TINY)[segments]
+    rms = free_rms(gradient, episode.fixed)
+    step = np.maximum(np.exp(np.asarray(episode.log_scale, dtype=np.float64)), TINY)
     return np.concatenate(
         (soft_clip(gradient / rms), soft_clip(last_gradient / rms), soft_clip(last_update / step)), axis=1
     )
 
 
-def neighbour_degree(neighbours: np.ndarray) -> np.ndarray:
-    """Number of entries of each row of the table (N, K) that are not ``SENTINEL``, shape (N,)."""
-    return (neighbours != SENTINEL).sum(axis=1)
+def neighbour_mean(values: np.ndarray, neighbours: np.ndarray) -> np.ndarray:
+    """Mean of the rows of ``values`` (N, W) over the neighbours of each vertex: ``y_i = sum_{j in row i} v_j / d_i``.
 
-
-def neighbour_sum(values: np.ndarray, neighbours: np.ndarray) -> np.ndarray:
-    """Sum of the rows of ``values`` (N, W) over the neighbours of each vertex: ``y_i = sum_{j in row i} v_j``.
-
-    Every row of the table holds at least one vertex.
+    ``d_i`` is the number of entries of row ``i`` of the table (N, K) that are not ``SENTINEL``, the vertex itself
+    included and at least one. In matrix form ``y = D^-1 A v`` with the adjacency ``A`` of the table and
+    ``D = diag(d)``.
     """
     present = neighbours != SENTINEL
     degree = present.sum(axis=1)
     # Selecting row-major lists the neighbours of vertex 0, then those of vertex 1 and so on.
-    return np.add.reduceat(values[neighbours[present]], np.cumsum(degree) - degree, axis=0)
-
-
-def neighbour_mean(values: np.ndarray, neighbours: np.ndarray) -> np.ndarray:
-    """Mean of the rows of ``values`` (N, W) over the neighbours of each vertex: ``y_i = sum_{j in row i} v_j / d_i``.
-
-    ``d_i`` is the number of neighbours in row ``i``, the vertex itself included. In matrix form ``y = D^-1 A v``
-    with the adjacency ``A`` of the table and ``D = diag(d)``.
-    """
-    return neighbour_sum(values, neighbours) / neighbour_degree(neighbours)[:, None]
-
-
-def neighbour_mean_adjoint(gradient: np.ndarray, neighbours: np.ndarray) -> np.ndarray:
-    """Backward rule of the neighbour mean: ``a_i = sum_{j in row i} g_j / d_j`` for ``gradient`` (N, W).
-
-    In matrix form ``a = A D^-1 g``: the gradient is divided by the degree of its own vertex and then gathered
-    over the rows of the table, the same gather as in the forward pass. The derivative of the mean is
-    ``(D^-1 A)^T g = A^T D^-1 g``, a scatter. The two agree exactly when the table is symmetric, which every table
-    of a mesh is; for another table the rule is not the derivative.
-    """
-    return neighbour_sum(gradient / neighbour_degree(neighbours)[:, None], neighbours)
-
-
-def is_symmetric(neighbours: np.ndarray) -> bool:
-    """True when vertex ``j`` is in the row of ``i`` exactly when ``i`` is in the row of ``j``."""
-    present = neighbours != SENTINEL
-    rows = np.repeat(np.arange(len(neighbours)), present.sum(axis=1))
-    pairs = set(zip(rows.tolist(), neighbours[present].tolist(), strict=True))
-    return all((column, row) in pairs for row, column in pairs)
+    return np.add.reduceat(values[neighbours[present]], np.cumsum(degree) - degree, axis=0) / degree[:, None]
 
 
 def input_encoder(weights: Weights, features: np.ndarray) -> np.ndarray:
@@ -265,99 +203,53 @@ def graph_block(weights: Weights, block: int, hidden: np.ndarray, neighbours: np
     return hidden + linear(weights, f"{prefix}.mlp.2", wide)
 
 
-def episode_mean(values: np.ndarray, episode_sizes: np.ndarray) -> np.ndarray:
-    """Mean of the rows of ``values`` (N, W) over all vertices of each episode, fixed ones included, shape (B, W)."""
-    return np.stack([values[rows].mean(axis=0) for rows in episode_rows(episode_sizes)])
-
-
 def direction_head(weights: Weights, hidden: np.ndarray) -> np.ndarray:
     """Direction of each vertex (N, 3) from the normalised hidden state: ``d = tanh(W_2 silu(W_0 h + b_0) + b_2)``."""
     return np.tanh(linear(weights, "direction_head.2", silu(linear(weights, "direction_head.0", hidden))))
 
 
-def scale_head(weights: Weights, hidden: np.ndarray, episode_sizes: np.ndarray) -> np.ndarray:
-    """Increment of the logarithm of the step scale of each episode, shape (B, 3).
+def scale_head(weights: Weights, pooled: np.ndarray) -> np.ndarray:
+    """Increment of the logarithm of the step scale, shape (3,), from the pooled row.
 
-    With ``q_e`` the :func:`episode_mean` of the normalised hidden state and
-    ``z_e = W_2 silu(W_0 q_e + b_0) + b_2``::
+    With ``q`` the mean of the pooled rows over all vertices, fixed ones included, and
+    ``z = W_2 silu(W_0 q + b_0) + b_2``::
 
-        c_e = 2 tanh(z_e / 2) - 1
+        c = 2 tanh(z / 2) - 1
 
     which lies in (-3, 1).
     """
-    pooled = episode_mean(hidden, episode_sizes)
     logits = linear(weights, "scale_head.2", silu(linear(weights, "scale_head.0", pooled)))
     return 2.0 * np.tanh(logits / 2.0) - 1.0
 
 
-def head_outputs(
-    weights: Weights, neighbours: np.ndarray, episode_sizes: np.ndarray, features: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """The part of the network that holds its parameters: features (N, 9) to direction and increment.
+def compose(episode: "Episode", direction: np.ndarray, increment: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Update (N, 3) and new logarithm of the step scale (3,) from the direction and the increment.
 
-    The hidden state is the :func:`input_encoder` of the features, passed through every :func:`graph_block` and
-    the LayerNorm ``output_norm``. Fixed vertices take part like free ones, with their zero features.
+    For a free vertex ``i``, per axis::
 
-    Returns:
-        The direction of :func:`direction_head`, shape (N, 3), and the increment of :func:`scale_head`, shape
-        (B, 3).
-    """
-    hidden = input_encoder(weights, features)
-    for block in range(block_count(weights)):
-        hidden = graph_block(weights, block, hidden, neighbours)
-    hidden = layer_norm(weights, "output_norm", hidden)
-    return direction_head(weights, hidden), scale_head(weights, hidden, episode_sizes)
-
-
-def compose(
-    fixed: np.ndarray, episode_sizes: np.ndarray, log_scale: np.ndarray, direction: np.ndarray, increment: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """Update (N, 3) and new logarithm of the step scale (B, 3) from the direction and the increment.
-
-    For episode ``e`` and a free vertex ``i`` of it, per axis::
-
-        new_log_scale_e = max(log_scale_e + c_e, MIN_LOG_SCALE)
-        update_i = exp(new_log_scale_e) * d_i
+        new_log_scale = max(log_scale + c, MIN_LOG_SCALE)
+        update_i = exp(new_log_scale) * d_i
 
     The update of a fixed vertex is zero.
     """
-    new_log_scale = np.maximum(np.asarray(log_scale, dtype=np.float64) + increment, MIN_LOG_SCALE)
-    scaled = np.exp(new_log_scale)[episode_index(episode_sizes)] * direction
-    return np.where(fixed[:, None], 0.0, scaled), new_log_scale
+    new_log_scale = np.maximum(np.asarray(episode.log_scale, dtype=np.float64) + increment, MIN_LOG_SCALE)
+    return np.where(episode.fixed[:, None], 0.0, np.exp(new_log_scale) * direction), new_log_scale
 
 
-def forward(
-    weights: Weights,
-    neighbours: np.ndarray,
-    fixed: np.ndarray,
-    episode_sizes: np.ndarray,
-    gradient: np.ndarray,
-    last_gradient: np.ndarray,
-    last_update: np.ndarray,
-    log_scale: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Update and new logarithm of the step scale of B packed episodes with N vertices in total, in float64.
+def forward(weights: Weights, episode: "Episode") -> tuple[np.ndarray, np.ndarray]:
+    """Update [m], shape (N, 3), and new logarithm of the step scale, shape (3,), of the bundled family in float64.
 
-    Args:
-        weights: Parameters by name, see :data:`Weights`; width and depth follow from them.
-        neighbours: Neighbour table, integers of shape (N, K): row ``i`` lists vertex ``i`` and every vertex it
-            shares an edge with, by their index in the packed arrays, and ``SENTINEL`` in its unused slots. No row
-            links two episodes.
-        fixed: True where a vertex is held, shape (N,).
-        episode_sizes: Number of vertices of each episode, positive integers of shape (B,) with sum N; the
-            vertices of an episode are consecutive.
-        gradient: Gradient of the incremental potential at the current iterate [N], shape (N, 3).
-        last_gradient: Gradient at the iterate before [N], shape (N, 3); zero in the first iteration.
-        last_update: Update of the iteration before [m], shape (N, 3); zero in the first iteration.
-        log_scale: Logarithm of the step scale [m] per episode and axis, shape (B, 3).
-
-    Returns:
-        The update [m], shape (N, 3), and the new logarithm of the step scale, shape (B, 3).
+    The hidden state is the :func:`input_encoder` of the :func:`input_features`, passed through every
+    :func:`graph_block` and the LayerNorm ``output_norm``; the :func:`direction_head` reads its rows and the
+    :func:`scale_head` their mean, and :func:`compose` gives the outputs. Width and depth follow from ``weights``.
+    Fixed vertices take part like free ones, with their zero features.
     """
-    _check_batch(neighbours, fixed, episode_sizes, (gradient, last_gradient, last_update), log_scale)
-    features = input_features(fixed, episode_sizes, gradient, last_gradient, last_update, log_scale)
-    direction, increment = head_outputs(weights, neighbours, episode_sizes, features)
-    return compose(fixed, episode_sizes, log_scale, direction, increment)
+    neighbours = neighbour_table(episode.edges, len(episode.fixed))
+    hidden = input_encoder(weights, input_features(episode))
+    for block in range(block_count(weights)):
+        hidden = graph_block(weights, block, hidden, neighbours)
+    hidden = layer_norm(weights, "output_norm", hidden)
+    return compose(episode, direction_head(weights, hidden), scale_head(weights, hidden.mean(axis=0)))
 
 
 FUNCTIONS = {"silu": silu, "gelu": gelu, "relu": lambda u: np.maximum(u, 0.0), "tanh": np.tanh}
@@ -406,29 +298,25 @@ def float64_stages(stages, parameters, x, sources=None, epsilon=LAYER_NORM_EPSIL
     return result
 
 
-def declared_forward(
-    stages,
-    weights: Weights,
-    neighbours: np.ndarray,
-    fixed: np.ndarray,
-    gradient: np.ndarray,
-    last_gradient: np.ndarray,
-    last_update: np.ndarray,
-    log_scale: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Update (N, 3) and new logarithm of the step scale (3,) of one mesh for the ``stages`` of any declaration.
+def declared_forward(stages, weights: Weights, episode: "Episode") -> tuple[np.ndarray, np.ndarray]:
+    """The outputs of :func:`forward` for the ``stages`` of any declaration.
 
     The frame of ``declaration.py`` in float64 around :func:`float64_stages`: the features of
-    :func:`input_features`, the scale head on the pooled row and :func:`compose`. The other arguments are those of
-    :func:`forward` for one episode, with ``log_scale`` of shape (3,).
+    :func:`input_features`, the :func:`scale_head` on the pooled row and :func:`compose`.
     """
-    sizes = np.array([len(fixed)])
-    features = input_features(fixed, sizes, gradient, last_gradient, last_update, log_scale[None])
-    result = float64_stages(stages, weights, features, [row[row != SENTINEL] for row in neighbours])
-    logits = linear(weights, "scale_head.2", silu(linear(weights, "scale_head.0", result["pooled"])))
-    increment = 2.0 * np.tanh(logits / 2.0) - 1.0
-    update, new_log_scale = compose(fixed, sizes, log_scale[None], result["outputs"], increment[None])
-    return update, new_log_scale[0]
+    neighbours = neighbour_table(episode.edges, len(episode.fixed))
+    sources = [row[row != SENTINEL] for row in neighbours]
+    result = float64_stages(stages, weights, input_features(episode), sources)
+    return compose(episode, result["outputs"], scale_head(weights, result["pooled"]))
+
+
+def expected(weights: NetworkWeights, episode: "Episode") -> tuple[np.ndarray, np.ndarray]:
+    """:func:`declared_forward` of the declaration and the arrays of ``weights``.
+
+    NumPy warns where the inputs of a case are not finite; the outputs are compared as they come.
+    """
+    with np.errstate(invalid="ignore", over="ignore"):
+        return declared_forward(weights.declaration.stages, weights.arrays, episode)
 
 
 def unit_length(values: np.ndarray) -> np.ndarray:
@@ -447,15 +335,13 @@ def unit_length(values: np.ndarray) -> np.ndarray:
 def normalize_episodes(gradient: np.ndarray, episode_sizes: np.ndarray) -> np.ndarray:
     """Backward rule at the direction: the rows of each episode of ``gradient`` (N, 3) get :func:`unit_length`.
 
-    In the forward pass the direction passes unchanged. In the backward pass the gradient that reaches it is
-    replaced, episode by episode, by itself divided by its Euclidean norm over the 3 * size entries of the
-    episode. The loss of an episode scales with its mass, stiffness and time step; after the rule every episode
-    of a batch weighs the same. An episode whose gradient is zero keeps a zero gradient.
+    Episode ``e`` holds ``episode_sizes[e]`` consecutive rows. In the forward pass the direction passes unchanged.
+    In the backward pass the gradient that reaches it is replaced, episode by episode, by itself divided by its
+    Euclidean norm over the 3 * size entries of the episode. The loss of an episode scales with its mass,
+    stiffness and time step; after the rule every episode of a batch weighs the same. An episode whose gradient
+    is zero keeps a zero gradient.
     """
-    normalized = np.empty_like(gradient, dtype=np.float64)
-    for rows in episode_rows(episode_sizes):
-        normalized[rows] = unit_length(gradient[rows])
-    return normalized
+    return np.concatenate([unit_length(part) for part in np.split(gradient, np.cumsum(episode_sizes)[:-1])])
 
 
 def normalize_rows(gradient: np.ndarray) -> np.ndarray:
@@ -465,159 +351,6 @@ def normalize_rows(gradient: np.ndarray) -> np.ndarray:
     increment of an episode is replaced by itself divided by its Euclidean norm over the three axes.
     """
     return np.stack([unit_length(row) for row in gradient])
-
-
-def head_gradients(
-    fixed: np.ndarray,
-    episode_sizes: np.ndarray,
-    log_scale: np.ndarray,
-    direction: np.ndarray,
-    increment: np.ndarray,
-    update_gradient: np.ndarray,
-    log_scale_gradient: np.ndarray,
-    *,
-    step: float = DIFFERENCE_STEP,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Gradients that the backward pass of the network hands to the direction and to the increment.
-
-    The upstream gradients ``update_gradient`` (N, 3) and ``log_scale_gradient`` (B, 3) are pulled back through
-    :func:`compose` by central differences with ``step``, then normalised with :func:`normalize_episodes` and
-    :func:`normalize_rows`. The derivative of the floor is zero below it and one above it. At the floor itself it
-    does not exist (torch took one there), so a sum ``log_scale + increment`` within ``step`` of ``MIN_LOG_SCALE``
-    is refused.
-
-    Returns:
-        The gradient with respect to the direction, shape (N, 3), and to the increment, shape (B, 3).
-    """
-    log_scale = np.asarray(log_scale, dtype=np.float64)
-    if np.any(np.abs(log_scale + increment - MIN_LOG_SCALE) <= step):
-        raise ValueError(f"A step scale lies within {step} of its floor, where its derivative does not exist.")
-    upstream = (np.asarray(update_gradient, dtype=np.float64), np.asarray(log_scale_gradient, dtype=np.float64))
-    if upstream[0].shape != direction.shape or upstream[1].shape != increment.shape:
-        raise ValueError(
-            f"The upstream gradients need the shapes {direction.shape} and {increment.shape}, got "
-            f"{upstream[0].shape} and {upstream[1].shape}."
-        )
-    to_direction = _pull_back(
-        lambda trial: compose(fixed, episode_sizes, log_scale, trial, increment), direction, upstream, step
-    )
-    to_increment = _pull_back(
-        lambda trial: compose(fixed, episode_sizes, log_scale, direction, trial), increment, upstream, step
-    )
-    return normalize_episodes(to_direction, episode_sizes), normalize_rows(to_increment)
-
-
-def expected_parameter_gradient(
-    weights: Weights,
-    neighbours: np.ndarray,
-    fixed: np.ndarray,
-    episode_sizes: np.ndarray,
-    gradient: np.ndarray,
-    last_gradient: np.ndarray,
-    last_update: np.ndarray,
-    log_scale: np.ndarray,
-    update_gradient: np.ndarray,
-    log_scale_gradient: np.ndarray,
-    *,
-    step: float = DIFFERENCE_STEP,
-) -> dict[str, np.ndarray]:
-    """Gradient of every parameter array that the backward pass of the network produces, in float64.
-
-    The first eight arguments are those of :func:`forward`. ``update_gradient`` (N, 3) and ``log_scale_gradient``
-    (B, 3) are the upstream gradients of a loss with respect to the update and to the new logarithm of the step
-    scale; the trainer sends the gradient of the potential at the updated positions as the first and zero as the
-    second.
-
-    The result is built in two steps. :func:`head_gradients` gives the gradients ``a`` (N, 3) at the direction
-    and ``b`` (B, 3) at the increment, which carry the two normalisation rules. Then, for every entry ``t`` of
-    every parameter array, the central difference of :func:`head_outputs` with ``step`` gives::
-
-        gradient_t = sum(a * d direction / d t) + sum(b * d increment / d t)
-
-    The inputs receive no gradient. :func:`head_outputs` is differentiated as it stands, which is the backward
-    pass of the network only for a symmetric neighbour table, see :func:`neighbour_mean_adjoint`; another table
-    is refused.
-
-    One call evaluates :func:`head_outputs` twice per parameter, which is affordable for tiny networks only.
-    Measured on the aarch64 development machine: about 0.14 s at width 8 and depth 1 with 12 vertices, 0.6 s at
-    width 16 and depth 1 with 12 vertices and 1.0 s with 30, 1.5 s at width 12 and depth 2 with 30 vertices, and
-    two minutes at width 96 and depth 1 with 24 vertices. For the accuracy against autograd see the module
-    docstring.
-
-    Returns:
-        One float64 array per entry of ``weights``, of the same shape.
-    """
-    _check_batch(neighbours, fixed, episode_sizes, (gradient, last_gradient, last_update), log_scale)
-    if not is_symmetric(neighbours):
-        raise ValueError("The neighbour table is not symmetric, so the backward rule of its mean is not a derivative.")
-    features = input_features(fixed, episode_sizes, gradient, last_gradient, last_update, log_scale)
-    parameters = {name: np.array(array, dtype=np.float64) for name, array in weights.items()}
-    direction, increment = head_outputs(parameters, neighbours, episode_sizes, features)
-    cotangents = head_gradients(
-        fixed, episode_sizes, log_scale, direction, increment, update_gradient, log_scale_gradient, step=step
-    )
-
-    def gradient_of(name: str) -> np.ndarray:
-        def outputs(trial: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-            return head_outputs({**parameters, name: trial}, neighbours, episode_sizes, features)
-
-        return _pull_back(outputs, parameters[name], cotangents, step)
-
-    return {name: gradient_of(name) for name in parameters}
-
-
-def _pull_back(
-    function: Callable[[np.ndarray], Sequence[np.ndarray]],
-    point: np.ndarray,
-    cotangents: Sequence[np.ndarray],
-    step: float,
-) -> np.ndarray:
-    """Pull ``cotangents`` back through ``function`` at ``point`` by central differences, shape of ``point``.
-
-    Entry ``t`` of the result is ``sum_k sum(cotangents[k] * d outputs[k] / d point_t)``. The outputs at
-    ``point_t + step`` and ``point_t - step`` are subtracted before they are weighted, so an output that an entry
-    does not reach adds exactly zero instead of the rounding of a large sum.
-    """
-    gradient = np.empty_like(point)
-    trial = point.copy()
-    for index in np.ndindex(point.shape):
-        trial[index] = point[index] + step
-        above = function(trial)
-        trial[index] = point[index] - step
-        below = function(trial)
-        trial[index] = point[index]
-        gradient[index] = sum(
-            np.vdot(cotangent, high - low) for cotangent, high, low in zip(cotangents, above, below, strict=True)
-        ) / (2.0 * step)
-    return gradient
-
-
-def _check_batch(
-    neighbours: np.ndarray,
-    fixed: np.ndarray,
-    episode_sizes: np.ndarray,
-    vectors: Sequence[np.ndarray],
-    log_scale: np.ndarray,
-) -> None:
-    """Refuse packed arrays whose shapes or types do not fit each other or whose table links two episodes."""
-    episode_sizes = np.asarray(episode_sizes)
-    if episode_sizes.ndim != 1 or not np.issubdtype(episode_sizes.dtype, np.integer) or np.any(episode_sizes < 1):
-        raise ValueError(f"Episode sizes must be positive integers of shape (B,), got {episode_sizes!r}.")
-    count = int(episode_sizes.sum())
-    if fixed.shape != (count,) or fixed.dtype != np.bool_:
-        raise ValueError(f"The fixed mask must be boolean of shape ({count},), got {fixed.dtype} {fixed.shape}.")
-    if any(np.shape(vector) != (count, 3) for vector in vectors):
-        raise ValueError(f"Gradient, last gradient and last update need shape ({count}, 3).")
-    if np.shape(log_scale) != (len(episode_sizes), 3):
-        raise ValueError(f"The step scale needs shape ({len(episode_sizes)}, 3), got {np.shape(log_scale)}.")
-    if neighbours.ndim != 2 or len(neighbours) != count or not np.issubdtype(neighbours.dtype, np.integer):
-        raise ValueError(f"The neighbour table must hold integers in {count} rows, got {neighbours.shape}.")
-    present = neighbours != SENTINEL
-    if not present.any(axis=1).all() or neighbours[present].min() < 0 or neighbours[present].max() >= count:
-        raise ValueError(f"Every row of the neighbour table must list at least one of the {count} vertices.")
-    segments = episode_index(episode_sizes)
-    if np.any(segments[neighbours[present]] != np.repeat(segments, present.sum(axis=1))):
-        raise ValueError("A row of the neighbour table lists a vertex of another episode.")
 
 
 def drawn_weights(rng: np.random.Generator, declaration: NetworkDeclaration) -> NetworkWeights:
@@ -671,7 +404,7 @@ def drawn_declaration(rng: np.random.Generator) -> NetworkDeclaration:
             steps.append(("add", index - 1))
         if rng.random() < 0.7:
             units |= {f"wide.{index}": int(rng.choice((width, 128, 512))), f"narrow.{index}": width}
-            steps += [("keep",), ("layer_norm", f"norm.{index}"), ("linear", f"wide.{index}"), activation()]
+            steps += [("keep",), ("layer_norm", f"norms.{index}"), ("linear", f"wide.{index}"), activation()]
             steps += [("linear", f"narrow.{index}"), ("add",)]
         if rng.random() < 0.5:
             steps += [("layer_norm",), activation()]
@@ -684,9 +417,41 @@ def drawn_declaration(rng: np.random.Generator) -> NetworkDeclaration:
     return NetworkDeclaration(stages, units)
 
 
+EVERY_STEP = NetworkDeclaration(
+    (
+        (("input", 9), ("linear", "a"), ("silu",), ("store", 0), ("layer_norm", "norm"), ("gelu",), ("store", 1)),
+        (
+            ("neighbour_mean", 1, 32),
+            ("linear", "b"),
+            ("relu",),
+            ("keep",),
+            ("linear", "c"),
+            ("tanh",),
+            ("add",),
+            ("layer_norm",),
+            ("pool",),
+            ("store", 2),
+        ),
+        (("neighbour_mean", 0, 32), ("linear", "d"), ("add", 2), ("linear", "e"), ("tanh",), ("output", 3)),
+    ),
+    {"a": 32, "b": 32, "c": 32, "d": 32, "e": 3, "scale_head.0": 32},
+)
+"""Every kind of step of a declaration in one network that both sets of kernels take.
+
+Slot 0 is read two stages behind its ``"store"`` and by a ``"neighbour_mean"`` alone: a reader that lost sight of
+it in the stage between would write other rows into its memory."""
+
+
+VARIANT = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/network_variant.py"))["DECLARATION"]
+"""The second declaration of the repository."""
+
+needs_torch = unittest.skipUnless(importlib.util.find_spec("torch") is not None, "Install the train extra for PyTorch")
+"""Skips the tests that train the optimizer network where torch is not installed."""
+
+
 def random_weights(rng: np.random.Generator, width: int, depth: int) -> NetworkWeights:
     """:func:`drawn_weights` of the bundled family at ``width`` and ``depth``."""
-    return drawn_weights(rng, bundled(width, depth))
+    return drawn_weights(rng, NetworkDeclaration.bundled(width, depth))
 
 
 def grid_tetrahedra(cells: tuple[int, int, int]) -> np.ndarray:
@@ -748,26 +513,6 @@ class Episode:
     """Logarithm of the step scale [m] per axis, float32 of shape (3,)."""
 
 
-@dataclasses.dataclass(frozen=True, eq=False)
-class Batch:
-    """Packed episodes; the fields are the arguments of :func:`forward` after the weights, in its order."""
-
-    neighbours: np.ndarray
-    """Neighbour table of all N vertices, int32 of shape (N, K)."""
-    fixed: np.ndarray
-    """True where a vertex is held, shape (N,)."""
-    episode_sizes: np.ndarray
-    """Number of vertices of each episode, int32 of shape (B,)."""
-    gradient: np.ndarray
-    """Gradient of the incremental potential [N], float32 of shape (N, 3)."""
-    last_gradient: np.ndarray
-    """Gradient at the iterate before [N], float32 of shape (N, 3)."""
-    last_update: np.ndarray
-    """Update of the iteration before [m], float32 of shape (N, 3)."""
-    log_scale: np.ndarray
-    """Logarithm of the step scale [m] per episode and axis, float32 of shape (B, 3)."""
-
-
 def random_episode(
     rng: np.random.Generator,
     tetrahedra: np.ndarray,
@@ -805,22 +550,4 @@ def random_episode(
         last_gradient.astype(np.float32),
         last_update.astype(np.float32),
         log_scale.astype(np.float32),
-    )
-
-
-def pack(episodes: Sequence[Episode]) -> Batch:
-    """Join ``episodes`` into one batch: the vertices of each follow those of the episodes before."""
-    tables = [neighbour_table(episode.edges, len(episode.fixed)) for episode in episodes]
-    sizes = np.array([len(table) for table in tables], dtype=np.int32)
-    neighbours = np.full((int(sizes.sum()), max(table.shape[1] for table in tables)), SENTINEL, dtype=np.int32)
-    for rows, table in zip(episode_rows(sizes), tables, strict=True):
-        neighbours[rows, : table.shape[1]] = np.where(table == SENTINEL, SENTINEL, table + rows.start)
-    return Batch(
-        neighbours,
-        np.concatenate([episode.fixed for episode in episodes]),
-        sizes,
-        np.concatenate([episode.gradient for episode in episodes]),
-        np.concatenate([episode.last_gradient for episode in episodes]),
-        np.concatenate([episode.last_update for episode in episodes]),
-        np.stack([episode.log_scale for episode in episodes]),
     )

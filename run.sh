@@ -10,4 +10,7 @@ if [[ ${1:-} == --list || ${1:-} == --help || ${1:-} == -h ]]; then
     exec python3 "$project_dir/src/$package/examples/__main__.py" "$@"
 fi
 
-exec uv run --project "$project_dir" --locked --extra examples python -m "$package.examples" "$@"
+# Torch, the extra "train", is added for a run that names --train-steps, with which soft_baymax_neural trains.
+extras=(--extra examples)
+[[ " $* " != *" --train-steps"[=\ ]* ]] || extras+=(--extra train)
+exec uv run --project "$project_dir" --locked "${extras[@]}" python -m "$package.examples" "$@"

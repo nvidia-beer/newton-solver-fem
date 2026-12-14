@@ -116,6 +116,9 @@ STEPS = {
 FIRST_STEPS = ("input", "lanes", "neighbour_mean")
 """The steps a stage begins with, and only begins with."""
 
+SLOT_READERS = ("neighbour_mean", "add")
+"""The steps that read a slot, which they name by their first argument; an ``"add"`` without one reads none."""
+
 LEAVING_STEPS = ("output", "store", "pool")
 """The steps through which something leaves a stage; the last step is one of them."""
 
@@ -440,7 +443,7 @@ def _write(steps, shapes, parameters, block_dim: int, epsilon: float, guard: boo
                     raise ValueError(f'A "lanes" step hands over at most 16 columns, got {columns}.')
                 needs["lanes"] = columns
                 lines += ["float v0[8];", "copy<8>(v0, inputs);"]
-            else:
+            elif kind == "neighbour_mean":
                 read_slots.add(arguments[0])
                 needs["neighbours"] = True
                 place = slot(arguments[0], columns)
@@ -448,6 +451,8 @@ def _write(steps, shapes, parameters, block_dim: int, epsilon: float, guard: boo
                 lines.append(
                     f"neighbour_mean<{columns // 8}>(v0, {place}, neighbours, trips, inverse_degree, slots, tid);"
                 )
+            else:
+                raise ValueError(f'The tensor-core kernels have no code for a stage that begins with "{kind}".')
             continue
         fragments = _padded(columns) // 8
         if kind == "linear":
@@ -568,8 +573,10 @@ def _write(steps, shapes, parameters, block_dim: int, epsilon: float, guard: boo
                 raise ValueError(f'A stage has one "output" step, of 1 to {columns} columns here, got {first}.')
             needs["outputs"] = first
             lines.append(f"store_output<{fragments}>(outputs, {first}, rows, tid, {value});")
-        else:
+        elif kind in FIRST_STEPS:
             raise ValueError(f'The step "{kind}" can only be the first of a stage.')
+        else:
+            raise ValueError(f'The tensor-core kernels have no code for the step "{kind}".')
     if value is None or count["w"] == 0:
         raise ValueError("A stage needs a first step and at least one linear layer.")
     if steps[-1][0] not in LEAVING_STEPS:

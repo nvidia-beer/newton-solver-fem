@@ -22,10 +22,12 @@ holds no native code. One evaluation of the bundled network, of two stages, is f
 
 What the kernels take. A declaration within the limits of ``tensor_cores/stage.py``: rows of a multiple of 32
 columns in the slots and of a multiple of 16 at a LayerNorm, a layer of more than 256 units only between two
-others with an activation, a ``"pool"`` right behind a LayerNorm that is folded or has no name. The bundled
-family fits at widths 32 to 256 in steps of 32 and at any depth. The scale head takes up to ``MAX_BLOCK``
-units. :func:`check_support` gives the reason for a declaration that does not fit, and the float32 kernels of
-``network.py`` evaluate it.
+others with an activation, a ``"pool"`` right behind a LayerNorm that is folded or has no name. Every stage
+holds a ``"linear"`` and ends with ``"store"``, ``"pool"`` or ``"output"``, stores to no slot that it reads, and
+finds rows of one size in all slots it reads and stores. The slots are one array indexed by their number, so
+the largest number sets its size. The bundled family fits at widths 32 to 256 in steps of 32 and at any depth.
+The scale head takes up to ``MAX_BLOCK`` units. :func:`check_support` gives the reason for a declaration that
+does not fit, and the float32 kernels of ``network.py`` evaluate it.
 
 Sums. A sum over the threads of a block is a Warp tile: ``wp.tile_sum(wp.tile(x))[0]`` is the sum of ``x`` over
 the block, the same in every thread and added in the same order in every run. Nothing of this module is added

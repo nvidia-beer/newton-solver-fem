@@ -43,7 +43,7 @@ import numpy as np
 import warp as wp
 
 from ...tensor_cores.mlp import activate
-from ...tensor_cores.stage import ACTIVATIONS
+from ...tensor_cores.stage import ACTIVATIONS, SLOT_READERS
 from .declaration import FEATURE_COUNT
 from .weights import LAYER_NORM_EPSILON, MIN_LOG_SCALE, NetworkWeights
 
@@ -509,7 +509,7 @@ class ReferenceNetwork:
 
         def read_later(holder) -> bool:
             """Whether a step still to come reads the slot ``holder``, or for ``None`` the kept value, as it is now."""
-            reads = [("add",)] if holder is None else [("add", holder), ("neighbour_mean", holder)]
+            reads = [("add",)] if holder is None else [(kind, holder) for kind in SLOT_READERS]
             for step in steps if holder is None else itertools.chain(steps, *later):
                 if step[:2] in reads:
                     return True
@@ -581,6 +581,8 @@ class ReferenceNetwork:
                         (_pool_mean, pooled_columns, [partial, count], [pooled]),
                         (_scale_hidden, units, [pooled, *scale_0], [self._scale_hidden]),
                     ]
+                else:
+                    raise ValueError(f'The float32 kernels have no launch for the step "{kind}".')
         self._stages = launches
         self._launches = None
 

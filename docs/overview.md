@@ -68,7 +68,9 @@ recorded motion is needed. Training throws random bodies about (falling,
 spinning, stretched, pulled by springs), lets the network step them, and
 rewards steps that lower $G$. The bundled weights were trained this way, and
 `soft_baymax_neural --train-steps N` continues that training on the Baymax
-before the window opens.
+before the window opens. PyTorch differentiates the network while it trains,
+as a module built from the same declaration that the solver runs; running
+the weights is Warp alone and needs no torch.
 
 ## 4. Keeping the body out of itself
 

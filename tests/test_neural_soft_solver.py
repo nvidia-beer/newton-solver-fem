@@ -23,9 +23,8 @@ import numpy as np
 import warp as wp
 
 import newton_solver_fem
-from newton_solver_fem import boundary_faces, load_weights
+from newton_solver_fem import NetworkDeclaration, boundary_faces, load_weights
 from newton_solver_fem._src.solvers.neural_soft_optimizer import solver as solver_module
-from newton_solver_fem._src.solvers.neural_soft_optimizer.declaration import bundled
 from newton_solver_fem._src.solvers.neural_soft_optimizer.detection import SurfaceContactDetector
 from newton_solver_fem._src.solvers.neural_soft_optimizer.energy import IncrementalPotential, area_lumped_stiffness
 from newton_solver_fem._src.solvers.neural_soft_optimizer.network import ReferenceNetwork
@@ -144,7 +143,7 @@ def random_weights(seed, width=96, depth=1, *, direction_gain=1.0, scale_increme
     """
     rng = np.random.default_rng(seed)
     arrays = {}
-    for name, shape in bundled(width, depth).shapes.items():
+    for name, shape in NetworkDeclaration.bundled(width, depth).shapes.items():
         if "norm" in name:
             values = rng.uniform(0.5, 1.5, shape) if name.endswith("weight") else rng.normal(0.0, 0.2, shape)
         else:
@@ -157,7 +156,7 @@ def random_weights(seed, width=96, depth=1, *, direction_gain=1.0, scale_increme
         # The increment is 2 tanh(z / 2) - 1 for the output z of the scale head.
         arrays["scale_head.2.weight"][:] = 0.0
         arrays["scale_head.2.bias"][:] = 2.0 * math.atanh(0.5 * (scale_increment + 1.0))
-    return NetworkWeights(bundled(width, depth), arrays)
+    return NetworkWeights(NetworkDeclaration.bundled(width, depth), arrays)
 
 
 def network_name(device, width, depth):
@@ -181,7 +180,6 @@ import newton
 import numpy as np
 
 import newton_solver_fem
-from newton_solver_fem._src.solvers.neural_soft_optimizer.declaration import bundled
 
 rng = np.random.default_rng(0)
 points = ((0.0, 0.0, 0.0), (0.1, 0.0, 0.0), (0.0, 0.1, 0.0), (0.0, 0.0, 0.1), (0.1, 0.1, 0.1))
@@ -195,9 +193,9 @@ for device in sys.argv[1:]:
     for width, depth in ((96, 1), (16, 2)):
         arrays = {
             name: rng.uniform(-0.1, 0.1, shape).astype(np.float32)
-            for name, shape in bundled(width, depth).shapes.items()
+            for name, shape in newton_solver_fem.NetworkDeclaration.bundled(width, depth).shapes.items()
         }
-        weights = newton_solver_fem.NetworkWeights(bundled(width, depth), arrays)
+        weights = newton_solver_fem.NetworkWeights(newton_solver_fem.NetworkDeclaration.bundled(width, depth), arrays)
         solver = newton_solver_fem.SolverNeuralSoftOptimizer(model, weights, dt=1.0 / 240.0, iterations=2)
         state = model.state()
         solver.step(state, state, None, None, 1.0 / 240.0)

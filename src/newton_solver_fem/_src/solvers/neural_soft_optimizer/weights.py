@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .declaration import NetworkDeclaration, bundled
+from .declaration import NetworkDeclaration
 
 FORMAT_VERSION = 2
 """Version of the ``.npz`` layout written by :func:`save_weights`: the declaration as JSON and the arrays.
@@ -140,7 +140,7 @@ def load_weights(path: str | Path) -> NetworkWeights:
         raise ValueError(f"Weight file {path} needs {kinds} as its header entries {list(header)}.")
     arrays = {name: entry for name, entry in members.items() if name not in ("format_version", *header)}
     if version == 1:
-        return NetworkWeights(bundled(int(members["width"]), int(members["depth"])), arrays)
+        return NetworkWeights(NetworkDeclaration.bundled(int(members["width"]), int(members["depth"])), arrays)
     try:
         declaration = NetworkDeclaration(**json.loads(str(members["declaration"])))
     except (TypeError, ValueError) as error:

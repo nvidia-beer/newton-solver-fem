@@ -31,7 +31,7 @@ from newton_solver_fem import SolverNeuralSoftOptimizer
 from newton_solver_fem._src import tensor_cores
 from newton_solver_fem._src.solvers.neural_soft_optimizer import solver as solver_module
 from newton_solver_fem._src.solvers.neural_soft_optimizer import tensor_core_network
-from newton_solver_fem._src.solvers.neural_soft_optimizer.declaration import NetworkDeclaration, bundled
+from newton_solver_fem._src.solvers.neural_soft_optimizer.declaration import NetworkDeclaration
 from newton_solver_fem._src.solvers.neural_soft_optimizer.network import MeshNeighbours, ReferenceNetwork
 from newton_solver_fem._src.solvers.neural_soft_optimizer.tensor_core_network import TensorCoreNetwork
 from newton_solver_fem._src.solvers.neural_soft_optimizer.weights import (
@@ -56,14 +56,7 @@ reference = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = reference
 _SPEC.loader.exec_module(reference)
 
-# The second declaration of the repository, loaded by its path as well.
-_SPEC = importlib.util.spec_from_file_location(
-    "network_variant", Path(__file__).parents[1] / "tools" / "network_variant.py"
-)
-network_variant = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(network_variant)
-VARIANT = network_variant.DECLARATION
-
+bundled = NetworkDeclaration.bundled
 DEVICE = os.environ.get("NEWTON_TEST_DEVICE", "cpu")
 ON_CUDA = wp.get_device(DEVICE).is_cuda
 AVAILABLE = tensor_core_network.is_available(DEVICE)
@@ -85,8 +78,9 @@ LOG_SCALE_TOLERANCE = 6.0e-4
 BUNDLED_PEAK_TOLERANCE = 1.0e-2
 BUNDLED_RMS_TOLERANCE = 1.7e-3
 # Other declarations with drawn weights: the bundled family at widths 64 and 256, the second declaration of the
-# repository and drawn ones of one to three stages. Over those of that test and of two more seeds the same three
-# differences were 2.3e-3, 3.8e-4 and 1.1e-4; the bounds of the first two are three and a half and four times that.
+# repository, one that holds every kind of step and drawn ones of one to three stages. Over those of that test and
+# of two more seeds the same three differences were 2.0e-3, 4.1e-4 and 1.4e-4; the bounds of the first two are four
+# and three and a half times that.
 OTHER_PEAK_TOLERANCE = 8.0e-3
 OTHER_RMS_TOLERANCE = 1.5e-3
 
@@ -329,12 +323,12 @@ wp.config.ptx_target_arch = 75
 
 from newton_solver_fem._src.solvers.neural_soft_optimizer import solver, tensor_core_network
 from newton_solver_fem._src.solvers.neural_soft_optimizer.network import ReferenceNetwork
-from newton_solver_fem._src.solvers.neural_soft_optimizer.declaration import bundled
+from newton_solver_fem import NetworkDeclaration
 from newton_solver_fem._src.solvers.neural_soft_optimizer.weights import NetworkWeights
 
 device = wp.get_device(sys.argv[1])
-arrays = {name: np.zeros(shape, dtype=np.float32) for name, shape in bundled().shapes.items()}
-weights = NetworkWeights(bundled(), arrays)
+declaration = NetworkDeclaration.bundled()
+weights = NetworkWeights(declaration, {name: np.zeros(shape, dtype=np.float32) for name, shape in declaration.shapes.items()})
 assert device.get_cuda_compile_arch() == 75
 assert not tensor_core_network.supports(device, weights)
 assert solver._network_class(device, weights) is ReferenceNetwork
@@ -389,7 +383,7 @@ class TestSupport(unittest.TestCase):
     def test_the_bundled_family_at_widths_of_32_to_256_and_the_second_declaration_are_taken(self):
         rng = np.random.default_rng(1)
         taken = [bundled(width, depth) for width in range(32, 257, 32) for depth in (1, 3)]
-        for declaration in (*taken, VARIANT):
+        for declaration in (*taken, reference.VARIANT, reference.EVERY_STEP):
             weights = reference.drawn_weights(rng, declaration)
             with self.subTest(units=declaration.units):
                 # One module per stage, written and not compiled here.
@@ -399,21 +393,13 @@ class TestSupport(unittest.TestCase):
     def test_the_folded_stages_compute_the_declared_network_in_float64(self):
         rng = np.random.default_rng(4)
         episode = reference.random_episode(rng, reference.grid_tetrahedra((2, 2, 2)), fixed_count=2)
-        batch = reference.pack([episode])
-        inputs = (
-            batch.neighbours,
-            batch.fixed,
-            batch.gradient,
-            batch.last_gradient,
-            batch.last_update,
-            batch.log_scale[0],
-        )
-        for declaration in (bundled(16, 2), VARIANT, *(reference.drawn_declaration(rng) for _ in range(8))):
+        drawn = [reference.drawn_declaration(rng) for _ in range(8)]
+        for declaration in (bundled(16, 2), reference.VARIANT, reference.EVERY_STEP, *drawn):
             weights = reference.drawn_weights(rng, declaration)
             stages, folded = tensor_core_network._stages(weights)
             self.assertTrue(all(array.dtype == np.float64 for array in folded.values()))
-            update, log_scale = reference.declared_forward(declaration.stages, weights.arrays, *inputs)
-            folded_update, folded_log_scale = reference.declared_forward(stages, folded, *inputs)
+            update, log_scale = reference.expected(weights, episode)
+            folded_update, folded_log_scale = reference.declared_forward(stages, folded, episode)
             self.assertGreater(np.abs(update).max(), 1.0e-6)
             # Folding reorders float64 products and sums; relative to the step scale that is rounding of order
             # 1e-16 per operation, far below this bound, while a wrong fold changes the direction by order one.
@@ -433,7 +419,7 @@ class TestSupport(unittest.TestCase):
         self.assertEqual(names, ["blocks.0.norm1", "blocks.1.norm1"])
         self.assertEqual(stages[0][:2], (("lanes", 9), ("clear_pool", 32)))
         self.assertEqual(sum(step == ("layer_norm",) for steps in stages for step in steps), 3)
-        self.assertEqual(named_norms(VARIANT)[1], [])
+        self.assertEqual(named_norms(reference.VARIANT)[1], [])
         # A norm in front of a layer that two steps name stays, and so does one whose value is kept.
         steps = [("input", 9), ("linear", "a"), ("layer_norm", "first"), ("linear", "s"), ("layer_norm", "second")]
         steps += [("linear", "s"), ("layer_norm", "kept"), ("keep",), ("linear", "b"), ("add",), ("layer_norm", "last")]
@@ -550,9 +536,9 @@ class TestSolverChoice(unittest.TestCase):
     def test_a_file_of_the_second_declaration_steps_the_body_on_every_set_of_kernels(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "variant.npz"
-            newton_solver_fem.save_weights(path, reference.drawn_weights(self.rng, VARIANT))
+            newton_solver_fem.save_weights(path, reference.drawn_weights(self.rng, reference.VARIANT))
             self.weights = newton_solver_fem.load_weights(path)
-        self.assertEqual(self.weights.declaration.stages, VARIANT.stages)
+        self.assertEqual(self.weights.declaration.stages, reference.VARIANT.stages)
         for network in ("auto", "float32", "tensor_core")[: 3 if AVAILABLE else 2]:
             with self.subTest(network=network):
                 solver = self.stepped(network=network)
@@ -715,7 +701,7 @@ class TestTensorCoreNetwork(unittest.TestCase):
         # One draw of each number of stages. A network of one stage adds to the sums that the evaluation clears.
         drawn = {len(declaration.stages): declaration for declaration in map(reference.drawn_declaration, [rng] * 12)}
         self.assertEqual(set(drawn), {1, 2, 3})
-        for declaration in (bundled(64, 2), bundled(256, 1), VARIANT, *drawn.values()):
+        for declaration in (bundled(64, 2), bundled(256, 1), reference.VARIANT, reference.EVERY_STEP, *drawn.values()):
             weights = reference.drawn_weights(rng, declaration)
             with self.subTest(stages=declaration.stages):
                 networks = self.networks(weights, draw_episode(rng, edges, fixed))
@@ -774,7 +760,6 @@ class TestTensorCoreNetwork(unittest.TestCase):
 
         # In float64, any one of the norms without its epsilon gives another direction: measured 0.12, 0.061 and
         # 0.29 for the three, against the bound below of 0.05.
-        batch = dataclasses.astuple(reference.pack([episode]))
         layer_norm = reference.layer_norm
 
         def update(without_epsilon=None):
@@ -785,7 +770,7 @@ class TestTensorCoreNetwork(unittest.TestCase):
                     return layer_norm(parameters, name, x)
 
             with mock.patch.object(reference, "layer_norm", one_without):
-                return reference.forward(weights.arrays, *batch)
+                return reference.forward(weights.arrays, episode)
 
         expected, log_scale = update()
         for name in ("blocks.0.norm1", "blocks.0.norm2", "output_norm"):

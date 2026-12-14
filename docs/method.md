@@ -667,7 +667,7 @@ and the rule below are the frame of every declaration. The layers give a
 direction $D_i\in(-1,1)^3$ per vertex, behind a tanh, and one row of features
 as the mean over all vertices, from which the scale head (linear, SiLU,
 linear to 3) gives $z\in\mathbb R^3$. In the bundled family,
-`bundled(width, depth)`, an encoder (linear $9\to W$, SiLU, linear $W\to W$)
+`NetworkDeclaration.bundled(width, depth)`, an encoder (linear $9\to W$, SiLU, linear $W\to W$)
 is followed by `depth` graph blocks. A block adds a linear map of the mean of
 the normalised features over a vertex and its neighbours, the vertices it
 shares a tetrahedron edge with, and then a perceptron (LayerNorm, linear
@@ -703,7 +703,9 @@ where it applies and the first otherwise; where the native code of the second
 does not build or load, it warns with Warp's message (`RuntimeWarning`) and
 takes the first. `network="float32"` and `network="tensor_core"` ask for one
 of them, the latter raising where it cannot run, and the attribute `network`
-of the solver names the one in use. Neither needs torch.
+of the solver names the one in use. Neither needs torch. A third reader of
+the declaration computes the same function for the trainer alone: the torch
+module that is differentiated ([Training](#training)).
 [ReferenceNetwork](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/network.py)
 is written in the Warp language in FP32, on the CPU and on CUDA, and takes any
 declaration whose linear layers, the last one of the direction aside, have a
@@ -874,8 +876,12 @@ The constructor derives the shape of every parameter from the steps
 frame: the first stage begins with the features and every later one with the
 mean of a slot stored with the columns it names, one step is the `"pool"`,
 and the direction is the only `"output"`. A name at two steps is one set of
-parameters. `bundled(width, depth)` gives the declaration of the bundled
-family. [tools/network_variant.py](../tools/network_variant.py) holds a
+parameters. A layer is named by text of parts joined by dots, as a torch
+module names its state; no name begins another up to a dot, and
+`"scale_head.0"` and `"scale_head.2"` are the scale head of the frame, which
+no step names. A slot is a whole number from zero on.
+`NetworkDeclaration.bundled(width, depth)` gives the declaration of the
+bundled family. [tools/network_variant.py](../tools/network_variant.py) holds a
 second network: 64 columns, ReLU, two rounds over the neighbours that add to
 the row, no perceptron and one LayerNorm, 13,446 parameters against 113,574.
 
@@ -883,8 +889,8 @@ the row, no perceptron and one LayerNorm, 13,446 parameters against 113,574.
 file carries the declaration: `save_weights` writes format version 2, an
 `.npz` with the declaration as JSON text beside the arrays, and
 `load_weights` reads it and the files of version 1, which held `width` and
-`depth` and load as `bundled(width, depth)`; the bundled file is one of
-those. Whatever takes a weights file therefore takes a variant, and both sets
+`depth` and load as `NetworkDeclaration.bundled(width, depth)`; the bundled
+file is one of those. Whatever takes a weights file therefore takes a variant, and both sets
 of kernels read the declaration, so the inference of every declaration is
 Warp:
 
@@ -894,7 +900,11 @@ Warp:
   multiple of 32 columns in a slot and of a multiple of 16 at a LayerNorm; a
   layer of more than 256 units only with an activation and a layer of at most
   256 units behind it; the `"pool"` right behind a LayerNorm that has no name
-  or is folded into the layer behind it; a scale head of at most 1,024 units.
+  or is folded into the layer behind it; a scale head of at most 1,024 units;
+  in every stage a `"linear"`, and a `"store"`, the `"pool"` or the
+  `"output"` as its last step; no stage that stores to a slot it reads; rows
+  of one size in all slots that a stage reads and stores. The slots are one
+  array indexed by their number, so the largest number sets its length.
   The bundled family fits at widths 32 to 256 in steps of 32 and at any depth,
   and the second network fits. For the rest
   `tensor_core_network.check_support(device, weights)` raises `ValueError`
@@ -902,34 +912,83 @@ Warp:
   takes the FP32 kernels.
 
 With drawn weights the tensor-core kernels followed the FP32 kernels on a
-grid of 729 vertices within $2.3\cdot10^{-3}$ of the direction at the worst
-entry and $3.8\cdot10^{-4}$ in the root mean square, and within
-$1.1\cdot10^{-4}$ of $\ell^+$, over the bundled family at widths 64 and 256,
-the second network and nine drawn declarations of one to three stages
+grid of 729 vertices within $2.0\cdot10^{-3}$ of the direction at the worst
+entry and $4.1\cdot10^{-4}$ in the root mean square, and within
+$1.4\cdot10^{-4}$ of $\ell^+$, over the bundled family at widths 64 and 256,
+the second network and a declaration with every kind of step, each with
+three sets of weights, and nine drawn declarations of one to three stages
 ([test_neural_soft_tensor_core.py](../tests/test_neural_soft_tensor_core.py)).
 
-A new kind of step is written once per reader of the declaration, in these
-places and in no other:
+A new kind of step is written once per reader of the declaration, in the
+places below. A reader that has no lines for a step of the vocabulary raises
+a `ValueError` that names the reader and the step; none passes it over. The
+tests compare every reader on `EVERY_STEP` of
+[neural_soft_reference.py](../tests/neural_soft_reference.py), a declaration
+that holds every kind of step, and one of them fails until the new kind
+stands in it.
 
 1. Its name and the number of its arguments in `STEPS` of
    [stage.py](../src/newton_solver_fem/_src/tensor_cores/stage.py), the
    vocabulary, and what it does to the columns of the row in `_shapes` of
-   declaration.py.
+   declaration.py. A step that reads a slot is also named in `SLOT_READERS`
+   of stage.py: by it the declaration checks the rows that the step finds
+   there, and the FP32 kernels keep the memory of a slot until the last step
+   that reads it. An activation is named in `ACTIVATIONS` of stage.py.
 2. The FP32 kernels: one kernel in
    [network.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/network.py) and one branch of the loop over the steps in
-   `ReferenceNetwork.__init__`.
-3. The float64 definition that the tests compare both sets of kernels with:
-   one branch of `float64_stages` in
-   [neural_soft_reference.py](../tests/neural_soft_reference.py).
+   `ReferenceNetwork.__init__`. An activation is one branch of `activate` in
+   [mlp.py](../src/newton_solver_fem/_src/tensor_cores/mlp.py) instead, which
+   the kernels of network.py call with the position of the name in
+   `ACTIVATIONS`.
+3. The float64 definition that the tests compare every reader with: one
+   branch of `float64_stages` in neural_soft_reference.py, or one entry of
+   its `FUNCTIONS` for an activation, and the step in `EVERY_STEP`.
 4. The tensor-core kernels, where the step is to run on them: a piece of
    native code in
    [tensor_cores.cuh](../src/newton_solver_fem/_src/tensor_cores/tensor_cores.cuh)
    and a branch of `_write` in stage.py. Until then `_write` refuses a stage
    that holds the step, so `check_support` refuses the declaration and
    `network="auto"` evaluates it with the FP32 kernels.
+5. The torch module that is trained: one branch of the loop over the steps in
+   `TorchNetwork.forward` of
+   [torch_network.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/torch_network.py).
+   An activation needs none where `torch.nn.functional` has a function of
+   its name. torch differentiates the branch, so the step needs no backward
+   pass of its own.
 
-The trainer of this repository holds the bundled family alone
-([Training](#training)).
+A variant is trained like the bundled network ([Training](#training)):
+`Trainer(..., declaration=...)` trains the declaration it is given, the
+training tool takes `--declaration FILE` and trains the `DECLARATION` of
+that Python file, and `--train-steps` of `soft_baymax_neural` trains the
+network that the weights of `--weights` declare. Muon trains every weight
+matrix but the last one of the direction and of the scale head, AdamW the
+rest; a new network starts with those two last layers at no step, whatever
+its stages are. The trainer does not ask whether the kernels of the solver
+take the declaration: `SolverNeuralSoftOptimizer` refuses weights that
+neither set of its kernels takes when it is built, with the reason, so a new
+declaration is best handed to the solver once before a long run.
+
+Measured on an NVIDIA GB10. The training tool trained the second network
+from a copy of `tools/network_variant.py` outside the package for 3,000 steps
+of its default pool, at 85 steps/s where the bundled network took 53 to 58.
+Interrupted after 1,234 steps and resumed at its checkpoint of step 1,000,
+the run wrote the bytes of an uninterrupted one. `soft_baymax_neural
+--no-self-collision --weights` then ran the file without torch, 120 frames
+across two scripted cuts with finite positions, on the tensor-core kernels
+and on the FP32 kernels; a frame of the uncut falling body took 1.38 ms
+against 1.56 ms for
+the bundled network on tensor cores and 3.66 ms against 9.84 ms on the FP32
+kernels (the smallest of 120 frames, the two alternated frame by frame).
+3,000 steps are 0.6 % of the default schedule and make neither network a
+good optimizer: the convergence statistic of the second network ended at
+-0.14, -0.35 and -0.31 for 10, 20 and 30 iterations and that of the bundled
+network at -0.29, -0.36 and -0.34 after the same steps from the same seed.
+In the example without self-contact the uncut Baymax then lands in frame 26
+with the second
+network and in frame 31 with the bundled one, where the bundled weights land
+it in frame 15, and rests with a residual of 0.05 to 0.44 N and of 0.57 to
+0.83 N, where the bundled weights leave $1.2\cdot10^{-5}$ N. A longer run of
+the second network was not made.
 
 ### Self-contact detection and penalty
 
@@ -2104,14 +2163,25 @@ are constants of that pass, so nothing flows across iterations or time steps.
 Every episode then takes its proposal, and the gradient there becomes its
 next input.
 
-Training needs no automatic differentiation.
-[TrainingNetwork](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/training_network.py)
-evaluates the network of [Predictor and network](#predictor-and-network) in
-FP32 Warp kernels on the whole pool, keeps the activations, and runs a
-backward pass written by hand, layer by layer the transpose of the forward
-pass. The update of a free vertex is $u_i=e^{s}\odot d_i$ with the direction
+PyTorch differentiates the network, as in NeDO.
+[TorchNetwork](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/torch_network.py)
+is a torch module built from the declaration of the network: a `Linear` per
+`"linear"` step and a `LayerNorm` per named `"layer_norm"`, under the names
+of the weights file, and a `forward` that walks the stages of
+[Predictor and network](#predictor-and-network) on the episodes of a batch,
+packed one after the other. It is the third reader of a declaration, beside
+the FP32 and the tensor-core kernels of the solver, and the only one that
+needs torch: `Trainer` imports it when it is built, nothing else in the
+package does, and the weights it leaves run in the Warp kernels alone. The
+arrays of the pool reach torch through `wp.to_torch` without a copy, on CUDA
+on Warp's stream of the device: the module reads the gradients that the
+kernels wrote and writes the proposals that they evaluate.
+
+The update of a free vertex is $u_i=e^{s}\odot d_i$ with the direction
 $d_i$ and the new logarithm of the step scale $s=\max(s_0+\Delta,-20)$ per
-axis. The pass starts from two gradients per episode:
+axis. The backward pass is `update.backward(g)`, torch's derivative of that
+function except at two places, where `NormalizeBackward` rescales the
+gradient of every episode as it passes:
 
 - at the direction, $a_i=e^{s}\odot g_i$ on free vertices and zero on fixed
   ones, divided by its Euclidean norm over all components of the episode;
@@ -2121,39 +2191,36 @@ axis. The pass starts from two gradients per episode:
 
 The two divisions remove the scale of $G_b$, so the parameter gradients of
 the episodes are summed and divided by the batch size; a gradient that is
-zero stays zero. From there on each layer applies its derivative. A LayerNorm
-$y=\gamma\odot n+\beta$ with the normalised row $n$ and the deviation $\sigma$
-of its input passes $\bar x=\big(z-\operatorname{mean}(z)-n\operatorname{mean}(z\odot n)\big)/\sigma$
-back for $z=\gamma\odot\bar y$. The adjoint of the neighbour mean $D^{-1}A$ is
-$AD^{-1}$, a second gather over the same rows, because the neighbour table is
-symmetric. Every sum over vertices adds chunks of consecutive rows in a fixed
-order and nothing is added atomically, so the parameter gradients repeat bit
-for bit on a device.
+zero stays zero. The module adds the two sums over the vertices of an
+episode, the mean square of the gradient and the pooled row, in float64, as
+the kernels do.
 
-Measured on the pool of the training tool on an NVIDIA GB10, with up to
-56,109 vertices, all twelve slots of the default pool (a batch of
-`Trainer.step` holds eight of them, at most 54,110 vertices): against torch's
-float64 automatic differentiation
-of the same function on the same FP32 inputs, the updates differ by at most
-$6.6\cdot10^{-8}$ of the step scale, the new logarithms of the scale by at
-most $7.7\cdot10^{-7}$, and the parameter gradients by at most
-$7.6\cdot10^{-7}$ of the largest entry of an array.
-[test_neural_soft_training_network.py](../tests/test_neural_soft_training_network.py)
-checks the forward pass against the inference kernels and the backward pass
-against finite differences of a float64 reference, without torch.
+Measured on an NVIDIA GB10 and on its CPU, for the bundled weights, the
+[second network](#a-variant-of-the-network) and drawn declarations with drawn
+weights on meshes of up to 2,431 vertices: the module in float64 differs from
+the float64 reference of the tests by at most $3.5\cdot10^{-15}$ of the step
+scale, 48 bits; the module in FP32, in which it trains, and the FP32 kernels
+of the solver differ by at most $1.9\cdot10^{-6}$ of the step scale, 19 bits,
+and by one FP32 spacing of the logarithm of the scale, while each lies
+within $1.7\cdot10^{-6}$ of the reference. Against the backward pass written
+by hand in Warp kernels, which this trainer replaced, on the same FP32 inputs
+of pools with up to 9,261 vertices per mesh, the parameter gradients differ
+by at most $1.2\cdot10^{-6}$ of the largest entry of an array on `cuda:0` and
+$1.9\cdot10^{-6}$ on the CPU; torch in float64 lies within $1.1\cdot10^{-6}$
+of that pass and within $2.4\cdot10^{-6}$ of the module in FP32.
+[test_neural_soft_torch_network.py](../tests/test_neural_soft_torch_network.py)
+checks the module against the reference and the FP32 kernels, the two rules,
+and the parameter gradients against central differences behind the two
+rescaled gradients; it is skipped where torch is not installed.
 
-- **Optimizers.** Muon for the hidden weight matrices (seven at depth 1) and
-  AdamW for biases, LayerNorms and the last layer of both heads, as Warp
-  kernels on the parameter buffer
-  ([Optimizers](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/training_optimizers.py)).
-  Both use weight decay $10^{-6}$ and one learning rate, half a cosine from
-  $10^{-4}$ to $10^{-7}$ over the run. Training is FP32 without gradient
+- **Optimizers.** `torch.optim.Muon` with `adjust_lr_fn="match_rms_adamw"`
+  for the hidden weight matrices (seven at depth 1 of the bundled family) and
+  `torch.optim.AdamW` for biases, LayerNorms and the last layer of both
+  heads. Both use weight decay $10^{-6}$ and one learning rate, half a cosine
+  from $10^{-4}$ to $10^{-7}$ over the run. Training is FP32 without gradient
   clipping. The decay factor $1-\eta\lambda$ is an FP32 number, which is
   exactly 1 while $\eta\lambda\le2^{-25}$, about $3\cdot10^{-8}$. The product
-  of this schedule is at most $10^{-10}$, so its decay changes no parameter,
-  in these kernels as in `torch.optim`: 1,000 steps with zero gradients at
-  the rate $10^{-4}$ left every parameter bit for bit with both, on CUDA and
-  on the CPU.
+  of this schedule is at most $10^{-10}$, so its decay changes no parameter.
 - **Initial weights.** `initial_weights` draws them with NumPy: weight and
   bias of a linear layer with $n$ inputs are uniform within $1/\sqrt n$ of
   zero, a LayerNorm is the identity, the last layer of the direction head is
@@ -2186,6 +2253,12 @@ against finite differences of a float64 reference, without torch.
   built: its longest side plus the largest floor clearance of the scene
   ranges, 0.5 m, must not exceed the 4 m. A mesh given in millimetres is
   refused by this rule.
+- **Checkpoint.** One `.npz` without pickles: the parameters as
+  `network.<name>`, what the two optimizers hold per parameter as
+  `optimizer.<optimizer>.<parameter>.<entry>` (the momentum of Muon, the step
+  count and the two moments of AdamW), the generator and the pool. Its
+  identity names the configuration, the scene ranges, the declaration of the
+  network and the meshes; a trainer of another network refuses the file.
 
 Muon keeps the momentum $B\leftarrow B+(1-\mu)(G-B)$, $\mu=0.95$, of a
 gradient matrix $G$ with $m$ rows and $n$ columns and moves the parameter
@@ -2200,67 +2273,80 @@ $$
 $\mathrm{NS}$ divides its argument by its Frobenius norm and applies five
 times $X\leftarrow aX+(bA+cA^2)X$ with $A=XX^\top$ and
 $(a,b,c)=(3.4445,-4.7750,2.0315)$, on the transpose when the matrix has more
-rows than columns. The iteration runs in bfloat16: its start, the norm, the
-normalised matrix and the result of each of the three matrix expressions are
-rounded to the nearest FP32 number whose lower sixteen bits are zero, ties to
-even, by a kernel on a `uint32` view of the buffer. AdamW uses
-$\beta=(0.9,0.999)$, $\epsilon=10^{-8}$ and the same decoupled decay. These
-are the operations of `torch.optim.Muon` with
-`adjust_lr_fn="match_rms_adamw"` and of `torch.optim.AdamW` in torch 2.10,
-which trained the earlier weights of this package; the kernels were compared
-with them on an NVIDIA GB10 before torch left the package.
+rows than columns, in bfloat16. AdamW uses $\beta=(0.9,0.999)$,
+$\epsilon=10^{-8}$ and the same decoupled decay. These are the defaults of
+`torch.optim.Muon` and `torch.optim.AdamW` in torch 2.10 and in torch 2.15.
 
-The rounding belongs to the method. At steps 2, 10, 30 and 60 of a run on the
-pool of the training tool, 62 to 75 of the 96 singular values of what the
-iteration starts from for the largest matrix lay below $2^{-9}$ of the
+The rounding of that iteration belongs to the method, and it makes a Muon
+step sensitive to the order of its sums. At steps 2, 10, 30 and 60 of a run
+on the pool of the training tool, 62 to 75 of the 96 singular values of what
+the iteration starts from for the largest matrix lay below $2^{-9}$ of the
 largest one, the bfloat16 rounding of that value, and one step of the
-iteration multiplies a small singular value by about $a$. At those four steps
-a Muon step in bfloat16 differed from the same step iterated in float64
-without rounding by 25 to 49 % of the move of the worst matrix in the 2-norm,
-for torch on CUDA, torch on the CPU and the kernels alike. Implementations of
-the bfloat16 step differ among themselves by the order in which they add the
-products. From the state of torch's optimizers on CUDA, a single step of the
-kernels on CUDA differed from torch's on CUDA by 5.1 % of the largest move of
-a matrix in the median over the first 60 steps of that run and by 18 % at
-most; torch on the CPU differed from torch on CUDA by 6.0 % and 25 %. For the
-AdamW parameters the figures are $1.5\cdot10^{-5}$ and $1.1\cdot10^{-3}$ for
-the kernels and $4.0\cdot10^{-6}$ and $1.1\cdot10^{-3}$ for torch on the CPU.
-Fed the gradients of the torch
-run step by step, the kernels kept the Muon matrices within 3.5 % and the
-other parameters within $7.1\cdot10^{-5}$ of the largest move of an array
-since the start. Such a bound belongs to its sequence of gradients. Fed the
-gradients of the first 50 steps of this trainer on the same pool, each from
-the same start, the kernels on CUDA, the kernels on the CPU, torch on CUDA
-and torch on the CPU differed pair by pair by 2.1 to 10 % of that move of a
-Muon matrix at worst, at the second or third step, and by 0.5 to 0.7 % at the
-fiftieth: the kernels on CUDA and torch on CUDA by 7.6 % and 0.5 %, torch's
-two devices by 7.6 % and 0.7 %. The other parameters stayed within
-$6\cdot10^{-5}$ in every pair.
-[test_neural_soft_training_optimizers.py](../tests/test_neural_soft_training_optimizers.py)
-holds a NumPy reference of both optimizers; its bound on a Muon step is
-$2\cdot10^{-4}$ of the move up to width 16 and $3\cdot10^{-2}$ at width 96.
+iteration multiplies a small singular value by about $a$. A Muon step in
+bfloat16 differed there from the same step iterated in float64 without
+rounding by 25 to 49 % of the move of the worst matrix in the 2-norm, and
+from one state a step of torch on the CPU differed from the step on CUDA by
+6.0 % of the largest move of a matrix in the median over the first 60 steps
+and by 25 % at most; for the AdamW parameters the figures are
+$4.0\cdot10^{-6}$ and $1.1\cdot10^{-3}$. Runs on two devices therefore part
+within a few steps. On one device a run repeated bit for bit wherever it was
+measured: two trainers built alike compared after each of 20 steps, on
+pools of three blocks of 64, 343 and 2,197 vertices with and without
+self-contact, 12 runs on the CPU and 12 on `cuda:0`, and whole runs in two processes
+each, which are named with the checkpoint below. torch
+does not promise this on CUDA; a trainer restored from a checkpoint holds
+the saved state bit for bit and continued like the saving one in the same
+measurements.
 
-Before torch left the package, the trainer of the earlier version and this
-one ran the pool of the training tool side by side on an NVIDIA GB10, one run
-each. While this trainer was given torch's parameters after every step, the
-two drew the same episodes and counted the same numbers of accepted updates,
-degenerate episodes and dropped pairs in each of 300 steps. From the same
-initial weights and each on its own parameters, over a schedule of 1,000
-steps, both accepted every update and replaced 11 episodes for degenerate
-states, and the convergence statistic of the budgets 10, 20 and 30, which
-[Usage](usage.md#training-the-neural-soft-optimizer) defines, ended at
-$-0.135$, $-0.142$ and $-0.204$ with torch and at $-0.145$, $-0.142$ and
-$-0.205$ with the kernels. From their own initial weights over 2,000 steps it
-ended at $-0.258$, $-0.353$ and $-0.276$ with torch and at $-0.227$, $-0.287$
-and $-0.198$ with the kernels.
+The trainer in Warp kernels that this one replaced and this one ran the
+training tool over the same schedule of 3,000 steps on an NVIDIA GB10, from
+eight seeds each. From one seed the two draw the same episodes and follow
+each other at first: after 100 steps their convergence statistics differ by
+at most 0.0009 over the three budgets and after 300 steps by at most 0.010,
+with the same number of degenerate episodes in every record; between step
+400 and step 1,100 they part, as two devices do. At the end the statistic
+for 10, 20 and 30 iterations was -0.38, -0.51 and -0.63 with the Warp
+trainer and -0.38, -0.50 and -0.65 with this one in the mean over the seeds,
+while the two trainers differ on one seed with a standard deviation of 0.08,
+0.16 and 0.18: the seeds differ more than the trainers. Every episode stayed
+valid in every run. 3,000 steps are 0.6 % of the default schedule, and their
+weights are not ones to use, with either trainer. Dropped as the uncut Baymax
+of the example without self-contact, the eight files of the Warp trainer left
+a residual of
+$6\cdot10^{-3}$ to 1.5 N at frame 300 and those of this trainer
+$1.6\cdot10^{-5}$ to 1.2 N, where the bundled weights leave
+$1.2\cdot10^{-5}$ N; the body still moved faster than 0.1 m/s at frame 400
+with six and with four of the eight, and with one file of this trainer it
+left the scene.
+
+The bundled weights are of neither of the two: an earlier trainer in torch
+made them in 140,000 steps
+([assets](../src/newton_solver_fem/examples/assets/README.md)). This trainer
+ran that recipe once, `--scenes baymax --steps 140000 --budgets 5 10 20
+--seed 317`. Every episode stayed valid, and the statistic for 5, 10 and 20
+iterations was -0.80, -1.24 and -1.88 in the mean of the last ten records.
+Dropped as the uncut Baymax, its weights land the body in frame 15 and pass
+the final check as the bundled weights do, with a residual at rest of 1.16
+to $1.49\cdot10^{-5}$ N without self-contact, where the bundled weights
+leave 1.16 to $1.21\cdot10^{-5}$ N, and of 1.71 to $1.85\cdot10^{-5}$ N
+with it, where they leave $1.15\cdot10^{-5}$ N. Sixty frames
+after the last of three strokes the residual was $3.2\cdot10^{-3}$ N
+against $1.8\cdot10^{-3}$ N without self-contact, and 0.32 N against
+0.011 N with it, where the cut pieces still moved
+([the numbers](validation.md#training-on-pytorch-2026-12-13)). It is one
+run of one seed, and the bundled weights stay. The default schedule of
+500,000 steps has not been run with this trainer.
 
 The defaults of the schedule in `TrainingConfig` are the values of NeDO's
 released training configuration, among them 500,000 steps, one horizon
-unlocked every 5,000 and a ramp over 100,000; width 96 and depth 1 are the
-size of its network. The limit on inverted tetrahedra, the region of 4 m and
-the seed 20261210 are this package's own; NeDO's configuration has the seed
-317. `TrainingConfig` refuses a width that is not a positive multiple of 8,
-which the training kernels need, and a depth below 1. `Trainer` refuses a
+unlocked every 5,000 and a ramp over 100,000. The limit on inverted
+tetrahedra, the region of 4 m and the seed 20261210 are this package's own;
+NeDO's configuration has the seed 317. The network is no part of the
+schedule and has one name, the declaration that the trainer is given:
+`Trainer(..., declaration=...)`, by default `NetworkDeclaration.bundled()`,
+width 96 and depth 1, the size of NeDO's network. The training tool builds
+the bundled family at `--width` and `--depth` or takes the `DECLARATION` of
+`--declaration FILE`, and refuses a size beside a file. `Trainer` refuses a
 mesh that does not fit the region and a self-contact slot whose rows are full
 at rest. The training tool keeps the shares of the schedule, 1 % and 20 %,
 for other run lengths. `SceneDistribution.draw` draws the material, the loads
@@ -2292,8 +2378,8 @@ lengths that follow the mesh (1.56 mm, 0.23 mm, 0.39 mm) the fullest rows
 hold 38 vertex-triangle and 50 edge-edge pairs, as many as those of Baymax at
 half size (35 and 59). No mesh with self-contact of the training tool's pool
 is finer than 8 mm in the 18 seeds that were looked at (the smallest median
-edge is 8.14 mm), and 600 steps of the default pool give the same checkpoint,
-bit for bit, with lengths that follow the mesh as with fixed ones. `Trainer`
+edge is 8.14 mm), so the default pool is trained with the three lengths as
+they are set. `Trainer`
 refuses a slot whose rows are full at a detection at rest, with the counts;
 `contact_capacity` sets the rows.
 
@@ -2319,13 +2405,13 @@ Training and the solver differ in these known ways:
 - Training shortens the query radius, the contact radius and the rest
   exclusion on a mesh whose median edge is below 8 mm; the solver uses the
   lengths it is given.
-- Training runs FP32 kernels that keep their activations for the backward
-  pass; the solver runs the FP16 tensor-core kernels where they apply (widths
-  32 to 256 in steps of 32 on a CUDA device for which Warp compiles sm_80 or
+- Training runs the torch module in FP32; the solver runs the FP16
+  tensor-core kernels where they apply (the bundled family at widths 32 to
+  256 in steps of 32, on a CUDA device for which Warp compiles sm_80 or
   newer) and its FP32 kernels elsewhere, and its attribute `network` names
   which.
 
-A checkpoint is one uncompressed `.npz` archive, 11.8 MB for the default
+A checkpoint is one uncompressed `.npz` archive, 10.9 MB for the default
 pool. It is written under a `.partial` name, flushed to the disk and then
 renamed over its predecessor, so an interrupted save leaves the earlier file
 whole. It stores the parameters, the state of both optimizers, the step
@@ -2335,52 +2421,68 @@ the positions and velocities at the start of its time step, the velocities
 before those, its iterate with the gradient there, the last gradient and
 update, and the step scale. It also stores a version and the identity of its
 run, which a resuming trainer must match before anything is restored: the
-schedule, the scene ranges, the self-contact slots and, per slot, the vertex
+schedule, the scene ranges, the declaration of the network, the self-contact
+slots and, per slot, the vertex
 and tetrahedron counts of its mesh with a SHA-256 of the centred rest
 positions and the tetrahedra. The scene ranges include `contact_capacity` and
 `contact_reference_edge`: a checkpoint whose identity holds neither is
 refused as one written for other scene ranges, with the two names. The
 contact pairs of a running time step are
 not stored; they are detected again at its start iterate, which follows from
-the stored start state. A `.pt` file that the earlier trainer wrote with
-torch is recognised and refused: it holds the state of torch's optimizers and
-no pool. An archive whose version or identity is missing or malformed is
-refused with that reason. So is a damaged archive, one that `zipfile` or
-NumPy cannot read: the reason names the cause. Every file with one byte
-removed, one zero byte inserted, one byte set to zero or one bit flipped was
-refused or loaded the values of the undamaged file, for the smallest weights
-file (11,422 bytes) and the smallest checkpoint (39,694 bytes) of the tests;
-in the checkpoint the bits were flipped in every byte outside the array data
-and in every 16th byte of it (124,289 and 227,613 damaged files, CPU). So is
-a state that no run of this trainer leaves:
-a parameter, a Muon momentum or a first moment of AdamW that is not finite, a
-second moment that is negative or not a number, step counts outside the
-schedule, a generator state of another kind, an episode outside its budget or
-horizon, or a scene that its potential refuses. An infinite second moment is
-kept: a gradient beyond the root of the FP32 range leaves one, and its
-parameter then rests. Where a refusal shows only after a part of the state
+the stored start state. An archive whose version or identity is missing or
+malformed is refused with that reason, a file that `torch.save` wrote among
+them. So is a damaged archive, one that `zipfile` or NumPy cannot read: the
+reason names the cause. Every file with one byte removed, one zero byte
+inserted, one byte set to zero or one bit flipped was refused or loaded the
+values of the undamaged file, for the smallest weights file (11,422 bytes)
+and the smallest checkpoint (39,694 bytes) of the tests; in the checkpoint
+the bits were flipped in every byte outside the array data and in every 16th
+byte of it (124,289 and 227,613 damaged files, CPU). That count was taken
+on the checkpoint of the trainer in Warp kernels that preceded this one,
+whose archive held the optimizers as three arrays, and was not repeated for
+the entries per parameter. So is a state that no run of this trainer leaves:
+a parameter that is not finite, an entry of an optimizer that is none of
+those that torch holds for a parameter of that optimizer (the momentum of
+Muon; the step count and the two moments of AdamW), that has another shape
+or type or that holds a number no step of the optimizer leaves there (a
+momentum or a first moment that is not finite, a second moment that is
+negative or NaN, a step count that is negative, not whole or not finite), a
+parameter with some of its optimizer entries and not all, a step count
+outside the schedule, a
+generator state of another kind, an episode outside its budget or horizon, or
+a scene that its potential refuses. An infinite second moment is kept: a
+gradient beyond the root of the FP32 range leaves one, and its parameter then
+rests. A parameter without optimizer entries starts anew, as all do before
+the first step. Where a refusal shows only after a part of the state
 was taken over, the trainer restores the state it had before the call, the
 way a checkpoint is restored, and continues as if the call had not been made.
 [Usage](usage.md#training-the-neural-soft-optimizer) describes the
 tool and its narrower `--scenes baymax` ranges.
 
 Every draw of a run comes from one NumPy generator, every floating-point sum
-of a step runs in a fixed order, and the self-contact pushes are added as
-integers. No module option of Warp is changed for this, so the kernels that
-the solver shares are compiled as before. Two runs of one seed therefore take
-the same steps bit for bit, and a run that is resumed from a checkpoint, also
-one taken in the middle of time steps, continues as the uninterrupted run, on
-one device with one installation of Warp and NumPy. Measured on an NVIDIA
-GB10 with the default pool, in which five Baymax slots and three block slots
-have self-contact, in three processes of 300 steps each: two uninterrupted
-runs and one that was interrupted after 230 steps and resumed from its
-checkpoint of step 200 wrote the same 262 arrays and the same weights.
+of the episodes' kernels runs in a fixed order, and the self-contact pushes
+are added as integers. No module option of Warp is changed for this, so the
+kernels that the solver shares are compiled as before. What torch adds on
+CUDA, the gathers over neighbours and episodes and their backward passes,
+repeated as well wherever it was measured, without a promise of torch that it
+always does: two runs of one seed took the same steps bit for bit, and a run
+resumed from a checkpoint, also one taken in the middle of time steps,
+continued as the uninterrupted run, on one device with one installation of
+Warp, NumPy and torch. On `cuda:0` of an NVIDIA GB10, two processes of the
+training tool wrote the same weights file and the same checkpoint, byte for
+byte, after 300 steps of the default pool, and so did a third that was
+interrupted after 230 steps and resumed at its checkpoint of step 200; 3,000
+steps of the [second network](#a-variant-of-the-network) gave the same two
+files whether the run was interrupted after 1,234 steps and resumed at step
+1,000 or ran through; and two processes of
+`soft_baymax_neural --train-steps 200` wrote the same weights file.
 [test_neural_soft_training.py](../tests/test_neural_soft_training.py) repeats
-this on small pools on the CPU and on CUDA. It does not hold between devices
-or versions: the small training run of that test file ends with a statistic
-of $-1.07$ on the CPU and $-1.16$ on CUDA with Warp 1.20.0 (three and six
-runs), and of $-1.17$ on CUDA with Warp 1.17.0. Another GPU or driver was not
-tried.
+this on small pools on the CPU and on CUDA. It does not hold between devices:
+the runs part within a few steps, as said above, and the small run of the
+tests ended with a convergence statistic between -1.21 and -1.07 on the CPU
+and between -1.24 and -1.04 on `cuda:0` over ten seeds. Another GPU or
+driver was not tried; the runs were made with torch 2.10.0+cu130, and the
+tests pass with torch 2.15.0 as well.
 
 **Further training in the example.** `soft_baymax_neural --train-steps N`
 continues given weights with this trainer
@@ -2404,15 +2506,16 @@ run from initial weights:
   cosine over the N steps. A weights file holds the network alone, so Muon
   and AdamW start with zero moments.
 
-Measured on `cuda:0` at the default options, one run per N from the bundled
-weights ([the numbers](usage.md#training-the-weights-further)): after 200 and
+Measured on `cuda:0`, one run per N from the bundled weights and the body
+then without and with self-contact
+([the numbers](usage.md#training-the-weights-further)): after 200 and
 after 2,000 steps the uncut Baymax lands and comes to rest as with the bundled
-weights, with a residual at rest within 8 % of theirs, and after 20,000 steps
-that residual is 14 to 21 % lower. After a cut the pieces move for a time that
-changes widely from cut to cut with any weights, and the measurements do not
-tell the trained weights from the bundled ones. The trainer held 1.8 GiB of
-Warp's memory pool during the training and nothing of it once the weights were
-returned, before the body was built.
+weights, with a residual at rest between 12 % below and 6 % above theirs.
+After 20,000 steps that residual is 13 to 21 % lower. What the trained
+weights do after a cut was not measured. The trainer held
+0.75 GiB of Warp's memory pool during the training and nothing of it once the
+weights were returned, before the body was built; torch reserved 0.8 GiB and
+keeps it until the process ends.
 
 ### Limits
 

@@ -16,7 +16,7 @@ Document the implemented equations and gradient assumptions in `docs/method.md`.
 
 Use `uv`, Warp kernels, and `unittest`. Keep ordinary modules and direct calls; add abstractions only when an actual solver needs them. Preserve physical accuracy during optimization, and measure live simulation separately from rendering or replay.
 
-Run `uv run --locked ruff check .`, `uv run --locked ruff format --check .`, and `uv run --locked python -m unittest discover -s tests -v`. GPU checks use `NEWTON_TEST_DEVICE=cuda:0`. Inspect the supported derivative branches in tests before adding gradient claims. Keep dependencies and lockfile synchronized.
+Run `uv run --locked ruff check .`, `uv run --locked ruff format --check .`, and `uv run --locked python -m unittest discover -s tests -v`. GPU checks use `NEWTON_TEST_DEVICE=cuda:0`; the tests of the trainer are skipped unless torch is installed (`uv sync --locked --extra examples --extra train`). Inspect the supported derivative branches in tests before adding gradient claims. Keep dependencies and lockfile synchronized.
 
 Example launchers discover runnable `examples/**/example_*.py` files. Give each a
 module docstring and a `__main__` guard; use `HEADLESS = True` for terminal-only

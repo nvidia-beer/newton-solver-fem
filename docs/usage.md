@@ -189,7 +189,6 @@ of the other examples:
 uv sync --locked --extra examples
 ./run.sh soft_baymax_neural
 ./run.sh soft_baymax_neural --no-self-collision
-./run.sh soft_baymax_neural --train-steps 2000 --save-weights trained.npz
 ```
 
 `--substeps` and `--solver_iterations` default to two substeps of five
@@ -374,10 +373,14 @@ every horizon from the first step, the contact stiffness in full, and a
 learning rate that falls from 3e-5 to 1e-7 along half a cosine over the N
 steps. A weights file holds the network alone, so the optimizer starts
 without the moments of the run that made the file. The same options on the
-same device give the same weights bit for bit: two processes on `cuda:0`
-wrote the same bytes after 200 steps. While it trains the trainer holds
-1.8 GiB of Warp's memory pool on `cuda:0`, and nothing of it once the
-weights are returned, before the body is built.
+same device gave the same weights bit for bit wherever it was measured, two
+processes on `cuda:0` that wrote the same bytes after 200 steps among them;
+torch does not promise that on CUDA
+([the method](method.md#training)). While it trains the trainer holds
+0.75 GiB of Warp's memory pool on `cuda:0` and torch reserves 0.8 GiB, from
+the tenth step to step 2,000 alike. Once
+the weights are returned, before the body is built, Warp's pool holds
+nothing of it; torch keeps what it reserved until the process ends.
 
 Five console lines report the progress: the step, the steps per second, the
 seconds left and the convergence figure of the trainer, the running mean of
@@ -386,44 +389,57 @@ which is `nan` until the first time step of an episode has ended. A
 negative number of steps, a weights file that cannot be read and a folder of
 `--save-weights` that does not exist are refused before any training, and so
 is `--ground_stiffness 0`: the trainer has no episode on a floor without
-stiffness. The trainer holds the bundled family: `--train-steps` with weights
-of another declaration is refused as well.
+stiffness. The network that is trained is the one that the weights declare,
+the bundled one or [a variant](method.md#a-variant-of-the-network). Training
+needs PyTorch in the environment; without it `--train-steps`
+ends with an `ImportError` that says so, and the example without
+`--train-steps` runs as before. Torch is the project's extra `train`, torch
+2.10 or newer, locked at torch 2.15.0: `./run.sh` adds it to the locked
+environment for a run that names `--train-steps`,
+`uv sync --locked --extra examples --extra train` installs it by hand, and
+`./docker/build.sh -- --build-arg TRAIN="--extra train"` builds an image
+that has it. `uv sync` makes the environment exactly the locked one: it
+removes packages installed by hand unless `--inexact` is given, and without
+that extra it removes torch again. The runs below were made with torch
+2.10.0+cu130, which warns on an NVIDIA GB10 at the start that the CUDA
+capability 12.1 of the GPU is above the range it supports; torch 2.15.0 does
+not warn there.
 
-Measured on an NVIDIA GB10 (`cuda:0`) with the default options, one training
-run per N from the bundled weights, while other jobs used the same GPU. The
-training took 21 s, 95 s and 886 s of the process for 200, 2,000 and 20,000
-steps, at 23 to 27 steps per second. The uncut body was then dropped from
-0.2 m and run for 3,000 frames. The residual is that of the last step of a
+Measured on an NVIDIA GB10 (`cuda:0`), one training run per N from the
+bundled weights with the default options. The training runs at 31 steps per second
+on a GPU that no other job uses (the median of chunks of 50 steps after the
+first 100, in three processes) and ran at 9 to 25 while other jobs used it.
+The uncut body was then dropped from
+0.2 m and run for 3,000 frames, with `--no-self-collision` and with
+self-contact. The residual is that of the last step of a
 frame; within one run it scatters by about 3 % from frame to frame at rest.
 A damped free fall reaches the floor in frame 14.
 
-| Training steps | Residual at frames 300 / 1,000 / 3,000 [1e-5 N] | The same with `--self-collision` | Lowest vertex within 1 mm of the floor | Last frame with a vertex above 0.1 m/s, without / with self-contact |
+| Training steps | Residual at frames 300 / 1,000 / 3,000 [1e-5 N] with `--no-self-collision` | The same with self-contact | Lowest vertex within 1 mm of the floor | Last frame with a vertex above 0.1 m/s, without / with self-contact |
 |---:|---:|---:|---:|---:|
 | 0 (bundled) | 1.21 / 1.16 / 1.16 | 1.15 / 1.15 / 1.15 | frame 15 | 150 / 91 |
-| 200 | 1.14 / 1.15 / 1.16 | 1.13 / 1.07 / 1.10 | frame 15 | 142 / 88 |
-| 2,000 | 1.11 / 1.15 / 1.15 | 1.11 / 1.11 / 1.11 | frame 14 | 140 / 87 |
-| 20,000 | 0.96 / 0.96 / 0.96 | 0.96 / 0.98 / 0.99 | frame 15 | 136 / 87 |
+| 200 | 1.13 / 1.10 / 1.15 | 1.11 / 1.22 / 1.13 | frame 15 | 138 / 102 |
+| 2,000 | 1.06 / 1.03 / 1.03 | 1.06 / 1.06 / 1.07 | frame 15 | 133 / 87 |
+| 20,000 | 0.96 / 0.94 / 0.96 | 1.00 / 0.99 / 0.97 | frame 14 | 135 / 87 |
 
 After 200 and after 2,000 steps the uncut body behaves as with the bundled
-weights: the residual at rest is within 8 % of theirs, and the body comes to
-rest 3 to 10 frames sooner. After 20,000 steps the residual at rest is 17 to
-21 % lower without self-contact and 14 to 17 % lower with it, and the body
-comes to rest 14 and 4 frames sooner. The final check of `--test` after 360
-frames passes for all four, with and without `--self-collision`.
+weights: the residual at rest lies between 12 % below and 6 % above theirs,
+and the body comes to rest between 17 frames sooner and 11 frames later.
+After 20,000 steps, which took 16 minutes beside other jobs on the GPU, the
+residual at rest is 18 to 21 % lower without self-contact and 13 to 16 %
+lower with it, and the body comes to rest 15 and 4 frames sooner. The final
+check of `--test` after 360 frames passes for all four, with and without
+self-contact.
 
-After a cut the measurements do not tell the four apart. The pieces of a cut
-Baymax move for a time that changes widely from cut to cut with any weights.
-One horizontal cut at each of five heights of the body at rest, 300 frames
-each, left a vertex above 0.1 m/s for 300 (still moving), 300, 244, 53 and
-300 frames with the bundled weights, for 108, 40, 136, 300 and 65 frames
-after 200 steps, for 277, 224, 91, 94 and 300 after 2,000 and for 300, 43,
-82, 240 and 109 after 20,000. The six strokes of the demonstration clip all
-cut the body with the bundled weights; with each of the three trained files
-the pieces lay elsewhere by the sixth stroke, which then met no material. The
-convergence figure of the console lines does not order the runs either: it
-was -0.87, -0.83 and -0.93 at the end of the three runs and between -0.77
-and -1.00 along them, and in the first steps of a run, when every episode is
-at its start, it is higher (-0.62 after 40 steps).
+The convergence figure of the console lines does not order the runs: it was
+-0.87, -0.89 and -0.95 at the end of the runs of 200, 2,000 and 20,000 steps
+and between -0.82 and -0.99 along them, and in the first steps of a run, when
+every episode is at its start, it is higher (-0.62 after 40 steps). What
+weights trained further do after a cut was not measured. The pieces of a
+cut Baymax move for a time that changes widely from cut to cut with any
+weights: one horizontal cut at each of five heights of the body at rest left
+a vertex above 0.1 m/s for 300 (still moving), 300, 244, 53 and 300 frames of
+300 with the bundled weights.
 
 Use `--train-steps` to continue given weights on this body with the options
 of the run, in minutes. Use
@@ -502,12 +518,16 @@ rendering and historical timing results.
 `tools/train_neural_soft_optimizer.py` trains the network weights that
 `soft_baymax_neural` loads, from random initial values; the example itself
 [trains given weights further](#training-the-weights-further). Training is self-supervised: it needs no data
-set and no reference solver, only the bundled meshes. It runs in Warp kernels
-and needs no torch. Install the extra `examples`, for USD loading; a CUDA
+set and no reference solver, only the bundled meshes. The episodes and their
+physics run in Warp kernels, and PyTorch differentiates the network: training
+needs torch in the environment. Where it
+is missing, the tool, `Trainer` and `--train-steps` end with an `ImportError`
+that says so; running a network needs no torch. Install the extras
+`examples`, for USD loading, and `train`, for torch 2.10 or newer; a CUDA
 device is needed for a practical rate:
 
 ```bash
-uv sync --locked --extra examples
+uv sync --locked --extra examples --extra train
 uv run --locked python tools/train_neural_soft_optimizer.py \
   --output weights.npz --checkpoint training.npz --log training.jsonl
 ```
@@ -520,8 +540,9 @@ uv run --locked python tools/train_neural_soft_optimizer.py \
 | `--budgets` | 10 20 30 | Network iterations per time step; every episode draws one of them. |
 | `--scenes` | `broad` | Ranges of material, loads and start state. `broad` is the distribution of `SceneDistribution`; `baymax` narrows it around the Baymax examples. |
 | `--seed` | 20261210 | Seed of the random blocks, the initial weights and every draw. |
-| `--width` | 96 | Channels of the network, a positive multiple of 8. |
-| `--depth` | 1 | Graph blocks of the network. |
+| `--width` | 96 | Columns of the bundled network. |
+| `--depth` | 1 | Graph blocks of the bundled network. |
+| `--declaration` | none | Python file whose `DECLARATION` is the network to train instead of the bundled one, such as `tools/network_variant.py`; not with `--width` or `--depth`. |
 | `--device` | `cuda:0` | Warp device. |
 | `--log` | none | JSON lines file to which the progress records are appended. |
 | `--log-every` | 100 | Training steps between progress records. |
@@ -529,7 +550,13 @@ uv run --locked python tools/train_neural_soft_optimizer.py \
 
 By default the network has width 96 and depth 1. The tensor-core kernels of
 the solver serve widths 32 to 256 in steps of 32 at any depth; the solver
-evaluates the other widths with its FP32 kernels. The pool holds twelve meshes: the
+evaluates the other widths with its FP32 kernels, which take a multiple of
+four. `--declaration FILE` trains another network: the file is Python that
+names a `NetworkDeclaration` `DECLARATION`
+([a variant of the network](method.md#a-variant-of-the-network)), and the
+weights file that the run writes carries it, so `--weights` of the example
+runs it without the file. The file names the whole network: the tool ends
+with an error for `--width` or `--depth` beside it. The pool holds twelve meshes: the
 bundled Baymax four times and once at half size, five random blocks of about
 500 to 4,000 vertices, and the bundled sphere and box. Self-contact acts in
 the five Baymax slots and in three of the block slots.
@@ -565,22 +592,27 @@ since the last line dropped any.
 To resume, run the same command again. If the `--checkpoint` file exists the
 run continues at its step and the weights of the checkpoint are written to
 `--output` anew. A checkpoint names its run: `--steps`, `--budgets`, `--seed`,
-`--width`, `--depth` and `--scenes` must be those of the first run, and a
+`--width`, `--depth`, `--declaration` and `--scenes` must be those of the
+first run, and a
 checkpoint written for other values or other meshes is refused before
 anything is restored: the tool prints the reason as its error, ends with exit
 code 2 and leaves both files as they are. The reason names the fields of
 `TrainingConfig` that differ; the tool derives `horizon_unlock_steps` and
-`ramp_steps` from `--steps`, so they can appear beside `steps`. A damaged
+`ramp_steps` from `--steps`, so they can appear beside `steps`. For another
+`--width`, `--depth` or `--declaration` the reason is that the checkpoint
+was written for another network. A damaged
 checkpoint is refused in the same way. The log
 receives the record
 `{"step": s, "resumed": true}` and then repeats the step numbers that the
 interrupted run logged beyond its checkpoint. The checkpoint holds the
 network, both optimizers, the step count, the random generator and the pool
-with every episode, so a resumed run continues the interrupted one bit for
-bit, and two runs of one seed take the same steps bit for bit, on one device
-with one installation; [the method](method.md#training) says where that was
-measured and where it ends. A `.pt` checkpoint that an earlier version wrote
-with torch is refused with that reason; such a run starts anew. Ctrl+C ends
+with every episode. Wherever it was measured on one device with one
+installation, a resumed run continued the interrupted one bit for bit and
+two runs of one seed took the same steps bit for bit; torch does not promise
+that on CUDA, and [the method](method.md#training) says what was measured. A
+checkpoint of an earlier version of this package is refused by its version
+in the same way: to start such a run anew, move the file away or name
+another `--checkpoint`. Ctrl+C ends
 the run with exit code 130 and saves nothing; the last checkpoint resumes it.
 A parameter of the network that is not finite ends the run with that error
 and saves nothing either.
@@ -588,18 +620,30 @@ and saves nothing either.
 The learning rate falls along half a cosine over `--steps` and is small only
 near the end, so weights written at an earlier checkpoint are not the result
 of the run. Choose `--steps` for the time that is available instead of
-stopping a longer run early.
+stopping a longer run early. A short run from random initial values gives no
+usable weights: with the second network of `tools/network_variant.py`, one
+seed and no self-contact, the uncut body left the scene after a run of 500
+steps, had not landed within 400 frames after runs of 1,000 and 1,500 steps
+and landed after runs of 2,000 and 3,000. The final check of `--test` passed
+for the two that had not landed: it does not ask that the body lands.
 
-Measured rate on an NVIDIA GB10 with the default pool, budgets and scenes,
-always while other jobs kept the GPU busy: in a schedule of 2,000 steps,
-timed in chunks of 50 steps, 7.2 steps/s in the median, 10.5 steps/s at the
-10th percentile of the step time and 13.9 steps/s in the fastest chunk; in a
-schedule of 1,000 steps under a heavier load 4.0, 4.5 and 4.6 steps/s. The
-torch trainer of the earlier version, in the same processes and in
-alternating chunks, was faster: this trainer took 1.29 and 1.32 times its
-step time in the median over the rounds of the two runs. The rate on an idle
-GPU and a run of the default 500,000 steps have not been timed. After 100
-steps the trainer held 860 MiB of Warp's memory pool on the GPU.
+Measured rate on an NVIDIA GB10 with the default pool, budgets and scenes, on
+a GPU that no other job used: the first steps of the default schedule of
+500,000 steps ran at 47 to 48 steps/s, the median of chunks of 50 steps after
+the first 100 in two processes. Four whole runs of 3,000 steps logged 53 to
+58 steps/s in the median of their records, and four more, beside other jobs
+on the GPU, 35 to 47; under such a load the chunks once ran at 18 steps/s.
+The
+second network of `tools/network_variant.py` trained at 85 steps/s. A run of
+the default 500,000 steps has not been timed. The trainer held 381 MiB of
+Warp's memory pool on the GPU. torch had reserved 1.1 GiB after 100 steps
+and 1.5 GiB from step 1,000 to step 6,000, where that measurement ended;
+in a run of 140,000 steps with `--scenes baymax` it was 1.1 GiB at every
+checkpoint of the first 55,000 steps and 1.5 GiB in the process that
+resumed the run, which took 1 h 31 min beside other jobs on the GPU.
+The process held 2.4 GiB of host memory from its first step on, against
+0.4 GiB before the trainer was built and torch imported; on a machine whose
+GPU shares the host's memory, such as the GB10, host and GPU memory add up.
 
 To make a weights file the example's bundled asset, try it first and then
 copy it over the asset:

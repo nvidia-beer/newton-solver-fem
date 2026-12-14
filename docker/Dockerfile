@@ -52,8 +52,10 @@ ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
 
 WORKDIR /workspace
 COPY . .
+# Torch for --train-steps of soft_baymax_neural: ./docker/build.sh -- --build-arg TRAIN="--extra train"
+ARG TRAIN=""
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --locked --extra examples --extra profiling --python /usr/bin/python3.12
+    uv sync --locked --extra examples --extra profiling ${TRAIN} --python /usr/bin/python3.12
 # Check native runtime dependencies before publishing a usable image.
 RUN python -c "import ctypes, importlib.util; ctypes.CDLL('libpython3.12.so.1.0'); \
     importlib.import_module('pxr.Usd').Stage.CreateInMemory() if importlib.util.find_spec('pxr') else None"

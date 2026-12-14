@@ -17,12 +17,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import warp as wp
 
 import newton_solver_fem
-from newton_solver_fem._src.solvers.neural_soft_optimizer.declaration import NetworkDeclaration, bundled
+from newton_solver_fem._src.solvers.neural_soft_optimizer import declaration as declaration_module
+from newton_solver_fem._src.solvers.neural_soft_optimizer.declaration import NetworkDeclaration
 from newton_solver_fem._src.solvers.neural_soft_optimizer.network import (
     SUM_BLOCK,
     MeshNeighbours,
@@ -46,14 +48,7 @@ reference = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = reference
 _SPEC.loader.exec_module(reference)
 
-# The second declaration of the repository, loaded by its path as well.
-_SPEC = importlib.util.spec_from_file_location(
-    "network_variant", Path(__file__).parents[1] / "tools" / "network_variant.py"
-)
-network_variant = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(network_variant)
-VARIANT = network_variant.DECLARATION
-
+bundled = NetworkDeclaration.bundled
 DEVICE = os.environ.get("NEWTON_TEST_DEVICE", "cpu")
 ON_CUDA = wp.get_device(DEVICE).is_cuda
 NAMES = ("gradient", "last_gradient", "last_update", "log_scale", "update", "new_log_scale")
@@ -104,15 +99,6 @@ def evaluate(weights: NetworkWeights, episode, device=DEVICE) -> tuple[np.ndarra
     network.bind(**arrays)
     network.evaluate()
     return outputs(arrays)
-
-
-def expected(weights: NetworkWeights, episode) -> tuple[np.ndarray, np.ndarray]:
-    """Outputs of the float64 reference for ``episode``: the frame around the stages that ``weights`` declare."""
-    batch = reference.pack([episode])
-    inputs = (batch.neighbours, batch.fixed, batch.gradient, batch.last_gradient, batch.last_update, batch.log_scale[0])
-    # NumPy warns where the inputs of a case are not finite; the outputs are compared as they come.
-    with np.errstate(invalid="ignore", over="ignore"):
-        return reference.declared_forward(weights.declaration.stages, weights.arrays, *inputs)
 
 
 def with_entry(episode, name: str, index, value: float):
@@ -186,29 +172,35 @@ def refused_declarations():
     yield "has no step .*'lanes'", [[("lanes", 9), *first[1:]], second], units
     yield "has no step .*'clear_pool'", [[first[0], ("clear_pool", 8), *first[1:]], second], units
     yield "has no step .*'store'", [[*first[:-1], ("store",)], second], units
-    yield "names .str. and numbers .int.", [[*first[:-1], ("store", 0.0)], second], units
+    # A slot is a whole number from zero on and a layer has a name, as the weights file and every reader hold them.
+    for slot in (0.0, "h", -1, True):
+        yield "whole numbers from zero on", [[*first[:-1], ("store", slot)], second], units
+    for name in (7, "", "a..b", ".a", ("a",)):
+        yield 'The name of a "linear" is a str', [[first[0], ("linear", name), *first[2:]], second], units | {name: 8}
+    yield 'The name of a "layer_norm" is a str', [[*first[:3], ("layer_norm", 7), *first[4:]], second], units
+    # The two layers of the scale head belong to the frame, and no layer's name begins another's.
+    for name in ("scale_head.0", "scale_head.2"):
+        yield "are the scale head of the frame", [[first[0], ("linear", name), *first[2:]], second], units | {name: 8}
+        yield "are the scale head of the frame", [[*first[:3], ("layer_norm", name), *first[4:]], second], units
+    named = [[*first[:3], ("layer_norm", "a.norm"), *first[4:]], second]
+    yield r"\['a'\] begin the names of other layers", named, units
     yield r'begins with \("input", 9\)', [[("input", 12), *first[1:]], second], units
     yield 'every later stage with a "neighbour_mean"', [first, [("input", 9), *second[1:]]], units
     yield 'every later stage with a "neighbour_mean"', [first, []], units
     yield '"neighbour_mean" can only be the first', [[*first, ("neighbour_mean", 0, 8)], second], units
+    # What reads a slot finds the rows it expects there, and an "add" without a slot a remembered row of its size.
+    mean, add = '"neighbour_mean" of stage 1 reads rows of', '"add" of stage 1 reads rows of'
+    yield f"{mean} 8 columns from slot 1, which no step", [first, [("neighbour_mean", 1, 8), *second[1:]]], units
     yield (
-        "reads 8 columns from slot 1, which the stages before stored with None",
-        [
-            first,
-            [("neighbour_mean", 1, 8), *second[1:]],
-        ],
+        f"{mean} 16 columns from slot 0, which holds rows of 8",
+        [first, [("neighbour_mean", 0, 16), *second[1:]]],
         units,
     )
-    yield (
-        "reads 16 columns from slot 0, which the stages before stored with 8",
-        [
-            first,
-            [("neighbour_mean", 0, 16), *second[1:]],
-        ],
-        units,
-    )
-    yield "adds a row of None columns to one of 8", [[*first[:2], ("add",), *first[2:]], second], units
-    yield "adds a row of 9 columns to one of 8", [[first[0], ("keep",), first[1], ("add",), *first[2:]], second], units
+    yield f"{add} 3 columns from slot 0, which holds rows of 8", [first, [*second[:2], ("add", 0), *second[2:]]], units
+    yield f"{add} 8 columns from slot 5, which no step before", [first, [second[0], ("add", 5), *second[1:]]], units
+    adds = 'An "add" of stage 0 adds what a "keep" before it remembered to a row of 8 columns'
+    yield f"{adds}; the stage has no such step", [[*first[:2], ("add",), *first[2:]], second], units
+    yield f"{adds}; the remembered row has 9", [[first[0], ("keep",), first[1], ("add",), *first[2:]], second], units
     yield 'One step of the stages is "pool".*; 0 are', [[*first[:4], first[5]], second], units
     yield 'One step of the stages is "pool".*; 2 are', [first, [second[0], ("pool",), *second[1:]]], units
     yield "The last stage ends with", [first, second[:-1]], units
@@ -238,7 +230,7 @@ class TestDeclaration(unittest.TestCase):
 
     def test_the_shapes_follow_the_steps_and_end_with_the_scale_head(self):
         self.assertEqual(
-            VARIANT.shapes,
+            reference.VARIANT.shapes,
             {
                 "encoder.weight": (64, 9),
                 "encoder.bias": (64,),
@@ -258,7 +250,8 @@ class TestDeclaration(unittest.TestCase):
                 "scale_head.2.bias": (3,),
             },
         )
-        self.assertEqual(list(VARIANT.shapes)[-4:], [name for name in bundled(8, 3).shapes if "scale_head" in name])
+        scale_head = [name for name in bundled(8, 3).shapes if "scale_head" in name]
+        self.assertEqual(list(reference.VARIANT.shapes)[-4:], scale_head)
         # A name at two steps is one set of parameters, and a step may be given as a list or as its name alone.
         shared = NetworkDeclaration(
             [
@@ -301,7 +294,7 @@ class TestNetworkWeights(unittest.TestCase):
         for declaration in (
             bundled(24, 2),
             bundled(np.int64(8), np.int32(1)),
-            VARIANT,
+            reference.VARIANT,
             reference.drawn_declaration(rng),
         ):
             weights = reference.drawn_weights(rng, declaration)
@@ -415,7 +408,7 @@ class TestNetworkWeights(unittest.TestCase):
                 "declaration that cannot be read: The last stage ends": np.array(
                     json.dumps(dict(declared, stages=[*declared["stages"][:-1], declared["stages"][-1][:-1]]))
                 ),
-                "declaration that cannot be read: The arguments of a step": np.array(
+                'declaration that cannot be read: The name of a "linear" is a str': np.array(
                     json.dumps(dict(declared, stages=[[["input", 9], ["linear", ["a"]]]]))
                 ),
             }
@@ -524,7 +517,7 @@ class TestReferenceNetwork(unittest.TestCase):
     def assert_equals_the_reference(self, weights, episode, message=None):
         """Evaluate ``episode`` and compare both outputs with the float64 reference; return the two outputs."""
         update, new_log_scale = evaluate(weights, episode)
-        expected_update, expected_log_scale = expected(weights, episode)
+        expected_update, expected_log_scale = reference.expected(weights, episode)
         step = np.exp(expected_log_scale)
         np.testing.assert_allclose(
             update / step, expected_update / step, rtol=0.0, atol=UPDATE_TOLERANCE, err_msg=message
@@ -547,20 +540,39 @@ class TestReferenceNetwork(unittest.TestCase):
     def test_the_declared_bundled_family_is_the_network_written_out_in_the_reference(self):
         rng = np.random.default_rng(30)
         episode = grid_episode(rng, (6, 5, 4), fixed_count=3)
-        batch = dataclasses.astuple(reference.pack([episode]))
         for width, depth in ((16, 2), (96, 1)):
             weights = reference.random_weights(rng, width, depth)
-            update, new_log_scale = reference.forward(weights.arrays, *batch)
-            declared_update, declared_log_scale = expected(weights, episode)
+            update, new_log_scale = reference.forward(weights.arrays, episode)
+            declared_update, declared_log_scale = reference.expected(weights, episode)
             self.assertGreater(np.abs(update).max(), 1.0e-6)
             # Both are float64; they differ by the order of a few sums, rounding of order 1e-16 per operation.
-            step = np.exp(new_log_scale[0])
+            step = np.exp(new_log_scale)
             np.testing.assert_allclose(declared_update / step, update / step, rtol=0.0, atol=1.0e-12)
-            np.testing.assert_allclose(declared_log_scale, new_log_scale[0], rtol=0.0, atol=1.0e-12)
+            np.testing.assert_allclose(declared_log_scale, new_log_scale, rtol=0.0, atol=1.0e-12)
+
+    def test_every_kind_of_step_is_in_the_declaration_that_every_reader_is_compared_on(self):
+        # A new kind of step gets its lines in every reader and its place in that declaration, which the test
+        # below and those of the tensor-core kernels and of the torch module compare with the reference.
+        kinds = {step[0] for steps in reference.EVERY_STEP.stages for step in steps}
+        self.assertEqual(kinds, set(declaration_module.STEPS))
+
+    def test_a_step_without_lines_in_a_reader_is_refused_and_not_passed_over(self):
+        rng = np.random.default_rng(32)
+        weights = reference.drawn_weights(rng, reference.EVERY_STEP)
+        episode = grid_episode(rng, (2, 2, 2))
+        first, *later = reference.EVERY_STEP.stages
+        stages = ((*first[:3], ("square",), *first[3:]), *later)
+        with mock.patch.dict(declaration_module.STEPS, {"square": (0,)}):
+            with self.assertRaisesRegex(ValueError, 'does not say what the step "square" does'):
+                NetworkDeclaration(stages, reference.EVERY_STEP.units)
+        # The kernels are handed the step behind the back of the constructor.
+        with mock.patch.object(weights.declaration, "stages", stages):
+            with self.assertRaisesRegex(ValueError, 'no launch for the step "square"'):
+                ReferenceNetwork(weights, episode.edges, episode.fixed, device=DEVICE)
 
     def test_outputs_equal_the_reference_for_the_second_declaration_and_for_drawn_ones(self):
         rng = np.random.default_rng(31)
-        declarations = [VARIANT, *(reference.drawn_declaration(rng) for _ in range(8))]
+        declarations = [reference.VARIANT, reference.EVERY_STEP, *(reference.drawn_declaration(rng) for _ in range(8))]
         # The draws hold one, two and three stages, and a "pool" in the first and in the last of them.
         self.assertEqual({len(declaration.stages) for declaration in declarations}, {1, 2, 3})
         for declaration, cells in itertools.product(declarations, ((2, 2, 2), (6, 5, 4))):
@@ -708,7 +720,7 @@ class TestReferenceNetwork(unittest.TestCase):
             }
             for label, inputs in spreading.items():
                 with self.subTest(width=width, case=label):
-                    expected_update, expected_log_scale = expected(weights, inputs)
+                    expected_update, expected_log_scale = reference.expected(weights, inputs)
                     self.assertTrue(np.isnan(expected_log_scale).all())
                     self.assertTrue(np.isnan(expected_update[~fixed]).all())
                     update, new_log_scale = evaluate(weights, inputs)

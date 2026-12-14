@@ -1,24 +1,30 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
-"""Train the optimizer network of the neural soft optimizer on randomised episodes of tetrahedral solids."""
+"""Train an optimizer network of the neural soft optimizer on randomised episodes of tetrahedral solids.
+
+The network is the bundled one at --width and --depth, or the one that the Python file of --declaration names
+DECLARATION, such as tools/network_variant.py. Training needs PyTorch; the weights it writes run without it.
+"""
 
 import argparse
 import json
 import math
 import os
+import runpy
 import time
 from pathlib import Path
 
 import numpy as np
 
-from newton_solver_fem import load_asset
-from newton_solver_fem._src.solvers.neural_soft_optimizer.training import (
+from newton_solver_fem import (
+    NetworkDeclaration,
     SceneDistribution,
     Trainer,
     TrainingConfig,
+    load_asset,
+    save_weights,
     tetrahedral_block,
 )
-from newton_solver_fem._src.solvers.neural_soft_optimizer.weights import save_weights
 
 ASSETS = Path(__file__).resolve().parents[1] / "src/newton_solver_fem/examples/assets"
 
@@ -195,8 +201,15 @@ def main(arguments: list[str] | None = None) -> int:
     parser.add_argument(
         "--seed", type=int, default=defaults.seed, help="Seed of the meshes, the initial weights and every draw."
     )
-    parser.add_argument("--width", type=int, default=defaults.width, help="Channels of the network, a multiple of 8.")
-    parser.add_argument("--depth", type=int, default=defaults.depth, help="Graph blocks of the network.")
+    parser.add_argument("--width", type=int, default=None, help="Columns of the bundled network, 96 by default.")
+    parser.add_argument("--depth", type=int, default=None, help="Graph blocks of the bundled network, 1 by default.")
+    parser.add_argument(
+        "--declaration",
+        type=Path,
+        default=None,
+        help="Python file whose DECLARATION is the network to train instead of the bundled one; not with --width "
+        "or --depth.",
+    )
     parser.add_argument("--budgets", type=int, nargs="+", default=[10, 20, 30], help="Iterations per time step.")
     parser.add_argument(
         "--scenes",
@@ -212,20 +225,29 @@ def main(arguments: list[str] | None = None) -> int:
 
     # NeDO unlocks a horizon every 5,000 of its 500,000 steps and ramps the contact stiffness over the first
     # 100,000; both keep their share of a shorter run.
+    sizes = {name: size for name in ("width", "depth") if (size := getattr(args, name)) is not None}
     try:
         config = TrainingConfig(
             steps=args.steps,
             iteration_budgets=tuple(args.budgets),
             horizon_unlock_steps=max(args.steps // 100, 1),
             ramp_steps=max(args.steps // 5, 1),
-            width=args.width,
-            depth=args.depth,
             seed=args.seed,
         )
+        if args.declaration is None:
+            declaration = NetworkDeclaration.bundled(**sizes)
+        elif sizes:
+            parser.error("--width and --depth size the bundled network; the file of --declaration names another.")
+        else:
+            declaration = runpy.run_path(str(args.declaration)).get("DECLARATION")
+            if not isinstance(declaration, NetworkDeclaration):
+                parser.error(f"{args.declaration} names no NetworkDeclaration DECLARATION.")
     except ValueError as error:
         parser.error(str(error))
     meshes, self_contact = default_meshes(np.random.default_rng(args.seed))
-    trainer = Trainer(meshes, config, SCENES[args.scenes], self_contact=self_contact, device=args.device)
+    trainer = Trainer(
+        meshes, config, SCENES[args.scenes], self_contact=self_contact, declaration=declaration, device=args.device
+    )
     if args.checkpoint.exists():
         # A file that is no checkpoint of this run, such as one written for other arguments, leaves the trainer
         # and both files as they are.

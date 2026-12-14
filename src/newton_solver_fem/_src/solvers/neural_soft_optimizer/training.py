@@ -3,9 +3,10 @@
 # Adapted and modified from NeDO (https://github.com/zhojyu/nedo), Apache-2.0.
 """Self-supervised training of the optimizer network on a pool of randomised episodes of tetrahedral solids.
 
-A step runs in Warp kernels from end to end: :class:`TrainingNetwork` evaluates the network on the episodes of a
-batch and turns the gradients of their potentials into parameter gradients, and :class:`Optimizers` takes the
-step of Muon and AdamW. The iterates of all episodes lie in the arrays of the pool, see :class:`PoolArrays`.
+The episodes and their physics are Warp kernels; the network is a torch module built from its declaration, which
+torch differentiates, and ``torch.optim`` takes the step of Muon and AdamW: see ``torch_network.py``, which a
+:class:`Trainer` imports when it is built, so that everything else of this module needs no torch. The iterates of
+all episodes lie in the arrays of the pool, see :class:`PoolArrays`, which torch reads and writes in place.
 
 Two known differences to NeDO are kept on purpose:
 
@@ -36,20 +37,18 @@ import numpy as np
 import warp as wp
 
 from ...geometry import boundary_faces
-from .declaration import bundled
+from .declaration import NetworkDeclaration
 from .detection import SurfaceContactDetector
 from .energy import IncrementalPotential, area_lumped_stiffness
 from .self_contact import SelfContactPenalty
 from .surface import ContactSurface
-from .training_network import GROUP, TrainingNetwork
-from .training_optimizers import Optimizers
 from .weights import INITIAL_LOG_SCALE, UNREADABLE_ARCHIVE, NetworkWeights
 
-CHECKPOINT_VERSION = 3
-"""Version of the file written by :meth:`Trainer.save_checkpoint`; files of another version are refused.
+CHECKPOINT_VERSION = 4
+"""Version of the file written by :meth:`Trainer.save_checkpoint`; files of another version are refused."""
 
-Versions 1 and 2 were written with torch and held no pool; a file of that kind is refused as such.
-"""
+GROUP = 128
+"""Vertices per partial sum of the squared gradient of an episode."""
 
 CONVERGENCE_WINDOW = 100
 """The convergence statistic of an iteration budget is the plain mean of its first 100 samples and from then on a
@@ -68,8 +67,9 @@ class TrainingConfig:
 
     The defaults of the schedule are the values of NeDO's released training configuration: the number of steps,
     the pool and batch size, the iteration budgets, the horizons with their unlocking, window and caps, the
-    learning rates, the weight decay, the stiffness ramp and the rule for degenerate edges. Width 96 and depth 1
-    are the size of its network. ``max_inverted_tets``, ``region`` and ``seed`` are this package's own.
+    learning rates, the weight decay, the stiffness ramp and the rule for degenerate edges. ``max_inverted_tets``,
+    ``region`` and ``seed`` are this package's own. The network is no part of the schedule: a trainer is given
+    its declaration.
 
     One training step applies one network iteration to ``batch_size`` episodes drawn from a pool of ``pool_size``.
     Step numbers count from 1; the schedules below are evaluated at the number of the step being taken.
@@ -116,10 +116,6 @@ class TrainingConfig:
 
     The default is this package's own; NeDO's released configuration has the seed 317.
     """
-    width: int = 96
-    """Width of the network, a positive multiple of 8: the training kernels take eight channels per thread."""
-    depth: int = 1
-    """Number of graph blocks of the network, at least 1."""
 
     def __post_init__(self):
         def positive_integers(values) -> bool:
@@ -147,13 +143,6 @@ class TrainingConfig:
             raise ValueError("The limits on degenerate edges and inverted tetrahedra are fractions in [0, 1].")
         if not isinstance(self.seed, int) or self.seed < 0:
             raise ValueError(f"The seed must be a nonnegative integer, got {self.seed!r}.")
-        if not isinstance(self.width, int) or self.width < 8 or self.width % 8 != 0:
-            raise ValueError(
-                "The training kernels take eight channels per thread, so the width must be a positive multiple of "
-                f"8, got {self.width!r}."
-            )
-        if not isinstance(self.depth, int) or self.depth < 1:
-            raise ValueError(f"The network needs at least one graph block, got a depth of {self.depth!r}.")
         for unlocked in range(1, len(self.horizons) + 1):
             window = self.horizons[max(0, unlocked - self.horizon_window) : unlocked]
             if window[0] >= self.long_horizon and len(window) * self.long_horizon_slots < self.pool_size:
@@ -191,26 +180,27 @@ def draw_horizon(config: TrainingConfig, step: int, held: Sequence[int], rng: np
     return int(rng.choice(offered))
 
 
-def initial_weights(width: int, depth: int, rng: np.random.Generator) -> NetworkWeights:
-    """Draw the parameters that a network of ``width`` and ``depth`` starts with from ``rng``.
+def initial_weights(declaration: NetworkDeclaration, rng: np.random.Generator) -> NetworkWeights:
+    """Draw the parameters that the network of ``declaration`` starts with from ``rng``.
 
     Weight and bias of a linear layer with ``n`` inputs are uniform within ``1 / sqrt(n)`` of zero, drawn array
-    by array in the order of the declaration ``bundled``. A LayerNorm starts as the identity, gain 1 and offset 0.
-    The last layer of the direction head is zero and the last layer of the scale head has zero weights and the
-    bias ``ln 3``: a new network proposes a zero update and leaves the step scale as it is, because the
-    increment ``2 tanh(z / 2) - 1`` of its logarithm is zero at ``z = ln 3``.
+    by array in the order of ``declaration.shapes``. A LayerNorm starts as the identity, gain 1 and offset 0.
+    The last layer of the direction is zero and the last layer of the scale head has zero weights and the bias
+    ``ln 3``: a new network proposes a zero update and leaves the step scale as it is, because the increment
+    ``2 tanh(z / 2) - 1`` of its logarithm is zero at ``z = ln 3``.
     """
-    declaration = bundled(width, depth)
     shapes = declaration.shapes
     arrays = {}
     for name, shape in shapes.items():
         layer, kind = name.rsplit(".", 1)
-        if "norm" in layer:
+        inputs = shapes[f"{layer}.weight"][1:]
+        if not inputs:
             arrays[name] = (np.ones if kind == "weight" else np.zeros)(shape, dtype=np.float32)
         else:
-            bound = 1.0 / math.sqrt(shapes[f"{layer}.weight"][1])
+            bound = 1.0 / math.sqrt(inputs[0])
             arrays[name] = rng.uniform(-bound, bound, shape).astype(np.float32)
-    for name in ("direction_head.2.weight", "direction_head.2.bias", "scale_head.2.weight"):
+    direction = declaration.stages[-1][-3][1]
+    for name in (f"{direction}.weight", f"{direction}.bias", "scale_head.2.weight"):
         arrays[name][...] = 0.0
     arrays["scale_head.2.bias"][...] = math.log(3.0)
     return NetworkWeights(declaration, arrays)
@@ -672,86 +662,6 @@ def _add_spring_gradient(
 
 
 @wp.kernel(enable_backward=False)
-def _clear_flags(flags: wp.array[wp.int32]):
-    flags[wp.tid()] = 0
-
-
-@wp.kernel(enable_backward=False)
-def _propose(
-    x: wp.array[wp.vec3],
-    update: wp.array[wp.vec3],
-    vertex_slot: wp.array[wp.int32],
-    active: wp.array[wp.int32],
-    trial: wp.array[wp.vec3],
-):
-    # trial = x + update on the vertices of the batch.
-    i = wp.tid()
-    if active[vertex_slot[i]] != 0:
-        trial[i] = x[i] + update[i]
-
-
-@wp.kernel(enable_backward=False)
-def _flag_rows(
-    update: wp.array[wp.vec3],
-    trial_gradient: wp.array[wp.vec3],
-    vertex_slot: wp.array[wp.int32],
-    active: wp.array[wp.int32],
-    flags: wp.array[wp.int32],
-):
-    # An update, or a gradient at the proposal, that is not finite marks its slot.
-    i = wp.tid()
-    slot = vertex_slot[i]
-    if active[slot] != 0:
-        if not (wp.isfinite(update[i]) and wp.isfinite(trial_gradient[i])):
-            flags[slot] = 1
-
-
-@wp.kernel(enable_backward=False)
-def _flag_scales(new_log_scale: wp.array[wp.vec3], active: wp.array[wp.int32], flags: wp.array[wp.int32]):
-    # A step scale exp(new log scale) that is not finite marks its slot.
-    slot = wp.tid()
-    if active[slot] != 0:
-        s = new_log_scale[slot]
-        if not wp.isfinite(wp.vec3(wp.exp(s[0]), wp.exp(s[1]), wp.exp(s[2]))):
-            flags[slot] = 1
-
-
-@wp.kernel(enable_backward=False)
-def _flag_numbers(numbers: wp.array[float], entry: int, flags: wp.array[wp.int32]):
-    # A number that is not finite marks the entry ``entry`` of the flags.
-    if not wp.isfinite(numbers[wp.tid()]):
-        flags[entry] = 1
-
-
-@wp.kernel(enable_backward=False)
-def _accept_rows(
-    vertex_slot: wp.array[wp.int32],
-    active: wp.array[wp.int32],
-    update: wp.array[wp.vec3],
-    trial: wp.array[wp.vec3],
-    trial_gradient: wp.array[wp.vec3],
-    x: wp.array[wp.vec3],
-    gradient: wp.array[wp.vec3],
-    last_gradient: wp.array[wp.vec3],
-    last_update: wp.array[wp.vec3],
-):
-    # The proposal becomes the iterate, and the iterate before it the history, on the vertices of the batch.
-    i = wp.tid()
-    if active[vertex_slot[i]] != 0:
-        last_update[i] = update[i]
-        x[i] = trial[i]
-        last_gradient[i] = gradient[i]
-        gradient[i] = trial_gradient[i]
-
-
-@wp.kernel(enable_backward=False)
-def _accept_scales(active: wp.array[wp.int32], new_log_scale: wp.array[wp.vec3], log_scale: wp.array[wp.vec3]):
-    slot = wp.tid()
-    if active[slot] != 0:
-        log_scale[slot] = new_log_scale[slot]
-
-
-@wp.kernel(enable_backward=False)
 def _square_groups(gradient: wp.array[wp.vec3], sums: wp.array[wp.float64]):
     # Sum of the squares over one group of consecutive vertices. In float64: the squares of a blown-up FP32
     # gradient no longer sum in FP32.
@@ -823,10 +733,10 @@ def _collect_end_state(
 
 
 class PoolArrays(NamedTuple):
-    """Arrays shared by the episodes of a pool of ``P`` slots, laid out as :class:`TrainingNetwork` reads them.
+    """Arrays shared by the episodes of a pool of ``P`` slots, which the network reads and writes in place.
 
-    An array of pool vertices has ``N`` rows. The vertices of slot ``e`` are the rows from ``first[e]`` on; the
-    rows between two slots are padding, which stays zero and counts as fixed.
+    An array of pool vertices has ``N`` rows: the vertices of slot ``e`` are the rows from ``first[e]`` on, up to
+    the first row of the next slot.
     """
 
     first: np.ndarray
@@ -844,7 +754,7 @@ class PoolArrays(NamedTuple):
     last_update: wp.array
     """Updates that led to ``x`` [m], ``wp.vec3`` of shape (N,); zero in a new episode."""
     fixed: wp.array
-    """Nonzero for a held vertex and for padding, ``wp.int32`` of shape (N,)."""
+    """Nonzero for a held vertex, ``wp.int32`` of shape (N,)."""
     log_scale: wp.array
     """Logarithm of the step scale [m] per slot and axis, ``wp.vec3`` of shape (P,)."""
     end_state: wp.array
@@ -865,7 +775,7 @@ class PoolArrays(NamedTuple):
             trial_gradient=vectors(vertex_count),
             last_gradient=vectors(vertex_count),
             last_update=vectors(vertex_count),
-            fixed=wp.array(np.ones(vertex_count, dtype=np.int32), dtype=wp.int32, device=device),
+            fixed=wp.zeros(vertex_count, dtype=wp.int32, device=device),
             log_scale=vectors(len(first)),
             end_state=wp.zeros((len(first), 6), dtype=wp.float64, device=device),
         )
@@ -1202,9 +1112,10 @@ class Trainer:
 
     The loss of an episode is its potential after the network's update, ``G(X + update(theta))``. One step
     proposes an update for every episode of the batch, evaluates the analytic gradient of ``G`` at ``X + update``
-    and hands it to the backward pass of :class:`TrainingNetwork`. Nothing is differentiated through the physics
-    or across iterations. The backward pass normalises the incoming gradient per episode, so the parameter
-    gradients of the episodes are summed and divided by the batch size.
+    in Warp kernels and hands it to torch as the gradient of the update, from which torch differentiates the
+    network. Nothing is differentiated through the physics or across iterations. The backward pass normalises
+    the incoming gradient per episode, see ``torch_network.NormalizeBackward``, so the parameter gradients of the
+    episodes are summed and divided by the batch size.
 
     An episode whose proposal, gradient or step scale is not finite contributes nothing and is replaced; if the
     parameter gradients are not finite, the optimizers are not stepped and the episodes of the batch are replaced.
@@ -1214,12 +1125,12 @@ class Trainer:
     finite ends the run: no step would mend it, so :meth:`step` raises before it changes an episode.
 
     The hidden weight matrices are trained with Muon, all other parameters with AdamW, both at the same learning
-    rate; see :class:`Optimizers`. The initial weights are drawn by :func:`initial_weights` from a generator
-    seeded with ``(config.seed, 1)`` and every draw of the run from one seeded with ``config.seed``.
+    rate; see ``torch_network.PoolNetwork``. The initial weights are drawn by :func:`initial_weights` from a
+    generator seeded with ``(config.seed, 1)`` and every draw of the run from one seeded with ``config.seed``.
 
-    Every kernel of a step adds floating-point numbers in a fixed order or adds integers. Two trainers built
-    alike therefore take the same steps bit for bit on one device with one installation, and so does a trainer
-    that continues from :meth:`state` or from a checkpoint; ``docs/method.md`` says where that was measured.
+    Two trainers built alike start from the same weights and the same episodes. Their steps agree as far as
+    torch repeats its sums on the device, which it does not promise on CUDA, and the same holds for a trainer
+    that continues from :meth:`state` or from a checkpoint; ``docs/method.md`` says what was measured.
 
     Args:
         meshes: One ``(points, tets)`` pair per pool slot: rest positions [m] of shape (V, 3) and positively
@@ -1228,8 +1139,11 @@ class Trainer:
         distribution: Ranges of the episodes.
         self_contact: One flag per pool slot, True for a slot whose episodes include self-contact; none by default.
         device: Warp device; the current default when None.
+        declaration: The network to train; ``NetworkDeclaration.bundled()``, that of the bundled weights, when
+            None.
 
     Raises:
+        ImportError: torch is not installed or has no ``torch.optim.Muon``.
         ValueError: The pool does not have one mesh and one flag per slot; a mesh is refused by :class:`Body`;
             a mesh does not fit the region, which is the case when its longest side plus the largest floor
             clearance of ``distribution`` exceeds ``config.region``: an upright body of that size starts with
@@ -1240,8 +1154,10 @@ class Trainer:
         config: Schedule of the run.
         distribution: Ranges of the episodes.
         device: Warp device.
-        network: The network being trained, with one slot per episode of the pool.
-        optimizers: Muon and AdamW on the parameters of ``network``.
+        declaration: The network being trained.
+        network: That network as a torch module, a ``torch_network.TorchNetwork``.
+        optimizers: ``torch.optim.Muon`` and ``torch.optim.AdamW`` on the parameters of ``network``, by the names
+            ``"muon"`` and ``"adamw"``.
         pool: Iterates, gradients and step scales of all episodes.
         episodes: The pool.
         step_count: Number of completed training steps.
@@ -1255,7 +1171,17 @@ class Trainer:
         *,
         self_contact: Sequence[bool] | None = None,
         device=None,
+        declaration: NetworkDeclaration | None = None,
     ):
+        try:
+            from .torch_network import PoolNetwork  # here and nowhere else: the rest of the package needs no torch
+        except ImportError as error:
+            raise ImportError(
+                "Training the optimizer network needs PyTorch 2.10 or newer (torch.optim.Muon), which is not "
+                "installed here: it is the extra train of this project (uv sync --locked --extra examples --extra "
+                "train; ./run.sh adds it for --train-steps; a Docker image has it when built with --build-arg "
+                'TRAIN="--extra train"); running a network needs none.'
+            ) from error
         self_contact = [False] * len(meshes) if self_contact is None else list(self_contact)
         if len(meshes) != config.pool_size or len(self_contact) != config.pool_size:
             raise ValueError(
@@ -1286,24 +1212,15 @@ class Trainer:
                     f"starts up to {clearance:g} m above the floor. Time steps of such a body end beyond the "
                     "region and are not sampled. Give the mesh in metres, or the configuration a larger region."
                 )
-        weights = initial_weights(config.width, config.depth, np.random.default_rng((config.seed, 1)))
-        self.network = network = TrainingNetwork(
-            weights, [(bodies[mesh].edges, len(bodies[mesh].points)) for mesh in slots], device=device
+        self.declaration = declaration or NetworkDeclaration.bundled()
+        sizes = [len(bodies[mesh].points) for mesh in slots]
+        first = np.concatenate(([0], np.cumsum(sizes)[:-1])).astype(np.int32)
+        self.pool = pool = PoolArrays.allocate(first, sum(sizes), device)
+        self._torch = PoolNetwork(
+            self.declaration, pool, [bodies[mesh].edges for mesh in slots], weight_decay=config.weight_decay
         )
-        self.optimizers = Optimizers(
-            network.layout,
-            network.parameters,
-            network.gradients,
-            batch_size=config.batch_size,
-            weight_decay=config.weight_decay,
-        )
-        self.pool = pool = PoolArrays.allocate(network.slot_first, network.vertex_count, device)
-        padded = np.diff(np.append(network.slot_first, network.vertex_count))
-        self._vertex_slot = wp.array(np.repeat(np.arange(config.pool_size), padded), dtype=wp.int32, device=device)
-        # One flag per slot whose proposal, gradient there or step scale is not finite, one for the parameter
-        # gradients and one for the parameters: all that a step reads back before the time steps end.
-        self._flags = wp.zeros(config.pool_size + 2, dtype=wp.int32, device=device)
-        self._batch = np.zeros(config.pool_size, dtype=np.int32)
+        self.network, self.optimizers = self._torch.network, self._torch.optimizers
+        self.set_weights(initial_weights(self.declaration, np.random.default_rng((config.seed, 1))))
 
         surfaces = {}
         self.episodes = []
@@ -1316,48 +1233,7 @@ class Trainer:
                 )
             self.episodes.append(Episode(body, surfaces[mesh] if contact else None, distribution, pool, slot))
 
-        self._graphs = None
-        if device.is_cuda:
-            # Network and proposal, and backward pass and flags, are each one recorded graph: the launches do
-            # not depend on the batch. The kernels are loaded first; a recording runs nothing.
-            for module in (TrainingNetwork.__module__, __name__):
-                wp.load_module(module, device=device)
-            with wp.ScopedCapture(device, force_module_load=False) as forward:
-                self._forward()
-            with wp.ScopedCapture(device, force_module_load=False) as backward:
-                self._backward()
-            self._graphs = (forward.graph, backward.graph)
         self.reset_pool()
-
-    def _forward(self) -> None:
-        """Clear the flags, run the network on the batch and write its proposals ``trial = x + update``."""
-        network, pool, device = self.network, self.pool, self.device
-        wp.launch(_clear_flags, self._flags.shape[0], [], [self._flags], device=device)
-        network.forward(pool.gradient, pool.last_gradient, pool.last_update, pool.log_scale, pool.fixed)
-        wp.launch(
-            _propose,
-            network.vertex_count,
-            [pool.x, network.update, self._vertex_slot, network.active],
-            [pool.trial],
-            device=device,
-        )
-
-    def _backward(self) -> None:
-        """Turn the gradients of the potentials at the proposals into parameter gradients and raise the flags."""
-        network, pool, device, flags = self.network, self.pool, self.device, self._flags
-        network.backward(pool.trial_gradient, pool.log_scale, pool.fixed)
-        wp.launch(
-            _flag_rows,
-            network.vertex_count,
-            [network.update, pool.trial_gradient, self._vertex_slot, network.active],
-            [flags],
-            device=device,
-        )
-        wp.launch(_flag_scales, network.slot_count, [network.new_log_scale, network.active], [flags], device=device)
-        # The two entries after those of the slots: the parameter gradients and the parameters.
-        size, slots = network.layout.size, network.slot_count
-        wp.launch(_flag_numbers, size, [network.gradients, slots], [flags], device=device)
-        wp.launch(_flag_numbers, size, [network.parameters, slots + 1], [flags], device=device)
 
     def reset_pool(self) -> None:
         """Replace every episode of the pool by a new draw at the current step."""
@@ -1410,7 +1286,7 @@ class Trainer:
                 _, finite = self._propose(valid)
         degenerate = dropped = 0
         if valid and finite:
-            self.optimizers.step(rate)
+            self._torch.step(rate, config.batch_size)
             degenerate, dropped = self._accept(valid, step)
         else:
             for slot in valid:
@@ -1431,7 +1307,7 @@ class Trainer:
     def _propose(self, selected: list[int]) -> tuple[list[bool], bool]:
         """Run the network on the episodes ``selected`` and sum the parameter gradients of their losses.
 
-        The proposals stay in ``pool.trial`` and the new step scales in the network, for :meth:`_accept`.
+        The proposals stay in ``pool.trial``, for :meth:`_accept`.
 
         Returns:
             One flag per episode that is True when its proposal, the gradient there and its step scale are
@@ -1440,27 +1316,17 @@ class Trainer:
         Raises:
             RuntimeError: A parameter of the network is not finite.
         """
-        self._batch[:] = 0
-        self._batch[selected] = 1
-        self.network.active.assign(self._batch)
-        if self._graphs is None:
-            self._forward()
-        else:
-            wp.capture_launch(self._graphs[0])
+        self._torch.propose(selected)
         for slot in selected:
             episode = self.episodes[slot]
             episode.evaluate(episode.trial, episode.trial_gradient)
-        if self._graphs is None:
-            self._backward()
-        else:
-            wp.capture_launch(self._graphs[1])
-        flags = self._flags.numpy()
-        if flags[-1] != 0:
+        sound, finite, parameters_finite = self._torch.backward()
+        if not parameters_finite:
             raise RuntimeError(
                 f"A parameter of the network is not finite at training step {self.step_count + 1}. No step mends "
                 "it: the run cannot continue from here."
             )
-        return [bool(flags[slot] == 0) for slot in selected], bool(flags[-2] == 0)
+        return sound, finite
 
     def _accept(self, valid: list[int], step: int) -> tuple[int, int]:
         """Accept the proposals of the episodes ``valid``, the batch of the last :meth:`_propose`, end the time
@@ -1470,18 +1336,8 @@ class Trainer:
             The number of episodes replaced because their time step ended in a degenerate state, and the number of
             self-contact pairs that the detections of the ended time steps could not record.
         """
-        config, network, pool, device = self.config, self.network, self.pool, self.device
-        wp.launch(
-            _accept_rows,
-            network.vertex_count,
-            [self._vertex_slot, network.active, network.update, pool.trial, pool.trial_gradient],
-            [pool.x, pool.gradient, pool.last_gradient, pool.last_update],
-            device=device,
-        )
-        # The logarithm of the step scale is kept as the network returned it, without a cap.
-        wp.launch(
-            _accept_scales, network.slot_count, [network.active, network.new_log_scale], [pool.log_scale], device=device
-        )
+        config, pool = self.config, self.pool
+        self._torch.accept()
         finished = []
         for slot in valid:
             episode = self.episodes[slot]
@@ -1519,14 +1375,22 @@ class Trainer:
 
     def weights(self) -> NetworkWeights:
         """Return a copy of the network's parameters as NumPy arrays."""
-        return self.network.weights()
+        return self._torch.weights()
+
+    def set_weights(self, weights: NetworkWeights) -> None:
+        """Replace every parameter of the network by those of ``weights``, which declare the same network.
+
+        The optimizers keep what they hold; a run that is to start from ``weights`` sets them before its first step.
+        """
+        self._torch.set_weights(weights)
 
     def state(self) -> dict[str, np.ndarray]:
         """Return everything a run needs to continue, as host arrays by name.
 
         These are the step count, the state of the generator as JSON, the convergence statistic of every
-        iteration budget, the parameters as ``network.<name>``, the state of the optimizers as
-        ``optimizer.<name>`` and the state of every episode as ``pool.<slot>.<name>``.
+        iteration budget, the parameters as ``network.<name>``, what the optimizers hold per parameter as
+        ``optimizer.<optimizer>.<parameter>.<entry>``, which is nothing before the first step, and the state of
+        every episode as ``pool.<slot>.<name>``.
         """
         budgets = list(self._convergence)
         state = {
@@ -1537,7 +1401,7 @@ class Trainer:
         }
         for name, array in self.weights().arrays.items():
             state[f"network.{name}"] = array
-        for name, value in self.optimizers.state().items():
+        for name, value in self._torch.optimizer_state().items():
             state[f"optimizer.{name}"] = value
         for slot, episode in enumerate(self.episodes):
             for name, value in episode.state().items():
@@ -1551,8 +1415,9 @@ class Trainer:
         of this trainer leaves:
 
         * an entry is missing or unexpected or has another shape or kind of number than this trainer's own;
-        * a parameter is not finite, or the optimizers refuse their part, see :meth:`Optimizers.load_state`;
-        * the step count lies outside the schedule or below the step count of the optimizers;
+        * a parameter is not finite, or the entries of the optimizers are not what ``torch.optim`` holds for the
+          parameters, see ``torch_network.PoolNetwork.load_optimizer_state``;
+        * the step count lies outside the schedule;
         * the generator is not the state of a generator of the trainer's kind;
         * a convergence statistic is not finite or counts more samples than ``CONVERGENCE_WINDOW``;
         * an episode stands outside its budget or its horizon, or has a budget or a horizon that the schedule
@@ -1563,13 +1428,17 @@ class Trainer:
         state the trainer had, restored the way a checkpoint is.
         """
         current = self.state()
+        # The optimizers hold nothing before their first step: their entries are checked where they are loaded.
         unfit = sorted(
             name
             for name in current.keys() | state.keys()
-            if name not in current
-            or name not in state
-            or np.shape(state[name]) != np.shape(current[name])
-            or np.asarray(state[name]).dtype.kind != np.asarray(current[name]).dtype.kind
+            if not name.startswith("optimizer.")
+            and (
+                name not in current
+                or name not in state
+                or np.shape(state[name]) != np.shape(current[name])
+                or np.asarray(state[name]).dtype.kind != np.asarray(current[name]).dtype.kind
+            )
         )
         if unfit:
             raise ValueError(
@@ -1588,14 +1457,12 @@ class Trainer:
         Raises ``ValueError`` at the first value that :meth:`load_state` refuses; the entries before it have
         been taken over by then.
         """
-        config, network = self.config, self.network
-        declaration = bundled(network.width, network.depth)
+        config, declaration = self.config, self.declaration
         weights = NetworkWeights(declaration, {name: state[f"network.{name}"] for name in declaration.shapes})
-        step, optimizer_steps = int(state["step"]), int(state["optimizer.steps"])
-        if not 0 <= optimizer_steps <= step <= config.steps:
+        step = int(state["step"])
+        if not 0 <= step <= config.steps:
             raise ValueError(
-                f"The state counts {step} training steps and {optimizer_steps} optimizer steps; a run of this "
-                f"trainer has at most {config.steps} steps and at most one optimizer step in each."
+                f"The state counts {step} training steps; a run of this trainer has at most {config.steps}."
             )
         means, samples = state["convergence.means"], state["convergence.samples"]
         if not np.isfinite(means).all() or samples.min() < 0 or samples.max() > CONVERGENCE_WINDOW:
@@ -1608,9 +1475,9 @@ class Trainer:
             generator.state = json.loads(str(state["generator"]))
         except (KeyError, OverflowError, TypeError, ValueError) as error:
             raise ValueError(f"The state holds no state of a {type(generator).__name__} generator: {error}") from error
-        network.set_weights(weights)
+        self.set_weights(weights)
         prefix = "optimizer."
-        self.optimizers.load_state(
+        self._torch.load_optimizer_state(
             {name[len(prefix) :]: value for name, value in state.items() if name.startswith(prefix)}
         )
         self.step_count = step
@@ -1633,8 +1500,8 @@ class Trainer:
 
     def _identity(self) -> dict:
         """What a checkpoint and the trainer that reads it must share, as JSON holds it: the schedule, the scene
-        ranges and, per pool slot, the vertex and tetrahedron counts of its mesh with the SHA-256 of its centred
-        rest positions and tetrahedra, and whether it has self-contact."""
+        ranges, the declaration of the network and, per pool slot, the vertex and tetrahedron counts of its mesh
+        with the SHA-256 of its centred rest positions and tetrahedra, and whether it has self-contact."""
         digests = {}
         meshes = []
         for episode in self.episodes:
@@ -1645,6 +1512,7 @@ class Trainer:
         identity = {
             "config": dataclasses.asdict(self.config),
             "distribution": dataclasses.asdict(self.distribution),
+            "declaration": {"stages": self.declaration.stages, "units": self.declaration.units},
             "meshes": meshes,
             "self_contact": [episode.contact is not None for episode in self.episodes],
         }
@@ -1653,8 +1521,8 @@ class Trainer:
     def save_checkpoint(self, path: str | Path) -> None:
         """Write the run to ``path`` as one uncompressed ``.npz``: its version, its identity and :meth:`state`.
 
-        The identity names the run: the configuration, the scene ranges, the mesh of every slot and the slots
-        with self-contact. The file replaces an earlier one only once it is complete and on the disk, and that
+        The identity names the run: the configuration, the scene ranges, the network, the mesh of every slot and
+        the slots with self-contact. The file replaces an earlier one only once it is complete and on the disk, and that
         replacement is the last thing this method does. It holds the pool, so that :meth:`load_checkpoint`
         continues every episode where it was.
         """
@@ -1675,31 +1543,20 @@ class Trainer:
         """Restore what :meth:`save_checkpoint` wrote; the run continues as the one that saved.
 
         Raises ``ValueError``, before anything is restored, when the file is not a complete archive, is damaged,
-        was written with torch by the trainer of an earlier version of this package, has another version, lacks
-        a part of its identity, or was written for another configuration, for other scene ranges, for other
-        meshes or for other self-contact slots. A file whose state :meth:`load_state` refuses raises
-        ``ValueError`` as well and leaves the trainer in the state it had. A file that does not exist or cannot
-        be opened raises the ``OSError`` of ``open``.
+        has another version, lacks a part of its identity, or was written for another configuration, for other
+        scene ranges, for another network, for other meshes or for other self-contact slots. A file whose state
+        :meth:`load_state` refuses raises ``ValueError`` as well and leaves the trainer in the state it had. A
+        file that does not exist or cannot be opened raises the ``OSError`` of ``open``.
         """
         with open(path, "rb") as file:
             if not zipfile.is_zipfile(file):
                 raise ValueError(f"{path} is not a complete .npz archive, which is what this trainer writes.")
+            file.seek(0)
             try:
-                with zipfile.ZipFile(file) as archive:
-                    members = archive.namelist()
+                with np.load(file, allow_pickle=False) as archive:
+                    stored = {name: archive[name] for name in archive.files}
             except UNREADABLE_ARCHIVE as error:
                 raise ValueError(f"Checkpoint {path} is damaged: {type(error).__name__}: {error}.") from error
-        if any(member.endswith("data.pkl") for member in members):
-            raise ValueError(
-                f"Checkpoint {path} was written with torch by the trainer of an earlier version of this package. "
-                "It holds the state of torch's optimizers and no pool, from which this trainer cannot continue "
-                "that run; start a new one."
-            )
-        try:
-            with np.load(path, allow_pickle=False) as file:
-                stored = {name: file[name] for name in file.files}
-        except UNREADABLE_ARCHIVE as error:
-            raise ValueError(f"Checkpoint {path} is damaged: {type(error).__name__}: {error}.") from error
         version, written = stored.get("version"), stored.get("identity")
         # A member without the magic number of an array comes back as its bytes.
         if (
@@ -1722,14 +1579,16 @@ class Trainer:
         named = isinstance(saved, dict) and all(type(saved.get(name)) is type(part) for name, part in identity.items())
         if not named:
             raise ValueError(
-                f"Checkpoint {path} has an identity without the configuration, the scene ranges, the meshes and "
-                "the self-contact flags of a run."
+                f"Checkpoint {path} has an identity without the configuration, the scene ranges, the network, the "
+                "meshes and the self-contact flags of a run."
             )
         for name, what in (("config", "another configuration"), ("distribution", "other scene ranges")):
             current = identity[name]
             differing = sorted(field for field in current if saved[name].get(field) != current[field])
             if differing:
                 raise ValueError(f"Checkpoint {path} was written for {what}: {differing} differ.")
+        if saved["declaration"] != identity["declaration"]:
+            raise ValueError(f"Checkpoint {path} was written for another network than the one this trainer trains.")
         for name, what in (("meshes", "meshes"), ("self_contact", "self-contact flags")):
             if len(saved[name]) != len(identity[name]):
                 raise ValueError(

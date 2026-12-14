@@ -787,6 +787,21 @@ class TestRefusals(unittest.TestCase):
         ):
             self.assertIn("void stage(", stage.native_source(steps, self.SHAPES))
 
+    def test_a_step_of_the_vocabulary_that_the_writer_has_no_code_for_is_refused_and_not_written_as_another(self):
+        # A kind of step is added to STEPS, and to FIRST_STEPS where it begins a stage, before the writer has its
+        # code: the writer says so, and writes neither the stage without the step nor a neighbour mean in its place.
+        with (
+            mock.patch.dict(stage.STEPS, {"square": (0,), "window": (2,)}),
+            mock.patch.object(stage, "FIRST_STEPS", (*stage.FIRST_STEPS, "window")),
+        ):
+            for steps, message in (
+                ((("input", 5), ("linear", "a"), ("square",), ("output", 32)), 'no code for the step "square"'),
+                ((("window", 0, 32), ("linear", "b"), ("output", 3)), 'no code for a stage that begins with "window"'),
+                ((("input", 5), ("linear", "a"), ("window", 0, 32)), 'The step "window" can only be the first'),
+            ):
+                with self.subTest(steps=steps), self.assertRaisesRegex(ValueError, message):
+                    stage.native_source(steps, self.SHAPES)
+
     def test_what_is_no_step_and_a_step_with_other_arguments_than_it_takes_are_refused_by_name(self):
         start = (("input", 5), ("linear", "a"))
         end = (("output", 3),)

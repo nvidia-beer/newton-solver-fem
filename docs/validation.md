@@ -60,13 +60,221 @@ they did while times were taken is said there.
   were between 0.17 % faster and 0.41 % slower, while the time of the kernels
   of before moved by 0.43 % between the runs.
 - The second network, `tools/network_variant.py`, with drawn and untrained
-  weights: `soft_baymax_neural --weights` stepped 120 frames across two
+  weights: `soft_baymax_neural --no-self-collision --weights` stepped 120
+  frames across two
   scripted cuts (8,965, then 9,097 and 9,544 active vertices) on the
   tensor-core kernels and on the FP32 kernels with finite positions. The
   positions of the two runs differed by at most 1.6 µm in a coordinate after
   the first frame, 45 µm after the third and 0.08 m after 120: untrained
   weights do not converge, so the run shows that a variant steps and is cut,
   not that it optimizes.
+
+## Training on PyTorch (2026-12-13)
+
+The trainer differentiates the network with torch and steps it with
+`torch.optim.Muon` and `torch.optim.AdamW` ([Training](method.md#training));
+before, the backward pass and both optimizers were written out as Warp
+kernels for the bundled family. The solver still runs every network in Warp
+and imports no torch. Checked on an NVIDIA GB10 with Warp 1.20.0, Newton
+1.8.0, NumPy 2.5.5 and torch 2.10.0+cu130; "before" is the trainer in Warp
+kernels, run from its own tree. Jobs of others shared the GPU and the CPU
+throughout; where a time was taken, what they did is said.
+`soft_baymax_neural` reserved four copies of a node in these runs and
+reserves eight now: the uncut body steps the same bits with either (200
+frames with the bundled weights, with and without self-contact), and the
+runs across cuts were not repeated with eight.
+
+- The function. The torch module in float64 gives the update and the new
+  step scale of the float64 reference within $3.5\cdot10^{-15}$ of the step
+  scale (48 bits) and in float32 those of the FP32 kernels within
+  $1.9\cdot10^{-6}$ (19 bits), on `cuda:0` and on the CPU, for the bundled
+  weights, a second size of the bundled family, `tools/network_variant.py`
+  and four drawn declarations on meshes of up to 2,431 vertices. The FP32
+  kernels are themselves within $1.6\cdot10^{-6}$ of the reference there.
+- The gradient. On the same 118 input arrays of two pools (width 16 and
+  depth 2 on four meshes of 27 to 60 vertices; width 96 and depth 1 on meshes
+  of up to 9,261 vertices) the parameter gradients of torch in float64
+  differed from those of the pass written by hand, array by array and
+  relative to the largest entry of the array, by at most $6.7\cdot10^{-7}$
+  and $9.7\cdot10^{-7}$ on `cuda:0` and $4.1\cdot10^{-7}$ and
+  $1.1\cdot10^{-6}$ on the CPU; torch in float32, the precision that trains,
+  differed from torch in float64 by at most $1.2\cdot10^{-6}$ on `cuda:0`
+  and $2.4\cdot10^{-6}$ on the CPU. The pass written by hand was documented
+  at $7.6\cdot10^{-7}$ from torch in float64.
+- The rate, before against now, in alternating processes on a GPU that no
+  other job used, as the median of eight chunks of 50 steps after the first
+  100. Pool of the training tool: 44.5 and 44.3 against 47.6 and 47.0
+  steps/s. Pool of `--train-steps`: 26.0, 26.6 and 26.7 against 31.2, 30.9
+  and 31.2 steps/s. Whole runs of 3,000 steps of the tool, in alternated
+  pairs, logged 49 to 56 against 53 to 58 steps/s in the median of their
+  records in four pairs, and 30 to 40 against 35 to 47 in four more that ran
+  beside other jobs on the GPU; in one of those eight pairs the trainer
+  before was the faster one. The step is
+  plain torch: no `torch.compile` and no CUDA graph surround it. On the GPU
+  the trainer held 381 MiB of Warp's memory pool on the tool's pool and
+  763 MiB on the pool of `--train-steps`, where the documents of the trainer
+  before gave 860 MiB and 1.8 GiB. torch had reserved 0.5 GiB after the
+  first step of the tool's pool, 1.1 GiB after 100 and 1.5 GiB from step
+  1,000 to step 6,000, where the measurement ended, and 0.8 GiB from step 10
+  to step 2,000 of the pool of `--train-steps`; it keeps that until the
+  process ends. The host memory of the process rose from 0.4 GiB after the
+  imports to 2.4 GiB after the first step, on both pools.
+- Further training in the example, `--train-steps 200` and `2,000` from the
+  bundled weights, before against now. The convergence figure of the console
+  agrees in both printed digits at steps 40 to 200 and differs from step 400
+  on (-0.83 against -0.89 after 2,000 steps). The uncut body dropped from
+  0.2 m over 3,000 frames, run without torch: the residual at rest at frames
+  300, 1,000 and 3,000 is 1.03 to 1.15 (with `--no-self-collision`) and 1.06
+  to 1.22 (with self-contact) $\cdot10^{-5}$ N now, 1.11 to 1.16 and 1.07 to 1.13
+  before and 1.15 to 1.21 with the bundled weights; the lowest vertex is
+  within 1 mm of the floor in frame 14 or 15 in all twelve runs, and the
+  final check after 360 frames passes in all twelve. After 20,000 steps, a
+  run of now alone, the residual is 0.94 to 0.96 and 0.97 to 1.00
+  $\cdot10^{-5}$ N, where the documents of the trainer before gave 0.96 and
+  0.96 to 0.99, the body lands in frame 14 and the final check passes.
+- From random weights, 3,000 steps of the training tool from eight seeds,
+  before against now in alternated processes; every episode stayed valid.
+  From one seed the convergence statistics of the two differ by at most
+  0.0009 after 100 steps and 0.010 after 300 and part by more than 0.02
+  between step 400 and step 1,100. At step 3,000 the mean over the seeds for
+  10, 20 and 30 iterations is -0.38, -0.51 and -0.63 before and -0.38, -0.50
+  and -0.65 now; the standard deviation over the seeds is 0.07, 0.13 and 0.12
+  before and 0.08, 0.10 and 0.21 now, and that of the difference of the two
+  on one seed 0.08, 0.16 and 0.18. So the statistic does not tell the two
+  trainers apart, and it does not show that they are equal beyond that
+  scatter. Each of the 16 weights files then ran the uncut Baymax of the
+  example for 400 frames without torch and without self-contact. Residual at
+  frame 300: 6e-3 to 1.5 N
+  before, 1.6e-5 to 1.2 N now, three files of now below 4e-5 N. The body
+  still moved faster than 0.1 m/s at frame 400 with six files of before and
+  four of now. The final check after 360 frames passed for all eight of
+  before and seven of now: with the file of the default seed of now the body
+  left the scene, 5.4 m from the origin. No weights of 3,000 steps are for
+  use, and one case in eight does not tell the trainers apart either.
+- Repeatability. Two trainers built alike took the same 20 steps bit for bit,
+  every entry of their state compared after every step, in 24 runs: pools of
+  three blocks of 64, 343 and 2,197 vertices, widths 16, 32 and 96, with and
+  without self-contact, on the CPU and on `cuda:0`. On `cuda:0`, two
+  processes of the training tool wrote the same bytes, weights file and
+  checkpoint, after 300 steps of the default pool, and so did a third that
+  was interrupted after 230 steps and resumed at step 200; two processes of
+  `--train-steps 200` wrote the same weights file. The CPU and `cuda:0` do
+  not take the same steps.
+- The second network, end to end. The training tool trained it from a copy
+  of `tools/network_variant.py` outside the package (`--declaration`) for
+  3,000 steps of the default pool at 85 steps/s; interrupted after 1,234
+  steps and resumed at step 1,000 it wrote the bytes of an uninterrupted
+  run, weights file and checkpoint. Without torch, `soft_baymax_neural
+  --no-self-collision --weights` ran the file for 120 frames across two
+  scripted cuts with
+  finite positions on the tensor-core kernels and on the FP32 kernels, whose
+  positions differ by at most 16 mm. A frame of the uncut falling body took
+  1.38 ms against 1.56 ms with the bundled weights on tensor cores and
+  3.66 ms against 9.84 ms on the FP32 kernels (the smallest of 120 frames,
+  alternated frame by frame). The run is short: the convergence statistic
+  ended at -0.14, -0.35 and -0.31 for 10, 20 and 30 iterations, the uncut
+  body lands in frame 26 where the bundled weights land it in frame 15, and
+  its residual at rest is 0.05 to 0.44 N where they leave
+  $1.2\cdot10^{-5}$ N; the final check of the example passes.
+- The recipe of the bundled weights with this trainer, one run
+  (2026-12-14): `tools/train_neural_soft_optimizer.py --scenes baymax
+  --steps 140000 --budgets 5 10 20 --seed 317`, in two processes, the second
+  resumed at the checkpoint of step 55,000, beside other jobs on the GPU: 11
+  to 56 steps/s in the 140 records, 31 in their median, 1 h 31 min. Every
+  episode stayed valid in every record; 68 records counted self-contact
+  pairs that found no room in their rows, at most 268,238 in the 1,000 steps
+  of a record. The convergence statistic for 5, 10 and 20 iterations was
+  -0.75, -1.09 and -1.71 in the mean of the ten records of steps 46,000 to
+  55,000, -0.80, -1.22 and -1.76 at 91,000 to 100,000 and -0.80, -1.24 and
+  -1.88 at 131,000 to 140,000. Warp's pool held 383 MiB, and torch had
+  reserved 1.1 GiB at every checkpoint of the first process and 1.5 GiB in
+  the second. The weights then ran `soft_baymax_neural --weights` without
+  torch, and the bundled weights beside them in the same session, on the
+  tensor-core kernels. Uncut over 3,000 frames, the body lands in frame 15
+  and the final check after 360 frames passes with both; the residual at
+  frames 300, 1,000 and 3,000 is 1.17, 1.16 and 1.49 against 1.21, 1.16 and
+  1.16 $\cdot10^{-5}$ N with `--no-self-collision`, and with self-contact
+  1.82, 1.85 and 1.71 against 1.15, 1.15 and 1.15. Across the three strokes of
+  `tests/benchmark_cut.py` at frames 30, 90 and 150, over 210 frames,
+  every stroke is accepted, all positions stay finite and the final check
+  passes with both. Without self-contact the residual at frame 210 is
+  $3.2\cdot10^{-3}$ against $1.8\cdot10^{-3}$ N and the fastest vertex
+  moves at 8 against 10 mm/s. With self-contact they are 0.32 against
+  0.011 N (2.2 against 0.004 N at frame 200) and 0.39 against 0.08 m/s: the
+  cut pieces in contact had not come to rest with the new weights. So the
+  trainer carries a whole run of that recipe to weights that land and hold
+  the uncut body like the bundled ones; one run does not show that its
+  weights are as good after a cut with self-contact, and the bundled weights
+  were not replaced.
+- Without torch. In an environment with the same Warp, Newton and NumPy and
+  no torch, the package and the module of the trainer are imported without
+  it, `soft_baymax_neural` runs and passes its final check, and
+  `--train-steps` and the training tool end with the `ImportError` that names
+  what to install. One test hides torch from the import in a subprocess and
+  asks the trainer, the tool and the example for that error; it runs with and
+  without torch. The extra asks for torch 2.10 or newer, the oldest version
+  that the suite and the measurements ran with. torch 2.9.1 has
+  `torch.optim.Muon` as well and passed the tests of the trainer on the CPU;
+  nothing else was run with it. With `torch.optim.Muon` taken away the
+  trainer raised the same error.
+- The suite, 960 tests without the 20 that start `run.sh` or Docker
+  (2026-12-14, beside other jobs): on `cuda:0` with torch (474 s, 2
+  skipped), on `cuda:0` without torch (473 s, 53 skipped, 51 of them the
+  tests that train, with that reason) and on the CPU with torch (581 s, 173
+  skipped). Each run had the failure of the test named under
+  [Open points of the Baymax examples](#open-points-of-the-baymax-examples-2026-12-13).
+  The run without torch had a second one, in
+  `test_the_mouse_lifts_the_body_of_the_learned_optimizer` of
+  `tests/test_example_soft_baymax.py`, which steps nothing of the trainer:
+  the fastest vertex of the body that hangs from a hold moved at 0.119 m/s
+  after 150 frames, where the test allows 0.1; a later run of the suite
+  without torch had it again, at 0.128 m/s. Measured alone, one process
+  per run, that speed was above 0.1 m/s in 2 of 101 runs with self-contact,
+  the default of the example (0.23 m/s in one of 31 runs of this tree and
+  0.15 m/s in one of 70 runs of the tree without this trainer; the median
+  was 0.02 m/s), and in none of 40 runs without self-contact (0.041 m/s at
+  most). The comparison of two wall-clock times of the contact
+  detector in `tests/test_dat_detection.py` fails under load: it did in an
+  earlier run of the suite, and repeated alone right afterwards, five times
+  per process in turn, it failed 7 of 10 times in the tree with this trainer
+  and 7 of 10 times in the tree before it; test and detector were the same
+  files in both.
+
+Open:
+
+- torch is the optional extra `train` of `pyproject.toml` and `uv.lock`:
+  without it the locked environment and the Docker image cannot train, and
+  the tests of the trainer are skipped there with that reason. The lock
+  holds torch 2.15.0; every check and measurement above for which no other
+  version is named, the suite with torch too, ran with torch 2.10.0+cu130
+  beside the locked packages. With torch 2.15.0, in the environment that
+  `uv sync --locked --extra examples --extra train` makes, the suite ran
+  again on `cuda:0` (522 s) and on the CPU (576 s), each with the same
+  counts and the one failure that every run above had, and
+  `soft_baymax_neural --train-steps 200` trained and passed its final check.
+  Three measurements were repeated with it: the memory of `--train-steps`
+  (0.75 GiB of Warp's pool, 0.79 GiB reserved by torch), its rate (31 to 33
+  steps per second beside another job, where torch 2.10.0+cu130 gave 31 in
+  the same minutes) and the same bytes of the weights from two processes
+  after 200 steps. Weights trained with the two versions differ (24 of 26
+  arrays after 200 steps, by at most 3.0e-4 in an entry). No Docker image
+  was built with the extra.
+- torch 2.10.0+cu130 warns on the GB10 at the start of every training that
+  the CUDA capability 12.1 of the GPU lies above the range it supports, 8.0
+  to 12.0. Every measurement made with it had that warning; torch 2.15.0
+  does not give it there. No other GPU or driver was tried.
+- No run of the default schedule of 500,000 steps was made with this
+  trainer. Its longest run is the one of 140,000 steps above, one seed; the
+  bundled weights are those of an earlier trainer in torch, and the
+  comparison with the trainer in Warp kernels ends at 3,000 steps.
+- What weights of this trainer do after a cut was measured in that one run
+  alone, over 210 frames; with self-contact they left the cut pieces
+  moving where the bundled weights did not.
+- The count of damaged checkpoint files that are refused or load the
+  undamaged values ([Training](method.md#training)) was taken on the
+  checkpoint of the trainer before and not repeated; so were the share of
+  time steps that end with an inverted tetrahedron and the share of
+  iterations above the solver's cap of the step scale, named there.
 
 ## Neural soft optimizer against SolverFEM (2026-12-10)
 
@@ -209,8 +417,10 @@ again:
   `tests.test_cut_example_neural.TestNeuralCutPipeline.test_a_hold_asked_under_the_floor_presses_with_its_limited_force`.
 - The bundled weights were trained on uncut bodies only. `--train-steps`
   trains further on uncut Baymax episodes; 200 and 2,000 steps left the
-  resting body and the behaviour after cuts as with the bundled weights, and
-  longer training was not measured.
+  resting body as with the bundled weights and 20,000 lowered its residual
+  at rest by 13 to 21 %
+  ([Training on PyTorch](#training-on-pytorch-2026-12-13)), and what such
+  weights do after cuts was not measured with the present trainer.
 - The two examples and their shared module `_soft_baymax.py` replaced
   `neural_soft_optimizer` and `linear_fem_baymax_cut`. Compared at commit
   `5a1466a`, their runs had the bits of `linear_fem_baymax_cut` wherever a
@@ -288,8 +498,11 @@ differentiable projection after each step. Historical results are retained in
 
 ## Reproduce checks
 
+The extra `train` installs torch, without which the tests of the trainer are
+skipped.
+
 ```bash
-uv sync --locked --extra examples
+uv sync --locked --extra examples --extra train
 uv run --locked ruff check .
 uv run --locked ruff format --check .
 uv run --locked python -m unittest discover -s tests -v

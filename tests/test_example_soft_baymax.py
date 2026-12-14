@@ -12,6 +12,7 @@ pixel (x, y) sees the world point (x / 1000 - 0.5, ., y / 1000) [m].
 
 import math
 import os
+import runpy
 import sys
 import tempfile
 import types
@@ -25,11 +26,15 @@ import numpy as np
 import warp as wp
 from newton.viewer import ViewerNull
 
-from newton_solver_fem import load_weights, tetrahedral_block
+from newton_solver_fem import load_weights, save_weights, tetrahedral_block
+from newton_solver_fem._src.solvers.neural_soft_optimizer.training import initial_weights
 from newton_solver_fem.examples import _soft_baymax
 from newton_solver_fem.examples import example_soft_baymax_cg as cg
 from newton_solver_fem.examples import example_soft_baymax_neural as neural
 from newton_solver_fem.examples._screen_sphere_cut import project_sphere_marker
+
+_REFERENCE = runpy.run_path(str(Path(__file__).with_name("neural_soft_reference.py")))
+VARIANT, needs_torch = _REFERENCE["VARIANT"], _REFERENCE["needs_torch"]
 
 DEVICE = os.environ.get("NEWTON_TEST_DEVICE", "cpu")
 ON_CUDA = wp.get_device(DEVICE).is_cuda
@@ -700,6 +705,7 @@ class TestFurtherTraining(unittest.TestCase):
             with soft_baymax(neural, "--train-steps", "0") as example:
                 self.assert_same_arrays(example._weights, bundled)
 
+    @needs_torch
     def test_a_few_steps_change_the_weights_and_the_written_file_gives_the_same_body(self):
         bundled = load_weights(neural.WEIGHTS)
         saved = self.folder / "trained.npz"
@@ -716,11 +722,21 @@ class TestFurtherTraining(unittest.TestCase):
                 for ours, theirs in zip(state_bits(read), state_bits(after), strict=True):
                     np.testing.assert_array_equal(ours, theirs, f"frame {frame}")
 
+    @needs_torch
     def test_the_same_options_give_the_same_weights_and_another_scene_gives_others(self):
         first = self.weights("--train-steps", "3")
         self.assert_same_arrays(self.weights("--train-steps", "3"), first)
         softer = self.weights("--train-steps", "3", "--young_modulus", "10000")
         self.assertTrue(any((array != first.arrays[name]).any() for name, array in softer.arrays.items()))
+
+    @needs_torch
+    def test_weights_that_declare_another_network_are_trained_as_that_network(self):
+        start = initial_weights(VARIANT, np.random.default_rng(0))
+        save_weights(self.folder / "variant.npz", start)
+        trained = self.weights("--weights", str(self.folder / "variant.npz"), "--train-steps", "3")
+        self.assertEqual((trained.declaration.stages, trained.declaration.units), (VARIANT.stages, VARIANT.units))
+        self.assertTrue(all(np.isfinite(array).all() for array in trained.arrays.values()))
+        self.assertTrue(any((array != start.arrays[name]).any() for name, array in trained.arrays.items()))
 
     def test_values_that_cannot_be_trained_read_or_written_are_refused_before_any_training(self):
         missing = self.folder / "missing"
