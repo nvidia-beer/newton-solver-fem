@@ -52,7 +52,7 @@ FALL_FRAMES = 3
 REST_FRAMES = 240
 HANG_FRAMES = 150
 # Speed [m/s] below which every vertex has to stay during the last second of a run to rest, and the height [m]
-# of the lying body. Measured on cuda:0: the last frame with a faster vertex is 150 with the neural solver and
+# of the lying body. Measured on cuda:0: the last frame with a faster vertex is 91 with the neural solver and
 # 107 with SolverFEM, and the body lies 0.3105 m and 0.3180 m high (0.6325 m when upright).
 REST_SPEED = 0.1
 LYING_HEIGHT = (0.295, 0.326)
@@ -200,6 +200,7 @@ class TestSoftBaymaxDrop(unittest.TestCase):
     def test_the_learned_optimizer_falls_as_backward_euler_without_and_with_self_contact(self):
         # Measured on cuda:0 and on the CPU: 0.17 mm from the 13.4 mm of backward Euler, and 4e-9 m sideways.
         self.check_free_fall(neural, tolerance=4.0e-4, sideways=1.0e-7)
+        self.check_free_fall(neural, "--no-self-collision", tolerance=4.0e-4, sideways=1.0e-7)
         budget = ("--substeps", "4", "--solver_iterations", "20")
         self.check_free_fall(neural, "--self-collision", *budget, tolerance=4.0e-4, sideways=1.0e-7)
 
@@ -246,7 +247,7 @@ class TestSoftBaymaxDrop(unittest.TestCase):
             self.assertTrue(floor[0] < lowest < floor[1], lowest)
             self.assertTrue(LYING_HEIGHT[0] < float(q[:, 2].max()) - lowest < LYING_HEIGHT[1])
             # The floor has no friction and gravity is vertical: nothing pushes the body sideways. Measured:
-            # 0.002 mm with the learned optimizer, which balances its momentum along the floor, 0.014 mm with
+            # 0.003 mm with the learned optimizer, which balances its momentum along the floor, 0.014 mm with
             # SolverFEM.
             self.assertLess(float(np.hypot(*(centre_of_mass(example) - start)[:2])), 1.0e-4)
             example.test_final()
@@ -429,7 +430,7 @@ class TestSoftBaymaxMouse(unittest.TestCase):
             # The solver balances no momentum while the hold exists.
             self.assertEqual(int(example.solver.balance_gate.numpy()[0]), 0)
             # Free, the centre of mass falls 13.4 mm in three frames. Held, it fell 12.1 mm, and the grip was
-            # 2.54 mm below the grabbed point, where the target has stayed, and 0.24 mm beside it; measured on
+            # 2.41 mm below the grabbed point, where the target has stayed, and 0.24 mm beside it; measured on
             # cuda:0 and on the CPU.
             grip = holds.grip_position(example.state_0.particle_q, 0)
             self.assertLess(float(np.hypot(*(grip - hit)[:2])), 5.0e-4)
@@ -494,9 +495,9 @@ class TestSoftBaymaxMouse(unittest.TestCase):
     @unittest.skipUnless(ON_CUDA, "480 frames of the learned optimizer.")
     def test_with_self_contact_a_hold_on_a_foot_of_the_falling_body_leaves_it_whole_and_at_rest(self):
         # The pointer stays where it grabbed a foot of the falling body, and Esc lets go after five seconds.
-        # Measured: the body then comes to rest 0.304 m high. Without --self-collision tetrahedra at the hold
+        # Measured: the body then comes to rest 0.304 m high. With --no-self-collision tetrahedra at the hold
         # stay nearly flat and the body keeps moving, 0.45 m high (docs/validation.md).
-        with soft_baymax(neural, "--self-collision", window=True) as example:
+        with soft_baymax(neural, window=True) as example:
             window = example.viewer.renderer.window
             q = body(example)[0]
             feet = q[q[:, 2] < q[:, 2].min() + 0.05]

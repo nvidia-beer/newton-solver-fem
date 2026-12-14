@@ -13,7 +13,7 @@
     "args": [
       "--test"
     ],
-    "caption": "Six finite slices of the Baymax that the neural soft optimizer steps with the bundled weights, two substeps of five network iterations per frame and no self-contact, leave nine disconnected material pieces; the clip then hides the skin and switches to an elevated, colored connectivity debug view."
+    "caption": "Six finite slices of the Baymax that the neural soft optimizer steps with the bundled weights, two substeps of five network iterations per frame and self-contact, leave eleven disconnected material pieces; the clip then hides the skin and switches to an elevated, colored connectivity debug view."
   },
   "soft_baymax_cg": {
     "frames": 540,

@@ -1120,7 +1120,8 @@ class ExampleScenario:
         return stages
 
     def test_every_rebuild_of_the_scenario_gives_the_arrays_of_the_forms_before(self):
-        self.assertEqual(self.run_scenario(neural_example), len(self.strokes))
+        # Without self-contact, where the solver labels the pieces: their form is among those compared.
+        self.assertEqual(self.run_scenario(neural_example, "--no-self-collision"), len(self.strokes))
 
     def test_with_self_contact_the_solver_built_at_the_state_is_the_solver_reset_at_it(self):
         found, pairs, states, resets = [], [], [], []

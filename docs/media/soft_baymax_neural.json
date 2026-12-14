@@ -1,7 +1,7 @@
 {
   "example": "soft_baymax_neural",
   "module": "newton_solver_fem.examples.example_soft_baymax_neural",
-  "caption": "Six finite slices of the Baymax that the neural soft optimizer steps with the bundled weights, two substeps of five network iterations per frame and no self-contact, leave nine disconnected material pieces; the clip then hides the skin and switches to an elevated, colored connectivity debug view.",
+  "caption": "Six finite slices of the Baymax that the neural soft optimizer steps with the bundled weights, two substeps of five network iterations per frame and self-contact, leave eleven disconnected material pieces; the clip then hides the skin and switches to an elevated, colored connectivity debug view.",
   "arguments": [
     "--test"
   ],
@@ -11,7 +11,7 @@
   "width": 960,
   "height": 540,
   "show_ui": false,
-  "recording_wall_seconds": 13.326872230999982,
+  "recording_wall_seconds": 17.20947778399932,
   "playback_is_performance_benchmark": false,
   "simulation_time": [
     {

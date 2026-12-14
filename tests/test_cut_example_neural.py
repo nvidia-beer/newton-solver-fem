@@ -234,9 +234,10 @@ class TestNeuralCutPipeline(unittest.TestCase):
                 self.assertEqual((example.args.substeps, example.args.solver_iterations), (substeps, iterations))
                 self.assertAlmostEqual(example.sim_dt, 1.0 / (60.0 * substeps), places=15)
                 self.assertEqual(example.graph is not None, ON_CUDA)
+                self.assertEqual(example.args.node_copies, 8 if module is neural else 4)
                 if module is neural:
                     self.assertEqual(example.solver.iterations, iterations)
-                    self.assertIsNone(example.solver.contact)
+                    self.assertIsNotNone(example.solver.contact)
                 else:
                     self.assertIs(example.skin, example.contact)
                 panel = Panel()
@@ -305,9 +306,12 @@ class TestNeuralCutPipeline(unittest.TestCase):
             example.step()
 
             for revision in (1, 2):
-                # A vertical cut, then a horizontal one through the falling body where it is by then.
+                # A vertical cut, then a horizontal one through the falling body where it is by then, 5 mm above
+                # its middle. The vertical cut crosses the diagonals of the cube 3 mm above the middle. Known defect
+                # of the cutter: with self-contact or without, it refuses a blade at some heights from 3.00 to
+                # 3.10 mm above the middle (in steps of 5 um: two or three on the CPU, none to two on cuda:0).
                 height = float(example.state_0.particle_q.numpy()[: len(example.reference_positions), 2].mean())
-                blade = _vertical_blade() if revision == 1 else _horizontal_blade(height + 0.003)
+                blade = _vertical_blade() if revision == 1 else _horizontal_blade(height + 0.005)
                 self.assertTrue(example.cut(blade), example.cut_error)
                 self.assertEqual(example.cut_revision, revision)
                 replaced = _physics(example)
@@ -432,7 +436,9 @@ class TestNeuralCutPipeline(unittest.TestCase):
             )
 
     def test_separated_pieces_both_fall_freely(self):
-        with _cube_example("--linear_damping", "0") as example:
+        # Without self-contact: with it the closed lips of the cut push on each other, and a piece ends 0.03 mm
+        # from its fall (cuda:0).
+        with _cube_example("--no-self-collision", "--linear_damping", "0") as example:
             self.assertTrue(example.cut(_vertical_blade()), example.cut_error)
             pieces = _pieces(example)
             self.assertEqual(len(pieces), 2)
@@ -469,7 +475,9 @@ class TestNeuralCutPipeline(unittest.TestCase):
             np.testing.assert_allclose(_piece_motion(example, cube)[0], fall, atol=1.0e-5)
 
     def test_a_hold_made_before_a_cut_holds_the_same_material_after_it_and_the_cut_piece_falls(self):
-        with _cube_example() as example:
+        # Without self-contact: the balance of the free pieces, which keeps the cut piece in free fall, exists
+        # only then.
+        with _cube_example("--no-self-collision") as example:
             holds, nodes = example.holds, slice(0, len(example.reference_positions))
             for _ in range(3):
                 example.step()
@@ -571,7 +579,7 @@ class TestNeuralCutPipeline(unittest.TestCase):
         return (_piece_motion(example, free)[0] - position)[list(axes)]
 
     def test_a_dragged_hold_leaves_a_falling_piece_without_a_hold_in_free_fall(self):
-        with _cube_example() as example:
+        with _cube_example("--no-self-collision") as example:
             # Measured on the CPU and on CUDA: the hold, which pulls with at most 3.9 N, moves its piece 46 mm
             # in the second.
             error = self.check_a_dragged_piece_leaves_the_other(example, _vertical_blade(), (0, 1, 2), 0.03, 3)
@@ -582,7 +590,7 @@ class TestNeuralCutPipeline(unittest.TestCase):
             example.test_final()
 
     def test_a_dragged_hold_leaves_a_resting_piece_without_a_hold_on_the_floor(self):
-        with _cube_example(*FLOOR_CUBE) as example:
+        with _cube_example("--no-self-collision", *FLOOR_CUBE) as example:
             # Measured on the CPU and on CUDA: the hold of the light cube, which pulls with at most 0.12 N, moves
             # its piece 1.5 mm in the second.
             blade = _vertical_blade(-0.2, 0.4)
@@ -594,7 +602,7 @@ class TestNeuralCutPipeline(unittest.TestCase):
             example.test_final()
 
     def test_the_balance_of_the_free_pieces_moves_them_alone_and_only_while_the_solver_balances_none(self):
-        with _cube_example() as example:
+        with _cube_example("--no-self-collision") as example:
             self.assertTrue(example.cut(_vertical_blade()), example.cut_error)
             self.assertIsNotNone(_grab_from_above(example, 0.03, 0.005))
             # The frame switches the balance of the solver off and tells the other one which piece is held.
@@ -684,7 +692,7 @@ class TestNeuralCutPipeline(unittest.TestCase):
             self.assertEqual(example.holds.maximum_force, np.inf)
 
     def test_the_floor_carries_the_cube_and_both_pieces_of_a_cut_at_rest(self):
-        with _cube_example(*FLOOR_CUBE) as example:
+        with _cube_example("--no-self-collision", *FLOOR_CUBE) as example:
             for _ in range(SETTLING_FRAMES):
                 example.step()
             start = _piece_motion(example, _pieces(example)[0])[0]
@@ -1164,7 +1172,7 @@ class TestNeuralCutScenarios(unittest.TestCase):
             self.assertGreaterEqual(accepted, len(strokes) - 1)
             self.assertGreater(example.fragment_count, len(example.reference_elements))
             self.check_run(example, start_mass, start_centre, idle_rows)
-            # The floor carries the body. Measured in ten runs: the lowest surface point ends 0.3 to 2.8 mm
+            # The floor carries the body. Measured in five runs: the lowest surface point ends 0.6 to 1.3 mm
             # under the floor; with SolverFEM at its default budget it ends 34.5 mm under it.
             lowest = float(
                 example.skin.update_surface(example.state_0.particle_q).numpy()[: 3 * example._surface_count, 2].min()
@@ -1191,7 +1199,7 @@ class TestNeuralCutScenarios(unittest.TestCase):
         # Node masses and floor pushes are sums that many threads add; they are whole numbers, exact in any order.
         # After an accepted cut the cutter lists its fragments in the order of its threads, and two examples
         # then differ: see docs/method.md.
-        for arguments in ((), ("--self-collision",)):
+        for arguments in ((), ("--no-self-collision",)):
             with self.subTest(arguments=arguments):
                 self.assertIsNone(self._first_frame_that_differs(arguments, 60))
             gc.collect()
@@ -1200,6 +1208,10 @@ class TestNeuralCutScenarios(unittest.TestCase):
         scenarios = _load(REPOSITORY / "tools/video_scenarios.py")
         name = "soft_baymax_neural"
         frames = json.loads((REPOSITORY / "docs/videos.json").read_text())[name]["frames"]
+        # The last stroke of this example comes 15 frames before that of soft_baymax_cg: see cut_strokes.
+        strokes = scenarios.cut_strokes(name)
+        self.assertEqual(sorted(strokes), [30, 75, 120, 165, 210, 240])
+        self.assertEqual(sorted(scenarios.cut_strokes("soft_baymax_cg")), [30, 75, 120, 165, 210, 255])
         with _baymax_example() as example:
             idle_rows = _kept(example.state_0.particle_q)
             start_mass = float(example.model.cut_physical_mass.numpy().astype(np.float64).sum())
@@ -1207,32 +1219,26 @@ class TestNeuralCutScenarios(unittest.TestCase):
             scenarios.configure(name, example)
             accepted = []
             for frame in range(frames):
-                if frame in scenarios._CUT_STROKES:
-                    # The scenario raises when a stroke changes nothing, and its strokes are timed on the body
-                    # that SolverFEM moves. The last one, the plane z = 0.22 m at frame 255, meets only the top
-                    # of the body of the neural solver. Measured: that top was at 0.222 to 0.229 m in 12 runs, and
-                    # the stroke was accepted in those and in 10 runs of this test. In 2 of 5 runs of this test
-                    # before the last iteration of a step treated the small fragments of a cut it passed above
-                    # the body.
-                    blade = scenarios.finite_incision(*scenarios._CUT_STROKES[frame])
+                if frame in strokes:
+                    blade = scenarios.finite_incision(*strokes[frame])
                     accepted.append(self.apply_stroke(example, blade))
                 else:
                     # At frame 331 the scenario raises when two pieces share a node.
                     scenarios.before_frame(name, example, frame)
                 example.step()
                 example.render()
-            # The five vertical strokes are accepted in every run.
-            self.assertEqual(accepted[:-1], [True] * (len(scenarios._CUT_STROKES) - 1))
-            self.assertEqual(example.cut_revision, sum(accepted))
-            # Measured: 8 pieces after the fifth stroke, and 9 after the sixth in the 12 runs in which they were
-            # counted.
-            self.assertGreaterEqual(len(_pieces(example)), 8)
+            # The scenario raises when a stroke is not accepted. Measured in 20 runs: all six were, and a node took
+            # up to six of its eight copies.
+            self.assertEqual(accepted, [True] * len(strokes))
+            self.assertEqual(example.cut_revision, len(strokes))
+            # Measured in those runs: 8 pieces after the fifth stroke, and 10 or 11 after the sixth.
+            self.assertGreaterEqual(len(_pieces(example)), 9)
             self.assertTrue(example.connection_debug.connections.enabled)
             self.check_run(example, start_mass, start_centre, idle_rows)
 
     def test_a_dragged_hold_leaves_the_cut_off_arms_where_they_lie(self):
         benchmark = _load(REPOSITORY / "tests/benchmark_cut.py")
-        with _baymax_example() as example:
+        with _baymax_example("--no-self-collision") as example:
             # The two strokes of the benchmark that cut off an arm each, on the body before its first frame.
             for coordinate in (-0.3, 0.3):
                 blade = benchmark._stroke(0, coordinate, (-1.0, -0.05), (1.0, 1.0))
@@ -1284,10 +1290,12 @@ class TestNeuralCutScenarios(unittest.TestCase):
                 example.step()
                 if frame % 10 == 9:
                     grip = holds.grip_position(example.state_0.particle_q)
-                    # Measured in eleven runs: the spring is stretched by at most 1.17 of the reach of the force
-                    # limit, the largest det F is 2.49, the residual at most 0.54 N and the lowest point at most
-                    # 1.0 mm under the floor. Without the limit, in two runs: det F up to 114, residuals up to
-                    # 75 N and the lowest point up to 116 mm under the floor.
+                    # Measured in 20 runs at these readings, every tenth frame: the spring is stretched by at
+                    # most 1.08 of the reach of the force limit, the largest det F is 2.05, the residual at most
+                    # 0.39 N and the lowest point at most 1.0 mm under the floor. In the frames between, the
+                    # lowest point went up to 3.3 mm under it (18 runs read at every frame). Without the limit
+                    # and without self-contact, in two runs: det F up to 114, residuals up to 75 N and the
+                    # lowest point up to 116 mm under the floor.
                     self.assertLess(float(np.linalg.norm(holds.driven.numpy()[0] - grip)), 1.5 * reach)
                     self.assertLess(_volume_ratios(example).max(), 4.0)
                     self.assertLess(example.solver.residual(), 2.0)
@@ -1297,12 +1305,12 @@ class TestNeuralCutScenarios(unittest.TestCase):
             example._cancel_pick()
             for _ in range(90):
                 example.step()
-            # Measured in eleven runs, 90 frames after the release: det F from 0.686 to 1.07, a residual of
-            # 4e-5 N, the lowest point 0.23 mm under the floor and the centre of mass 0.13 m above it. Without
-            # the limit one run of two threw the body 23 m up.
+            # Measured in 20 runs, 90 frames after the release: det F from 0.687 to 1.07, a residual of at most
+            # 1e-4 N, the lowest point 0.23 mm under the floor and the centre of mass 0.13 m above it. Without
+            # the limit and without self-contact one run of two threw the body 23 m up.
             # Known defect, CUDA: no step is checked against the objective, and a tetrahedron that the press
-            # crushed can stay crushed. In 6 of 41 runs it is still at det F 4.8e-5 to 0.24 here and the
-            # first bound fails.
+            # crushed can stay crushed. Without self-contact it was still at det F 4.8e-5 to 0.24 here in 6 of
+            # 41 runs, and the first bound failed; in the 20 runs with self-contact it was not.
             ratios = _volume_ratios(example)
             self.assertGreater(ratios.min(), 0.5)
             self.assertLess(ratios.max(), 1.3)

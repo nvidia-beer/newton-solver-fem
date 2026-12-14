@@ -24,7 +24,8 @@ uv sync --locked --extra examples
 
 Use `./run.sh --list` to list examples, or `./run.sh <example>` to select one directly.
 After `soft_baymax_neural` or `soft_baymax_cg` is chosen in the menu, it asks whether to run with
-self-collision and with cutting tools; Enter keeps the defaults (no self-collision, cutting tools).
+self-collision and with cutting tools; Enter keeps the defaults (cutting tools, and self-collision in
+`soft_baymax_neural` only).
 An example named on the command line is asked nothing and takes its options from there.
 
 For Docker, use `./docker/build.sh`, then `./docker/run.sh --list`,
@@ -72,8 +73,8 @@ uv run --locked python -m newton_solver_fem.examples soft_baymax_neural --cutter
 In both examples the uncut body lands on its feet, topples and comes to rest
 lying on the floor. Measured on `cuda:0` at the default budgets, one run of
 300 frames each: no vertex was faster than 0.1 m/s after frame
-150 in `soft_baymax_neural` and after frame 107 in
-`soft_baymax_cg`, and the centre of mass ended 0.002 mm and
+91 in `soft_baymax_neural` and after frame 107 in
+`soft_baymax_cg`, and the centre of mass ended 0.003 mm and
 0.014 mm beside where it started. The neural soft optimizer leaves the
 lowest vertex 0.23 mm under the floor; `SolverFEM` at its default
 budget lets the body sink 32.3 mm into the penalty floor.
@@ -98,8 +99,8 @@ can display the separated material pieces and grip connections.
 with the camera, the panel offers no cutter, and the mouse only lifts, holds
 and releases. The body is built in the same way, without the fragments that
 are kept in reserve for cuts and without the prepared edits. After
-construction Warp's memory pool on `cuda:0` then holds 2.63 GiB in
-place of 3.55 GiB in `soft_baymax_neural` and 2.94 GiB in place
+construction Warp's memory pool on `cuda:0` then holds 2.73 GiB in
+place of 3.66 GiB in `soft_baymax_neural` and 2.94 GiB in place
 of 3.89 GiB in `soft_baymax_cg` (one run each). The neural soft
 optimizer steps such a body to the same bits as a body whose tools are never
 used ([test_example_soft_baymax.py](../tests/test_example_soft_baymax.py)).
@@ -108,11 +109,11 @@ Cuts retain the parent Tet4 affine fields with duplicated disconnected nodes,
 volume weights and sparse topology updates. Capacity and distortion checks can
 reject an operation, and an edit that would remove all material of the body is
 rejected in both examples (**Reset body and cuts** starts anew).
-**Self-collision is disabled by default** in both, to avoid its additional
-simulation cost: deformable surfaces and cut pieces can then pass through
-each other, and `--no-self-collision` selects that explicitly.
-`--self-collision` enables the self-contact of the solver of the example,
-described in its section below.
+`soft_baymax_neural` runs with the self-contact of its solver and
+`soft_baymax_cg` without, to avoid its additional simulation cost there; each
+is described in the section of its example below. `--no-self-collision` and
+`--self-collision` choose for either example. Without self-contact deformable
+surfaces and cut pieces can pass through each other.
 
 The sphere and the cylinder clip the fragments that their surface crosses on a
 work list of 256 entries, which doubles when a tool crosses more and is kept
@@ -121,7 +122,8 @@ removed without an entry. Each entry takes 1.2 MiB of device memory: a sphere
 of 150 mm radius at the centre of the Baymax leaves a list of
 4,096 entries, 4.7 GiB, one of 300 mm 2,048 entries, 2.3 GiB (one sphere on a
 fresh body each, `cuda:0`, with either solver; the device memory in use grew
-from 3.6 GiB to 8.0 GiB and to 5.6 GiB with the neural soft optimizer, and
+from 3.6 GiB to 8.0 GiB and to 5.6 GiB with the neural soft optimizer
+without self-contact, and
 from 3.9 GiB to 8.3 GiB and to 5.9 GiB with `SolverFEM`). A tool whose longer
 list the free memory of the device does not hold is rejected.
 
@@ -172,9 +174,10 @@ whose residual it reports in place of the matrix of `SolverFEM`.
 For either `--cuts_at_start` applies the three strokes before the first
 frame, on the undeformed body, `--interpenetration` adds to every sample
 how far the surface has passed through the body, and `--self_collision` runs
-the example with `--self-collision`; for the neural soft optimizer every
-sample then holds the tracked pairs, the fullest rows, the dropped pairs and
-the overflow count of the pair list of its self-contact.
+the example with `--self-collision` in place of `--no-self-collision`; for the
+neural soft optimizer every sample then holds the tracked pairs, the fullest
+rows, the dropped pairs and the overflow count of the pair list of its
+self-contact.
 
 ## Soft Baymax with the neural soft optimizer
 
@@ -185,7 +188,7 @@ of the other examples:
 ```bash
 uv sync --locked --extra examples
 ./run.sh soft_baymax_neural
-./run.sh soft_baymax_neural --self-collision
+./run.sh soft_baymax_neural --no-self-collision
 ./run.sh soft_baymax_neural --train-steps 2000 --save-weights trained.npz
 ```
 
@@ -223,16 +226,19 @@ kernels were run on one device, an NVIDIA GB10 (sm_121).
 On CUDA one frame of physics is one CUDA graph. With `--device cpu` the
 solver steps eagerly through the FP32 kernels and is far from interactive:
 1.1 s per frame at the default budget on the CPU of the GB10
-(five frames of the falling body after the first, 1.08 to 1.09 s each, while other jobs ran on the machine).
+(the first six frames of the falling body took 1.09 to 1.10 s each in one run and 1.15 to 1.18 s in another, while other jobs ran on the machine).
 
-The scripted strokes of `tools/video_scenarios.py` are timed on the body that
-`SolverFEM` moves. The last of them, the plane z = 0.22 m at frame 255, meets
-only the top of the body of the neural soft optimizer, which was at 0.222 to
-0.229 m in the 12 runs in which it was read. A stroke that passes above the
-body stops that script: the last one was accepted in all 22 runs with the
-solver as [the method](method.md#cutting-example) measures it, and passed
-above the body in 2 of 17 runs before the last iteration of a step treated
-the small fragments of a cut.
+The scripted strokes of `tools/video_scenarios.py` are five vertical planes
+and then the plane z = 0.22 m, which has to meet the pieces before they have
+fallen over and lie under it. The pieces of `soft_baymax_neural` push on each
+other and fall over at another pace in every run, so there the script makes
+that stroke before frame 240, while they stand 0.29 to 0.31 m high; for
+`soft_baymax_cg` it stays before frame 255. A stroke that is not accepted
+stops the script. Measured on `cuda:0`: all six strokes were accepted in 20
+of 20 runs of `soft_baymax_neural`, which ended with 10 or 11 pieces. In 30
+further runs all six were accepted again; in 1 of them the last stroke also
+cut off three single tetrahedra, which fell through the floor, and the final
+check of `--test` failed.
 
 ### Holds of the neural soft optimizer
 
@@ -241,37 +247,42 @@ uncut body plus the force that accelerates it at 9.81 m/s^2, 147 N in the
 default scene. In every substep its target is drawn back to within 14.7 mm of
 the grip, the limit over the 10,000 N/m of the springs, at the positions that
 the substep starts from. A request that the body cannot follow then presses
-with about that force. Measured in eleven runs with the head asked 1 m under
-the floor for two seconds: the lowest point stayed within 1.0 mm of the floor,
-1 to 18 tetrahedra at the grip were pressed almost flat, with det F down to
-1e-5, the body slid 0.4 to 0.6 m along the floor, and 90 frames after the
-release it lay at rest with det F from 0.69 to 1.07. A pressed tetrahedron
-does not always recover: in 6 of 41 runs of this request on `cuda:0`, as
-`tests/test_cut_example_neural.py` makes it, one stayed at det F of 5e-5 to
-1.5e-4 ninety frames after the release, and that test, which asks for more
-than 0.5, fails in such a run. On the CPU, in one run of a shorter request
-(one second under the floor, 40 frames after the release), the body recovered
-to det F 0.69. Without the limit that
+with about that force. Measured in 20 runs with the head asked 1 m under
+the floor for two seconds: the lowest point stayed within 1.0 mm of the floor
+at every tenth frame, where it was read, and went up to 3.3 mm under it in
+the frames between (18 further runs, read at every frame);
+det F went down to 6e-5 at the grip, where 18 to 32 tetrahedra were under
+0.1 while the body slid 0.43 to 0.45 m along the floor (read in 15 of the
+runs), and 90 frames after the release it lay at rest with det F from 0.69 to
+1.07. A pressed tetrahedron does not always recover: in 6 of 41 runs of this
+request on `cuda:0` without self-contact one stayed at det F of 5e-5 to
+1.5e-4 ninety frames after the release, where
+`tests/test_cut_example_neural.py` asks for more than 0.5; in the 20 runs
+with self-contact all recovered. On the CPU, in one run of a shorter request
+without self-contact (one second under the floor, 40 frames after the
+release), the body recovered to det F 0.69. Without the limit that
 request pushed the body up to 116 mm through the floor and threw it 23 m up in
 one run of two. The holds of `soft_baymax_cg`, whose springs are in the
 matrix of `SolverFEM`, keep no limit.
 
-While a hold exists the solver balances the momentum of no piece, and
-the example balances that of every piece that no hold grips, so that such a
-piece keeps its own momentum along the floor. Measured in eight runs: a hold
-that dragged the body 0.1 m in two seconds left the two arms that had been cut
-off within 0.007 mm of where they lay; without that balance they followed the
-body by 84 to 90 mm. A piece that is held is not balanced, and with
-`--self-collision` no piece is balanced by itself, with a hold or without one
-(see the [limits](method.md#limits)): in four runs of that drag with
-`--self-collision` the arms moved 7 to 27 mm.
+While a hold exists the solver balances the momentum of no piece, and with
+`--no-self-collision` the example balances that of every piece that no hold
+grips, so that such a piece keeps its own momentum along the floor. Measured
+in eight runs with that option: a hold that dragged the body 0.1 m in two
+seconds left the two arms that had been cut off within 0.007 mm of where they
+lay; without that balance they followed the body by 84 to 90 mm. A piece that
+is held is not balanced, and with self-contact, the default, no piece is
+balanced by itself, with a hold or without one (see the
+[limits](method.md#limits)): in four runs of that drag with self-contact the
+arms moved 7 to 27 mm.
 
 ### Self-contact of the neural soft optimizer
 
-With `--self-collision` the solver keeps the cut body apart from itself:
+The solver keeps the cut body apart from itself; `--no-self-collision` runs
+it without that:
 
 ```bash
-uv run --locked python -m newton_solver_fem.examples soft_baymax_neural --self-collision
+uv run --locked python -m newton_solver_fem.examples soft_baymax_neural --no-self-collision
 ```
 
 Its self-contact acts on a contact surface that lies 0.75 mm, half the contact
@@ -290,26 +301,50 @@ other half 17 to 113 mm up and threw the body out of the scene in 5 of 13
 runs. With the exclusion, in 48 runs with such a hold, the half without a
 hold rose by at most 1.9 mm and nothing left the scene.
 
-The contact has no friction, and with `--self-collision` no piece is balanced
+The contact has no friction, and with self-contact no piece is balanced
 by itself, so pieces do not come to rest on each other: they slide off each
 other and creep along the floor. Measured: the pieces moved at 0.1 to
 4.6 mm/s 2.5 s after the last stroke of the benchmark; one to three pieces
-moved faster than 50 mm/s 1.25 s after the last scripted stroke; and under a
+moved faster than 50 mm/s 1.25 s after the last scripted stroke, and 5 s
+after it the four smallest of the ten pieces, of 700 to 2,200 tetrahedra,
+still moved at 39 to 125 mm/s in the mean of their nodes and the six larger
+ones at 1 to 84 mm/s (three runs; with `--no-self-collision` all but one or
+two small pieces moved at 2 mm/s or less by then, two runs); and under a
 hold on the upper half of a sliced Baymax the lower half slid 0.19 m in two
 seconds while the held half rested on it, and crept 16 to 29 mm in two
 seconds once the held half was lifted off.
 
-Every accepted cut builds the contact surface anew beside the solver: a cut
-takes 0.16 to 0.22 s, against 0.04 to 0.08 s without self-contact (9 and 12
-cuts of the cutting benchmark on `cuda:0`, while one or two other processes
-used the device). The panel reports pairs that the detector
+Every accepted cut builds the contact surface anew beside the solver, and a
+cut takes longer with self-contact. Measured on `cuda:0` while one to three
+other processes used the device, `Example.cut` with self-contact against
+without: 0.12 to 0.31 s for each of the first two scripted strokes, rising
+to 0.43 to 0.69 s for the sixth (53 runs), against 0.04 to 0.11 s for any of
+the six (12 runs); 0.24 to 0.64 s against 0.07 to 0.16 s for a hole of the
+cylinder through the trunk, 3 to 12 mm in radius; 0.50 to 0.85 s against
+0.04 to 0.10 s for one step of a sphere of 15 mm radius carved into the body
+with those holes (three holes and seven steps in each of four runs); and
+0.16 to 0.22 s against 0.04 to 0.08 s for the three cuts of the cutting
+benchmark (9 and 12 cuts). The panel reports pairs that the detector
 dropped from full rows, where the surface is then not guarded, and
 `--test` fails on them; with the rows of the example none were dropped in
-ten runs of the scripted strokes. The pieces lie beside each other with
-`--self-collision`, and the strokes of `tools/video_scenarios.py` meet them
-differently from run to run: in twelve runs the last stroke was accepted in 6
-and passed above the body in 5, and in 1 the cutter refused the fifth and the
-sixth stroke for want of node copies (`--node_copies`).
+20 runs of the scripted strokes.
+
+Self-contact costs time and memory. Measured on `cuda:0` with and without it
+alternating frame by frame in one process, while another process used the
+device at up to 96 %: the shortest frame of the uncut body took 2.1 ms
+against 1.6 and 1.7 ms (two runs), and after the six scripted strokes 4.1 to
+5.3 ms against 2.2 ms, with medians of 11 to 14 ms against 2.3 to 3.1 ms
+(three runs). Warp's memory pool held 3.66 GiB against 3.59 GiB after
+construction and at most 3.96 GiB against 3.63 GiB over the strokes.
+
+A stroke through pieces that still stand crosses the faces of earlier cuts,
+where a node already has two to four copies in use. `soft_baymax_neural`
+therefore reserves eight copies of every node (`--node_copies`;
+`soft_baymax_cg` reserves four): the last scripted stroke took up to six of
+them in those 20 runs, and five in 5 of 5 runs with `--no-self-collision`.
+With four copies and that stroke before frame 255 the cutter refused it in 3
+of 20 runs with self-contact ("Material node reserve exhausted"), and it
+passed above the fallen pieces in 1.
 
 ### Training the weights further
 

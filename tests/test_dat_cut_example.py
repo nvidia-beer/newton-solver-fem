@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
-"""The cutting example gives the neural soft optimizer self-contact on the cut body: ``--self-collision``.
+"""The cutting example gives the neural soft optimizer self-contact on the cut body unless ``--no-self-collision``.
 
 The body is a cube of six tetrahedra in place of the Baymax of the example, so the checks run on any device;
 the hold on the sliced Baymax itself runs on CUDA.
@@ -106,8 +106,8 @@ def audit(example):
 
 
 class TestNeuralCutSelfContact(unittest.TestCase):
-    def test_without_the_option_cut_surfaces_pass_and_the_panel_says_so(self):
-        with cube_example() as example:
+    def test_with_no_self_collision_cut_surfaces_pass_and_the_panel_says_so(self):
+        with cube_example("--no-self-collision") as example:
             self.assertIsNone(example.solver.contact)
             self.assertIsNone(example.solver.contact_surface)
             self.assertTrue(example.cut(horizontal_blade(DROP + 0.052)))
@@ -115,7 +115,8 @@ class TestNeuralCutSelfContact(unittest.TestCase):
             self.assertTrue(any(line.startswith("No self-contact") for line in panel_lines(example)))
 
     def test_every_accepted_cut_builds_the_contact_surface_of_the_body_from_the_one_before(self):
-        with cube_example("--self-collision") as example:
+        # Self-contact is the default of the example.
+        with cube_example() as example:
             first = example.solver.contact_surface
             self.assertIsInstance(first, EmbeddedContactSurface)
             self.assertEqual(
@@ -183,7 +184,7 @@ class TestNeuralCutSelfContact(unittest.TestCase):
             self.assertEqual(example.solver.contact_overflow(), (0, 0))
             example.test_final()
             self.assertEqual(example.dropped_pairs, (0, 0))
-        with cube_example() as example:
+        with cube_example("--no-self-collision") as example:
             self.assertLess(self.slice_and_step(example, 20), 0.02)
 
     def test_pairs_dropped_from_full_rows_reach_the_panel_and_fail_the_final_check(self):

@@ -76,9 +76,9 @@ A penalty alone lets fast surfaces tunnel through each other. Divide and
 Truncate adds a guarantee: for every pair of surface pieces that are close,
 a plane is placed in the gap between them, and each vertex's step is cut
 short so that it stays on its own side. Pairs that are tracked can then not
-cross, whatever the network proposed. `soft_baymax_neural --self-collision`
-switches it on. The same shortening keeps tetrahedra from turning inside out,
-with the option or without it.
+cross, whatever the network proposed. `soft_baymax_neural` runs with it, and
+`--no-self-collision` switches it off. The same shortening keeps tetrahedra
+from turning inside out, with self-contact or without it.
 
 ## 5. Cutting
 
@@ -115,7 +115,8 @@ tetrahedra); the conditions and limits of each number are in the
 | Uncut drop, time per frame at equal error (17.6 mm); neural without the inversion guard that the example keeps on | 0.95 ms | 4.05 ms |
 | Cut in three pieces, median frame, no self-contact | 2.57 ms | 5.63 ms |
 | Cut in three pieces, median frame, neural with self-contact | 4.35 ms | 5.63 ms (without) |
-| A frame in which a cut is made, no self-contact | 80 to 110 ms | 650 to 690 ms |
+| A frame with one of the three cuts of the cutting benchmark, no self-contact | 80 to 110 ms | 650 to 690 ms |
+| A frame with one of the three cuts of the cutting benchmark, neural with self-contact | 210 to 330 ms | 650 to 690 ms (without) |
 | Surface vertices deeper than 0.1 mm inside other material after the cuts | 5 with self-contact | 1,032 (without) |
 
 ## What does not work yet
@@ -137,7 +138,7 @@ button cuts, right-drag lifts, middle-click releases.
 ./run.sh                                   # menu; asks about self-collision and cutting tools
 ./run.sh soft_baymax_neural                # learned optimizer, bundled weights
 ./run.sh soft_baymax_cg                    # SolverFEM with conjugate gradients
-./run.sh soft_baymax_neural --self-collision
+./run.sh soft_baymax_neural --no-self-collision    # cut surfaces pass through each other
 ./run.sh soft_baymax_neural --cutter_mode none        # no cutting tools
 ./run.sh soft_baymax_neural --train-steps 2000 --save-weights trained.npz
 ./run.sh soft_baymax_neural --weights trained.npz

@@ -10,8 +10,8 @@ Run: python tests/benchmark_cut.py --frames 300 --output /tmp/fem_cut.json
 its own default budget. The two solvers have different floors and budgets, and the scripted strokes are fixed
 in space while the body moves, so they cut different material: --cuts_at_start applies the strokes before the
 first frame, where both solvers hold the same undeformed body. --interpenetration adds to every sample how far the surface has passed through
-the body. --self_collision runs the example with --self-collision; for the neural solver every sample then
-holds the tracked and the dropped pairs of its self-contact.
+the body. --self_collision runs the example with --self-collision, in place of --no-self-collision; for the
+neural solver every sample then holds the tracked and the dropped pairs of its self-contact.
 """
 
 import argparse
@@ -197,8 +197,8 @@ def main(argv=None):
     parser.add_argument(
         "--self_collision",
         action="store_true",
-        help="Run the example with --self-collision. With --solver neural every sample then reports the pairs "
-        "that the solver tracks and those that full rows dropped.",
+        help="Run the example with --self-collision, in place of --no-self-collision. With --solver neural "
+        "every sample then reports the pairs that the solver tracks and those that full rows dropped.",
     )
     parser.add_argument("--profile", action="store_true", help="Mark the measured loop for Nsight Systems capture.")
     parser.add_argument("--no_cuts", action="store_true")
@@ -241,7 +241,7 @@ def main(argv=None):
         arguments += ["--solver_iterations", str(args.solver_iterations)]
     options = Example.create_parser().parse_args(
         arguments
-        + (["--self-collision"] if args.self_collision else [])
+        + ["--self-collision" if args.self_collision else "--no-self-collision"]
         + (["--no-streaming_topology"] if args.legacy else [])
         + (["--gravity", "0", "--cutter_mode", "sphere"] if args.cutter == "sphere" else [])
     )

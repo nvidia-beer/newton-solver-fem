@@ -82,11 +82,18 @@ class TestExampleLauncher(unittest.TestCase):
 
     def test_bundled_examples_take_the_answers_of_the_menu_and_are_asked_nothing_when_named(self):
         functions = runpy.run_path(str(self.root / "src/newton_solver_fem/examples/__main__.py"))
+        # What the answers "y, n" and "n, n" to self-collision and cutting tools give: self-collision is the
+        # default of soft_baymax_neural alone.
+        answers = {
+            "soft_baymax_cg": (["--self-collision", "--cutter_mode", "none"], ["--cutter_mode", "none"]),
+            "soft_baymax_neural": (["--cutter_mode", "none"], ["--no-self-collision", "--cutter_mode", "none"]),
+        }
         for name, (_, _, module) in functions["discover"]().items():
-            answered = ["--self-collision", "--cutter_mode", "none"] if name.startswith("soft_baymax") else []
+            yes_no, no_no = answers.get(name, ([], []))
             for arguments, typed, expected in (
                 ([], name + "\n\n\n", []),
-                ([], name + "\ny\nn\n", answered),
+                ([], name + "\ny\nn\n", yes_no),
+                ([], name + "\nn\nn\n", no_no),
                 ([name], "y\nn\n", []),
             ):
                 stdin = io.StringIO(typed)

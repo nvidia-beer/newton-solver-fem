@@ -10,9 +10,9 @@ The neural soft optimizer steps the body. A fixed number of network iterations p
 incremental potential of the fragments, to which the floor adds a penalty on the actual surface and every hold
 its springs. A hold pulls with at most the weight of the uncut body plus the force that accelerates it at
 9.81 m/s^2, and while a hold exists the pieces that it does not grip keep their own momentum along the floor
-only without --self-collision. After an accepted cut a new solver is built for the changed model, takes the
-history of the one before and its frame is recorded anew. Without --self-collision cut surfaces pass through
-each other. With it the solver keeps a contact surface apart from itself that lies 0.75 mm under every cut
+only with --no-self-collision. After an accepted cut a new solver is built for the changed model, takes the
+history of the one before and its frame is recorded anew. With --no-self-collision cut surfaces pass through
+each other. By default the solver keeps a contact surface apart from itself that lies 0.75 mm under every cut
 face, so the drawn faces of a cut may overlap: by up to 1.5 mm where the material at the cut is not stretched,
 and by more at single vertices where it is. Pairs of that surface closer than 0.5 mm at rest are not kept
 apart, and the contact has no friction: pieces slide off each other and along the floor.
@@ -22,7 +22,7 @@ assets/neural_soft_optimizer.npz. With --train-steps N those weights are first t
 before the window opens, and the body then runs with the result; --save-weights writes it. See train_further.
 
 Run: python -m newton_solver_fem.examples soft_baymax_neural
-     python -m newton_solver_fem.examples soft_baymax_neural --self-collision
+     python -m newton_solver_fem.examples soft_baymax_neural --no-self-collision
      python -m newton_solver_fem.examples soft_baymax_neural --train-steps 2000 --save-weights trained.npz
 """
 
@@ -52,7 +52,7 @@ from newton_solver_fem.examples._soft_baymax import SoftBaymax, load_baymax
 
 # Asked by the examples menu after this example is chosen there: (question, arguments if yes, arguments if no).
 MENU_QUESTIONS = (
-    ("With self-collision", ["--self-collision"], []),
+    ("With self-collision", [], ["--no-self-collision"]),
     ("With cutting tools", [], ["--cutter_mode", "none"]),
 )
 
@@ -62,7 +62,7 @@ WEIGHTS = Path(__file__).parent / "assets/neural_soft_optimizer.npz"
 # rate [m/s^2].
 HOLD_ACCELERATION = 9.81
 
-# Self-contact with --self-collision; docs/method.md, "Self-contact of a cut body", gives the measurements.
+# Self-contact, unless --no-self-collision; docs/method.md, "Self-contact of a cut body", gives the measurements.
 # Pairs of the contact surface that lie closer than 0.5 mm at rest are not tracked: a cut leaves such pairs
 # micrometres apart, and the truncation lets a tracked pair move by no more than its gap per projection, so
 # their nodes would stay behind their piece. The radius stays below the depth of the points under a cut face,
@@ -164,8 +164,8 @@ class Example(SoftBaymax):
     def _self_contact(self, previous=None, clones=None):
         """Self-contact for the body as it is now, as keyword arguments of the solver.
 
-        Without --self-collision there is none: cut pieces and the two faces of an incision pass through each
-        other. With it the contact surface is an ``EmbeddedContactSurface`` of the surface that the cutter
+        With --no-self-collision there is none: cut pieces and the two faces of an incision pass through each
+        other. Otherwise the contact surface is an ``EmbeddedContactSurface`` of the surface that the cutter
         holds and of the fragments of the model: points bound to the particles, under every cut face by half
         the contact radius. ``previous`` is the contact surface of the solver in use and ``clones`` the node
         copies ``(target, source)`` of the cut since, shape (C, 2); points of older cut faces then stay the
@@ -241,7 +241,7 @@ class Example(SoftBaymax):
         return MaterialHolds(self.device, maximum_force=mass * (self.args.gravity + HOLD_ACCELERATION))
 
     def _make_free_balance(self, solver):
-        """Build the momentum balance of the pieces without a hold for ``solver``; ``None`` with --self-collision.
+        """Build the momentum balance of the pieces without a hold for ``solver``; ``None`` with self-contact.
 
         While a hold exists the solver balances no piece, see :meth:`_prepare_frame`. This balance then
         translates every piece that carries no anchor of a hold, along the axes that the solver balances.
@@ -343,7 +343,7 @@ class Example(SoftBaymax):
         The balance cancels the net force of the gradient terms on a piece along the floor, which would take
         the pull of a hold away, and the gate of the solver is one switch for all pieces. Steps with a hold
         therefore run without the balance of the solver. The pieces that carry no anchor of a hold are then
-        balanced by ``_free_balance``, which is told here which pieces those are. With --self-collision there
+        balanced by ``_free_balance``, which is told here which pieces those are. With self-contact there
         is no such balance, and while a hold exists every piece keeps the impulse that the iterations leave.
         """
         balanced = self.holds.count == 0
@@ -358,7 +358,7 @@ class Example(SoftBaymax):
 
     def _gui_solver(self, ui):
         if not self.args.self_collision:
-            ui.text_wrapped("No self-contact: cut surfaces pass through each other. Start with --self-collision.")
+            ui.text_wrapped("No self-contact (--no-self-collision): cut surfaces pass through each other.")
             return
         self._count_dropped_pairs()
         if any(self.dropped_pairs):
@@ -376,7 +376,9 @@ class Example(SoftBaymax):
     @staticmethod
     def create_parser():
         parser = SoftBaymax.create_parser()
-        parser.set_defaults(substeps=2, solver_iterations=5)
+        # Eight copies of a node: a stroke through pieces that still stand crosses the faces of earlier cuts and
+        # needs more than the four of the shared default (docs/usage.md).
+        parser.set_defaults(substeps=2, solver_iterations=5, self_collision=True, node_copies=8)
         parser.add_argument("--weights", type=Path, default=WEIGHTS, help="Network weights that step the body.")
         parser.add_argument(
             "--train-steps",

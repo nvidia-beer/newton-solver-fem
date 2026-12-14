@@ -1452,8 +1452,9 @@ residual above 0.1 N between two strokes occurred in 52 of 166 runs without
 the two steps (11 of 12 cut while falling, 7 of 12 at the landing, 12 of 12
 with the incision moved sideways, 21 of 21 shifted, 1 of 10 at two substeps of
 ten iterations) and in 14 of 238 with them, all 14 among the 38 shifted runs;
-through `soft_baymax_neural` the shifted strokes gave 6 of 8 with the steps
-and 8 of 8 without, and none of 8 with `--self-collision`. In such a run the
+through `soft_baymax_neural --no-self-collision` the shifted strokes gave 6
+of 8 with the steps and 8 of 8 without, and none of 8 with self-contact. In
+such a run the
 held elements are whole tetrahedra and fragments above a half beside the
 closing incision, at $\det F$ of $4\cdot10^{-5}$ to $10^{-4}$, on rows that
 are not soft: neither step serves them. No fragment was at or below zero in
@@ -1844,8 +1845,8 @@ iterations the rest, in the same direction
 (`TestSlidingPieces` bounds the way of the first second). Dropped from 5 cm
 the halves showed no crossing, tracked or filtered, in 60 frames.
 
-**Measured in the example.** `soft_baymax_neural
---self-collision` builds the surface from the surface that the cutter
+**Measured in the example.** `soft_baymax_neural` builds the surface, unless
+`--no-self-collision` is given, from the surface that the cutter
 publishes, at the start and at every accepted cut, with the surface of the
 solver in use as `previous` and the node copies of the cut, for
 `SelfContact(rest_exclusion_radius=5e-4, vt_capacity=384, ee_capacity=576,
@@ -1862,7 +1863,11 @@ accepted cut before its first step and every 15 frames, 69, 229, 22 and 30
 times, and after every frame from the fifth stroke on in four of the runs of
 the strokes. Of the twelve runs of the strokes the last stroke, the plane
 z = 0.22 m, was accepted in 6 and passed above the body in 5, and in 1 the
-cutter refused the fifth and the sixth stroke for want of node copies.
+cutter refused the fifth and the sixth stroke for want of node copies. Those
+runs had four copies of a node and the last stroke before frame 255; with the
+eight copies that the example reserves now and that stroke before frame 240,
+all six strokes were accepted in 20 of 20 runs
+([usage](usage.md#self-contact-of-the-neural-soft-optimizer)).
 
 - No pair was dropped with rows of 384 and 576 or more, in ten runs of the
   strokes: the fullest rows that were recorded, in seven of them, held 187
@@ -1977,7 +1982,8 @@ fragments:
   back to within $F_{\max}/k$ of its grip at those positions, $k$ being the
   stiffness of its springs together, so that there they pull with at most
   $F_{\max}$. The step then moves the grip: at the end of a frame the springs
-  were up to 1.17 times that long, measured in eleven runs with the head of the
+  were up to 1.08 times that long in 20 runs with self-contact and up to 1.17
+  times in eleven without, with the head of the
   body asked 1 m under the floor, a request that threw the body without the
   limit ([usage](usage.md#holds-of-the-neural-soft-optimizer)). The holds of
   `SolverFEM` keep no limit.
@@ -2015,9 +2021,11 @@ cutter commits the cut and replaces the solver and the graph in use after it,
 so a stroke that meets no material, a cut that the cutter rejects and an edit
 that fails keep them. A hold made before a cut holds the same material after
 it: on a cube cut under its hold the grip point did not move at the cut, and
-the piece cut off fell, in 0.2 s to within 0.2 µm of the free fall of its
-centre, while the held one stayed
-([test_cut_example_neural.py](../tests/test_cut_example_neural.py)).
+without self-contact the piece cut off fell, in 0.2 s to within 0.2 µm of the
+free fall of its centre, while the held one stayed
+([test_cut_example_neural.py](../tests/test_cut_example_neural.py)). With
+self-contact, where no piece is balanced by itself, the piece cut off ended
+1.4 mm from that fall in one run.
 
 Measured on the cutting benchmark, an incision at frame 30 and slices at
 frames 90 and 150 over 300 frames, without self-contact, with this solver at

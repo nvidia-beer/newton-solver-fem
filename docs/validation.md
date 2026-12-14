@@ -44,7 +44,7 @@ they did while times were taken is said there.
   the resting and a twice cut Baymax (8,965 and 9,925 vertices). The
   tensor-core kernels on 16 arrays: the bundled weights and a drawn set of
   width 96 on those inputs. `soft_baymax_neural` over 300 frames, positions
-  and velocities after every 60th frame, with and without `--self-collision`;
+  and velocities after every 60th frame, with and without self-contact;
   two runs of the kernels of before gave equal bits there as well.
 - The time of a whole evaluation on the Baymax, before against now, by the
   smallest of 15 samples of 200 evaluations: the two alternated in one
@@ -150,7 +150,8 @@ Baymax examples headless through its three line strokes, on the same
 idle GPU, one pipeline per process: `SolverFEM` with 4 × 30 and without its
 self-collision (`--solver cg`, the physics of `soft_baymax_cg`), the neural
 solver with 2 × 5 without self-contact (`--solver neural`, the physics of
-`soft_baymax_neural`) and with it (`--self_collision`). The time is
+`soft_baymax_neural --no-self-collision`) and with it (`--self_collision`,
+the physics of `soft_baymax_neural`). The time is
 one frame of physics with a device synchronization, over the frames after the
 warm-up; a frame with a cut is counted apart.
 
@@ -221,14 +222,18 @@ again:
   `neural_soft_optimizer` was another scene (self-contact by default, smaller
   holds that let go, one scene for both solvers); its runs were not compared
   bit for bit.
-- Without `--self-collision` a hold on a thin part of the falling body leaves
+- With `--no-self-collision` a hold on a thin part of the falling body leaves
   tetrahedra there nearly flat, and they stay so: after a hold on a foot or
   on an arm (the pointer stays where it grabbed for 300 frames, then the hold
   is cleared) the smallest det F was below 1e-4 during the next 3 s, and the
-  body was then 0.42 to 0.45 m high in place of 0.31 m and moved at 0.18 to
-  0.41 m/s (6 of 6 runs on `cuda:0`); `--test` passes on that body. With
-  `--self-collision` the body came to rest whole, 0.30 to 0.31 m high
-  ([test_example_soft_baymax.py](../tests/test_example_soft_baymax.py)).
+  body was then 0.41 to 0.46 m high in place of 0.31 m and moved at 0.18 to
+  0.42 m/s (14 of 14 runs on `cuda:0`); `--test` passes on that body. With
+  self-contact, the default, the hold flattens tetrahedra as well while it
+  lasts (det F down to 2e-6), and once it is cleared the body comes to rest
+  whole: 3 s later it lay 0.30 to 0.31 m high with det F of 0.65 to 0.69 and
+  no vertex faster than 6 mm/s (16 of 16 runs on `cuda:0`;
+  [test_example_soft_baymax.py](../tests/test_example_soft_baymax.py) asks
+  it of the hold on a foot).
 
 ## Historical measurements
 

@@ -31,11 +31,25 @@ def finite_incision(axis, coordinate, lower, upper):
     return corners[[[0, 1, 2], [0, 2, 3]]]
 
 
+def cut_strokes(name):
+    """The strokes of a Baymax example, by the frame before which each is made.
+
+    After the fifth stroke the pieces fall over, and the horizontal stroke has to meet them before they lie
+    under its plane. The pieces of soft_baymax_neural push on each other and fall at another pace in every
+    run, so its stroke comes 15 frames earlier, while they still stand.
+    """
+    strokes = dict(_CUT_STROKES)
+    if name == "soft_baymax_neural":
+        strokes[240] = strokes.pop(255)
+    return strokes
+
+
 def before_frame(name, example, frame):
     if name not in _SOFT_BAYMAX:
         return
-    if frame in _CUT_STROKES:
-        if not example.cut(finite_incision(*_CUT_STROKES[frame])):
+    strokes = cut_strokes(name)
+    if frame in strokes:
+        if not example.cut(finite_incision(*strokes[frame])):
             raise RuntimeError(f"The recorded incision was not accepted: {example.cut_error}")
         pieces = len(np.unique(example.cutter.material_components.numpy()[: example.fragment_count]))
         print(f"Recorded incision {example.cut_revision}: {pieces} material pieces", flush=True)
