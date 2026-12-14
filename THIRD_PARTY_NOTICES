@@ -32,7 +32,7 @@ potential and penalty floor of this package, bounding-volume detection with
 fixed rows, a common translation frame and an inversion guard in the
 truncation, inference recorded with the physics in one CUDA graph, and
 procedural training scenes. No NeDO checkpoint is bundled or used: the bundled
-network weights were trained with tools/train_neural_soft_optimizer.py.
+network weights were trained with the example train_neural_soft_optimizer.
 
 Research attribution: Breannan Smith, Fernando de Goes, Theodore Kim,
 Stable Neo-Hookean Flesh Simulation, ACM TOG 37(2), article 12 (2018).

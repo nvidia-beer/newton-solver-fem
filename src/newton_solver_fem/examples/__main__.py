@@ -66,6 +66,16 @@ def choose(examples):
         print("Invalid selection.", file=sys.stderr)
 
 
+def literal(module, name):
+    """Return the literal tuple that the example ``module`` assigns to ``name``, empty if none, without importing it."""
+    path = Path(__file__).parent.joinpath(*module.split(".")).with_suffix(".py")
+    value = ()
+    for node in ast.parse(path.read_text(encoding="utf-8")).body:
+        if isinstance(node, ast.Assign) and any(getattr(target, "id", None) == name for target in node.targets):
+            value = ast.literal_eval(node.value)
+    return value
+
+
 def menu_arguments(module):
     """Ask the yes/no questions an example lists in ``MENU_QUESTIONS`` and return the arguments of the answers.
 
@@ -73,15 +83,8 @@ def menu_arguments(module):
     answer without arguments, which is the example's default. A question is asked again until the answer begins
     with y or n.
     """
-    path = Path(__file__).parent.joinpath(*module.split(".")).with_suffix(".py")
-    questions = ()
-    for node in ast.parse(path.read_text(encoding="utf-8")).body:
-        if isinstance(node, ast.Assign) and any(
-            getattr(target, "id", None) == "MENU_QUESTIONS" for target in node.targets
-        ):
-            questions = ast.literal_eval(node.value)
     arguments = []
-    for question, if_yes, if_no in questions:
+    for question, if_yes, if_no in literal(module, "MENU_QUESTIONS"):
         default = "n" if if_yes else "y"
         answer = ""
         while answer not in ("y", "n"):
@@ -121,9 +124,10 @@ def main(argv=None):
     _, headless, module = examples[name]
     asked = menu_arguments(module) if chosen_in_menu else []
     if args.select:
-        # Docker uses this before opening a container or requiring a display: one line each for the name, the
-        # mode and every argument of the answers.
-        print(name, "headless" if headless else "viewer", *asked, sep="\n")
+        # The shell launchers use this before installing anything, opening a container or requiring a display:
+        # one line each for the name, the mode, the extras of pyproject.toml that the example names in ``EXTRAS``
+        # beyond "examples" (separated by blanks) and every argument of the answers.
+        print(name, "headless" if headless else "viewer", " ".join(literal(module, "EXTRAS")), *asked, sep="\n")
         return
     package = __package__ or Path(__file__).parent.parent.name + ".examples"
     module = f"{package}.{module}"

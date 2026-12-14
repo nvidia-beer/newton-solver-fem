@@ -66,7 +66,9 @@ $$
 The gradient of $G$ is known in closed form, so no reference solver and no
 recorded motion is needed. Training throws random bodies about (falling,
 spinning, stretched, pulled by springs), lets the network step them, and
-rewards steps that lower $G$. The bundled weights were trained this way, and
+rewards steps that lower $G$. The bundled weights were trained this way;
+`train_neural_soft_optimizer` trains a network from random weights in about
+1.5 hours on a GPU, and
 `soft_baymax_neural --train-steps N` continues that training on the Baymax
 before the window opens. PyTorch differentiates the network while it trains,
 as a module built from the same declaration that the solver runs; running
@@ -146,6 +148,8 @@ button cuts, right-drag lifts, middle-click releases.
 ./run.sh soft_baymax_neural --cutter_mode none        # no cutting tools
 ./run.sh soft_baymax_neural --train-steps 2000 --save-weights trained.npz
 ./run.sh soft_baymax_neural --weights trained.npz
+./run.sh train_neural_soft_optimizer       # train from scratch: PyTorch, about 1.5 hours
+./run.sh soft_baymax_neural --weights trained_weights.npz
 ```
 
 ## Read more

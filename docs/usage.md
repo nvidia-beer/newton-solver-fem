@@ -12,6 +12,7 @@ for recorded demonstrations. Movie playback rate is not live simulation speed.
 | `soft_baymax_cg` | `SolverFEM` with conjugate gradients steps the same Baymax with the same tools and holds; nothing is trained. | [Example and options](../src/newton_solver_fem/examples/example_soft_baymax_cg.py) |
 | `diffsim_bear` | Optimize tetrahedral activation through the fixed-matrix adjoint, then simulate the controller. | [Example and training options](../src/newton_solver_fem/examples/diffsim/example_diffsim_bear.py) |
 | `tensor_core_mlp` | A multi-layer perceptron (MLP) evaluated on tensor cores inside the step gives 262,144 particles their force; the plain float32 kernels are selectable for comparison. | [Example and options](../src/newton_solver_fem/examples/example_tensor_core_mlp.py) |
+| `train_neural_soft_optimizer` | Trains the network of the neural soft optimizer from random initial values, in the terminal; `soft_baymax_neural` runs the weights it writes. Needs PyTorch and about 1.5 hours on a GPU. | [Example and training options](../src/newton_solver_fem/examples/example_train_neural_soft_optimizer.py) |
 
 ## Setup
 
@@ -27,12 +28,16 @@ After `soft_baymax_neural` or `soft_baymax_cg` is chosen in the menu, it asks wh
 self-collision and with cutting tools; Enter keeps the defaults (cutting tools, and self-collision in
 `soft_baymax_neural` only).
 An example named on the command line is asked nothing and takes its options from there.
+`./run.sh` installs the `examples` extra and what the chosen example needs beyond it: PyTorch, the
+extra `train`, for `train_neural_soft_optimizer`.
 
 For Docker, use `./docker/build.sh`, then `./docker/run.sh --list`,
 `./docker/run.sh <example>` or `./docker/run.sh` for the same menu with the
 same questions. Visual Docker runs require a local X11 display and
 readable `XAUTHORITY`. For supported CPU/headless scenes, use
-`./docker/run.sh --cpu --headless <example>`.
+`./docker/run.sh --cpu --headless <example>`. An image holds the extras it
+was built with: `train_neural_soft_optimizer` needs one built with
+`./docker/build.sh -- --build-arg TRAIN="--extra train"`.
 
 Locally, choose an example with
 `uv run --locked python -m newton_solver_fem.examples <example>` and append
@@ -442,8 +447,9 @@ a vertex above 0.1 m/s for 300 (still moving), 300, 244, 53 and 300 frames of
 300 with the bundled weights.
 
 Use `--train-steps` to continue given weights on this body with the options
-of the run, in minutes. Use
-[the training tool](#training-the-neural-soft-optimizer) for weights from
+of the run, in minutes. Use the example
+[`train_neural_soft_optimizer`](#training-the-neural-soft-optimizer) for
+weights from
 random initial values, for other meshes or ranges of materials, and for long
 runs: it draws from a pool of several meshes, ramps the contact stiffness and
 unlocks the horizons over the run, writes checkpoints and resumes from them.
@@ -515,31 +521,62 @@ rendering and historical timing results.
 
 ## Training the neural soft optimizer
 
-`tools/train_neural_soft_optimizer.py` trains the network weights that
-`soft_baymax_neural` loads, from random initial values; the example itself
-[trains given weights further](#training-the-weights-further). Training is self-supervised: it needs no data
+The example `train_neural_soft_optimizer` trains the network weights that
+`soft_baymax_neural` loads, from random initial values; `soft_baymax_neural`
+itself [trains given weights further](#training-the-weights-further). It runs
+in the terminal and opens no window. Choose it in the menu of `./run.sh`, or
+name it, and run the result:
+
+```bash
+./run.sh train_neural_soft_optimizer
+./run.sh soft_baymax_neural --weights trained_weights.npz
+```
+
+With no arguments the run is the recipe of the bundled weights: 140,000
+steps with `--scenes baymax`, `--budgets 5 10 20` and `--seed 317`. One run
+of it with the present trainer took 1 h 31 min on an NVIDIA GB10 beside
+other jobs on the GPU, at 31 steps/s in the median of its records. It writes
+the weights to `trained_weights.npz` and the resume file to
+`trained_checkpoint.npz` in the current folder, for the first time after
+10,000 steps, and its last line is the command that runs `soft_baymax_neural`
+with the weights. The same command again continues a run that was
+interrupted; resuming is described below. The run does not give the bundled
+file again: those weights came from an earlier trainer and other initial
+values. The weights of that one run landed and held the uncut Baymax like
+the bundled ones; 60 frames after the last of three cuts with self-contact
+their fastest vertex moved at 0.39 m/s against 0.08 m/s with the bundled
+ones ([validation](validation.md) has the run), and the bundled file was not
+replaced.
+
+Training is self-supervised: it needs no data
 set and no reference solver, only the bundled meshes. The episodes and their
 physics run in Warp kernels, and PyTorch differentiates the network: training
-needs torch in the environment. Where it
-is missing, the tool, `Trainer` and `--train-steps` end with an `ImportError`
-that says so; running a network needs no torch. Install the extras
-`examples`, for USD loading, and `train`, for torch 2.10 or newer; a CUDA
-device is needed for a practical rate:
+needs torch in the environment, the project's extra `train` (torch 2.10 or
+newer), beside the extra `examples` for USD loading. `./run.sh` adds both to
+the locked environment when this example is named or chosen in the menu.
+Where torch is missing, the example, `Trainer` and `--train-steps` end with
+an `ImportError` that says so; running a network needs no torch. A CUDA
+device is needed for a practical rate. By hand, with other files and a log,
+and in Docker, where the image must be built with the extra and the files go
+to the checkout:
 
 ```bash
 uv sync --locked --extra examples --extra train
-uv run --locked python tools/train_neural_soft_optimizer.py \
+uv run --locked python -m newton_solver_fem.examples train_neural_soft_optimizer \
   --output weights.npz --checkpoint training.npz --log training.jsonl
+
+./docker/build.sh -- --build-arg TRAIN="--extra train"
+./docker/run.sh train_neural_soft_optimizer
 ```
 
 | Argument | Default | Meaning |
 | --- | --- | --- |
-| `--output` | required | Weights file (`.npz`) in the format of `save_weights`, written with every checkpoint. |
-| `--checkpoint` | required | Resume file (`.npz`) that holds the whole run. If it exists, the run continues from it. |
-| `--steps` | 500000 | Training steps of the whole schedule. One more horizon is unlocked every 1 % of them and the stiffness ramp covers the first 20 %. |
-| `--budgets` | 10 20 30 | Network iterations per time step; every episode draws one of them. |
-| `--scenes` | `broad` | Ranges of material, loads and start state. `broad` is the distribution of `SceneDistribution`; `baymax` narrows it around the Baymax examples. |
-| `--seed` | 20261210 | Seed of the random blocks, the initial weights and every draw. |
+| `--output` | `trained_weights.npz` | Weights file (`.npz`) in the format of `save_weights`, written with every checkpoint. |
+| `--checkpoint` | `trained_checkpoint.npz` | Resume file (`.npz`) that holds the whole run. If it exists, the run continues from it. |
+| `--steps` | 140000 | Training steps of the whole schedule. One more horizon is unlocked every 1 % of them and the stiffness ramp covers the first 20 %. |
+| `--budgets` | 5 10 20 | Network iterations per time step; every episode draws one of them. |
+| `--scenes` | `baymax` | Ranges of material, loads and start state. `broad` is the distribution of `SceneDistribution`; `baymax` narrows it around the Baymax examples. |
+| `--seed` | 317 | Seed of the random blocks, the initial weights and every draw. |
 | `--width` | 96 | Columns of the bundled network. |
 | `--depth` | 1 | Graph blocks of the bundled network. |
 | `--declaration` | none | Python file whose `DECLARATION` is the network to train instead of the bundled one, such as `tools/network_variant.py`; not with `--width` or `--depth`. |
@@ -555,23 +592,25 @@ four. `--declaration FILE` trains another network: the file is Python that
 names a `NetworkDeclaration` `DECLARATION`
 ([a variant of the network](method.md#a-variant-of-the-network)), and the
 weights file that the run writes carries it, so `--weights` of the example
-runs it without the file. The file names the whole network: the tool ends
+runs it without the file. The file names the whole network: the example ends
 with an error for `--width` or `--depth` beside it. The pool holds twelve meshes: the
 bundled Baymax four times and once at half size, five random blocks of about
 500 to 4,000 vertices, and the bundled sphere and box. Self-contact acts in
 the five Baymax slots and in three of the block slots.
 [The method](method.md#training) gives the loss, the schedules, the `broad`
 scene ranges and the known differences between training and the solver.
+`--steps 500000 --scenes broad --budgets 10 20 30 --seed 20261210` name the
+defaults of the trainer (`TrainingConfig`, `SceneDistribution`).
 `--scenes baymax` draws a Young's modulus of 10 to 60 kPa, a Poisson ratio of
 0.25 to 0.35, a density of 100 to 400 kg/m³, a mass damping of 2 to 8 1/s, a
 floor penalty of $10^7$ to $4\cdot10^7$ N/m³ and step sizes of 1/60, 1/120
 and 1/240 s; its episodes always have gravity and a floor, a uniform material
 and no fixed patch.
 
-Every `--checkpoint-every` steps and at the end the tool writes the resume
+Every `--checkpoint-every` steps and at the end the run writes the resume
 file to `--checkpoint` and the weights of that checkpoint to `--output`. Both
 are complete under a `.partial` name before either replaces its predecessor.
-Every `--log-every` steps the tool prints one line and appends one record to
+Every `--log-every` steps it prints one line and appends one record to
 `--log`:
 
 - `step` and `learning_rate`;
@@ -589,15 +628,19 @@ Every `--log-every` steps the tool prints one line and appends one record to
 The printed line ends with `DROPPED n self-contact pairs` when the records
 since the last line dropped any.
 
-To resume, run the same command again. If the `--checkpoint` file exists the
+To resume, run the same command again in the same folder. If the
+`--checkpoint` file exists, with no arguments `trained_checkpoint.npz`, the
 run continues at its step and the weights of the checkpoint are written to
-`--output` anew. A checkpoint names its run: `--steps`, `--budgets`, `--seed`,
+`--output` anew; a run that is complete trains nothing more. To train anew
+with the same options, move both files away or name others. A checkpoint
+names its run: `--steps`, `--budgets`, `--seed`,
 `--width`, `--depth`, `--declaration` and `--scenes` must be those of the
 first run, and a
 checkpoint written for other values or other meshes is refused before
-anything is restored: the tool prints the reason as its error, ends with exit
+anything is restored: the example prints the reason as its error, ends with
+exit
 code 2 and leaves both files as they are. The reason names the fields of
-`TrainingConfig` that differ; the tool derives `horizon_unlock_steps` and
+`TrainingConfig` that differ; the example derives `horizon_unlock_steps` and
 `ramp_steps` from `--steps`, so they can appear beside `steps`. For another
 `--width`, `--depth` or `--declaration` the reason is that the checkpoint
 was written for another network. A damaged
@@ -627,18 +670,20 @@ steps, had not landed within 400 frames after runs of 1,000 and 1,500 steps
 and landed after runs of 2,000 and 3,000. The final check of `--test` passed
 for the two that had not landed: it does not ask that the body lands.
 
-Measured rate on an NVIDIA GB10 with the default pool, budgets and scenes, on
-a GPU that no other job used: the first steps of the default schedule of
+Measured rate on an NVIDIA GB10 with the pool of the example and
+`--scenes broad --budgets 10 20 30`, the defaults then, on
+a GPU that no other job used: the first steps of a schedule of
 500,000 steps ran at 47 to 48 steps/s, the median of chunks of 50 steps after
 the first 100 in two processes. Four whole runs of 3,000 steps logged 53 to
 58 steps/s in the median of their records, and four more, beside other jobs
 on the GPU, 35 to 47; under such a load the chunks once ran at 18 steps/s.
 The
 second network of `tools/network_variant.py` trained at 85 steps/s. A run of
-the default 500,000 steps has not been timed. The trainer held 381 MiB of
+500,000 steps has not been timed. The trainer held 381 MiB of
 Warp's memory pool on the GPU. torch had reserved 1.1 GiB after 100 steps
 and 1.5 GiB from step 1,000 to step 6,000, where that measurement ended;
-in a run of 140,000 steps with `--scenes baymax` it was 1.1 GiB at every
+in the run of the recipe, 140,000 steps with `--scenes baymax`, it was
+1.1 GiB at every
 checkpoint of the first 55,000 steps and 1.5 GiB in the process that
 resumed the run, which took 1 h 31 min beside other jobs on the GPU.
 The process held 2.4 GiB of host memory from its first step on, against
@@ -650,8 +695,8 @@ copy it over the asset:
 
 ```bash
 uv run --locked python -m newton_solver_fem.examples soft_baymax_neural \
-  --weights weights.npz --viewer null --num-frames 360 --test
-cp weights.npz src/newton_solver_fem/examples/assets/neural_soft_optimizer.npz
+  --weights trained_weights.npz --viewer null --num-frames 360 --test
+cp trained_weights.npz src/newton_solver_fem/examples/assets/neural_soft_optimizer.npz
 NEWTON_TEST_DEVICE=cuda:0 uv run --locked python -m unittest \
   tests.test_example_soft_baymax -v
 ```

@@ -1,9 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
-"""Train an optimizer network of the neural soft optimizer on randomised episodes of tetrahedral solids.
+"""Train the neural soft optimizer network from scratch in the terminal; needs PyTorch and about 1.5 hours on a GPU.
 
-The network is the bundled one at --width and --depth, or the one that the Python file of --declaration names
-DECLARATION, such as tools/network_variant.py. Training needs PyTorch; the weights it writes run without it.
+Without arguments the run is the recipe of the bundled weights: 140,000 steps on randomised episodes of tetrahedral
+solids, with the scene ranges around the Baymax examples, 5, 10 or 20 iterations per time step and the seed 317. It
+writes trained_weights.npz and the resume file trained_checkpoint.npz to the current folder, and the same command
+continues an interrupted run. The network is the bundled one at --width and --depth, or the one that the Python
+file of --declaration names DECLARATION, such as tools/network_variant.py. The weights run without PyTorch, in
+soft_baymax_neural --weights trained_weights.npz.
 """
 
 import argparse
@@ -26,7 +30,12 @@ from newton_solver_fem import (
     tetrahedral_block,
 )
 
-ASSETS = Path(__file__).resolve().parents[1] / "src/newton_solver_fem/examples/assets"
+# The launchers read both without importing this file: it opens no viewer, and beyond the extra "examples" of
+# pyproject.toml it needs "train", which is torch.
+HEADLESS = True
+EXTRAS = ("train",)
+
+ASSETS = Path(__file__).resolve().parent / "assets"
 
 # Scene ranges by the name given to --scenes. "broad" is the trainer's default distribution. "baymax" narrows the
 # material, the loads and the start state around the Baymax examples: a Young's modulus of 25 kPa, a Poisson ratio
@@ -180,27 +189,26 @@ def run(
 
 
 def main(arguments: list[str] | None = None) -> int:
-    defaults = TrainingConfig()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--steps",
         type=int,
-        default=500_000,
+        default=140_000,
         help="Training steps of the whole run. They also set horizon_unlock_steps, a hundredth of them, and "
         "ramp_steps, a fifth.",
     )
-    parser.add_argument("--output", type=Path, required=True, help="Weights file (.npz) of the last checkpoint.")
+    parser.add_argument(
+        "--output", type=Path, default=Path("trained_weights.npz"), help="Weights file (.npz) of the last checkpoint."
+    )
     parser.add_argument(
         "--checkpoint",
         type=Path,
-        required=True,
+        default=Path("trained_checkpoint.npz"),
         help="Resume file (.npz) with the whole run; the run continues from it when it exists.",
     )
     parser.add_argument("--log", type=Path, default=None, help="JSON lines file that progress records are appended to.")
     parser.add_argument("--device", default="cuda:0", help="Warp device.")
-    parser.add_argument(
-        "--seed", type=int, default=defaults.seed, help="Seed of the meshes, the initial weights and every draw."
-    )
+    parser.add_argument("--seed", type=int, default=317, help="Seed of the meshes, the initial weights and every draw.")
     parser.add_argument("--width", type=int, default=None, help="Columns of the bundled network, 96 by default.")
     parser.add_argument("--depth", type=int, default=None, help="Graph blocks of the bundled network, 1 by default.")
     parser.add_argument(
@@ -210,11 +218,11 @@ def main(arguments: list[str] | None = None) -> int:
         help="Python file whose DECLARATION is the network to train instead of the bundled one; not with --width "
         "or --depth.",
     )
-    parser.add_argument("--budgets", type=int, nargs="+", default=[10, 20, 30], help="Iterations per time step.")
+    parser.add_argument("--budgets", type=int, nargs="+", default=[5, 10, 20], help="Iterations per time step.")
     parser.add_argument(
         "--scenes",
         choices=tuple(SCENES),
-        default="broad",
+        default="baymax",
         help="Ranges of material, loads and start state: wide ones, or those around the Baymax examples.",
     )
     parser.add_argument("--log-every", type=int, default=100, help="Training steps between progress records.")
@@ -270,6 +278,7 @@ def main(arguments: list[str] | None = None) -> int:
         # A step or a save may have been cut short, so nothing is saved here; the last checkpoint resumes the run.
         print(f"Interrupted after {trainer.step_count} steps; {args.checkpoint} resumes the run.", flush=True)
         return 130
+    print(f"Run the Baymax example with these weights: ./run.sh soft_baymax_neural --weights {args.output}", flush=True)
     return 0
 
 

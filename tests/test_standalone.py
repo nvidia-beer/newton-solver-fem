@@ -17,7 +17,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import newton_solver_fem
-from newton_solver_fem.examples.__main__ import discover
+from newton_solver_fem.examples.__main__ import discover, literal
 
 _PACKAGE = Path(importlib.resources.files(newton_solver_fem)).resolve()
 _REPOSITORY = Path(__file__).resolve().parents[1]
@@ -30,7 +30,14 @@ class StandalonePackageTests(unittest.TestCase):
         examples = discover()
         self.assertEqual(
             set(examples),
-            {"linear_fem", "soft_baymax_cg", "diffsim_bear", "soft_baymax_neural", "tensor_core_mlp"},
+            {
+                "linear_fem",
+                "soft_baymax_cg",
+                "diffsim_bear",
+                "soft_baymax_neural",
+                "tensor_core_mlp",
+                "train_neural_soft_optimizer",
+            },
         )
         for description, _headless, module in examples.values():
             with self.subTest(module=module):
@@ -38,6 +45,12 @@ class StandalonePackageTests(unittest.TestCase):
                 spec = importlib.util.find_spec(f"newton_solver_fem.examples.{module}")
                 self.assertIsNotNone(spec)
                 self.assertTrue(Path(spec.origin).resolve().is_relative_to(_PACKAGE))
+        # Training alone runs in the terminal and names an extra of pyproject.toml beyond "examples": torch.
+        modes = {name: (headless, literal(module, "EXTRAS")) for name, (_, headless, module) in examples.items()}
+        self.assertEqual(modes.pop("train_neural_soft_optimizer"), (True, ("train",)))
+        self.assertEqual(set(modes.values()), {(False, ())})
+        extras = tomllib.loads((_REPOSITORY / "pyproject.toml").read_text())["project"]["optional-dependencies"]
+        self.assertIn("train", extras)
 
     def test_runtime_has_no_foreign_solver_import_or_external_symlink(self):
         for path in _PACKAGE.rglob("*"):

@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import pty
 import runpy
 import shutil
 import subprocess
@@ -33,10 +34,12 @@ class TestExampleLauncher(unittest.TestCase):
         (self.checkout / "pyproject.toml").write_text('[project]\nname = "launcher-fixture"\n')
         shutil.copyfile(self.root / "run.sh", self.checkout / "run.sh")
         shutil.copytree(self.root / "docker", self.checkout / "docker")
+        # beta runs in the terminal and names two extras; alpha and gamma open a viewer and name none.
         for name, headless in (("alpha", False), ("beta", True), ("gamma", False)):
             (self.examples / f"example_{name}.py").write_text(
                 f'"""Example {name}."""\nHEADLESS = {headless}\n'
-                'raise RuntimeError("must not import while listing")\n'
+                + ('EXTRAS = ("train", "more")\n' if headless else "")
+                + 'raise RuntimeError("must not import while listing")\n'
                 'if __name__ == "__main__":\n    pass\n'
             )
         self.environment = os.environ.copy()
@@ -67,7 +70,14 @@ class TestExampleLauncher(unittest.TestCase):
         )
         self.assertEqual(
             [line.split(")", 1)[1].split()[0] for line in result.stdout.splitlines()],
-            ["diffsim_bear", "linear_fem", "soft_baymax_cg", "soft_baymax_neural", "tensor_core_mlp"],
+            [
+                "diffsim_bear",
+                "linear_fem",
+                "soft_baymax_cg",
+                "soft_baymax_neural",
+                "tensor_core_mlp",
+                "train_neural_soft_optimizer",
+            ],
         )
 
     def test_removed_examples_are_rejected_before_loading_simulation(self):
@@ -196,16 +206,21 @@ class TestExampleLauncher(unittest.TestCase):
             with self.subTest(name=name):
                 started = self.launch(main, [name, "--viewer", "null"], "y\nn\n")
                 self.assertEqual(started, ([], "", ["--viewer", "null"]))
-        # The selector of Docker asks the questions too and prints the arguments of the answers after name and
-        # mode. It asks a named example nothing, and prints nothing when q leaves a question.
+        # The selector of the shell launchers asks the questions too and prints the arguments of the answers after
+        # the name, the mode and the line of the extras, which is empty for an example that names none. It asks a
+        # named example nothing, and prints nothing when q leaves a question.
         selections = (
-            (["--select"], "3\ny\nn\n", ["delta", "viewer", "--extra", "--tools", "none"]),
+            (["--select"], "3\ny\nn\n", ["delta", "viewer", "", "--extra", "--tools", "none"]),
             (["--select"], "3\nq\n", []),
         )
         for arguments, typed, selection in selections:
             with self.subTest(arguments=arguments, typed=typed):
                 self.assertEqual(self.launch(main, arguments, typed)[::2], (selection, None))
-        self.assertEqual(self.launch(main, ["--select", "delta"], "y\nn\n"), (["delta", "viewer"], "", None))
+        self.assertEqual(self.launch(main, ["--select", "delta"], "y\nn\n"), (["delta", "viewer", ""], "", None))
+        with open(self.examples / "group/example_delta.py", "a") as file:
+            file.write('EXTRAS = ("train", "more")\n')
+        selection = ["delta", "viewer", "train more", "--extra", "--tools", "none"]
+        self.assertEqual(self.launch(main, ["--select"], "3\ny\nn\n")[::2], (selection, None))
 
     def test_named_and_numeric_examples_forward_arguments_exactly(self):
         functions = runpy.run_path(str(self.launcher))
@@ -224,7 +239,8 @@ class TestExampleLauncher(unittest.TestCase):
             self.assertIn(message, result.stderr)
 
     def test_docker_selector_preserves_terminal_mode_and_arguments(self):
-        self.assertEqual(self.invoke("--select", "beta").stdout, "beta\nheadless\n")
+        self.assertEqual(self.invoke("--select", "beta").stdout, "beta\nheadless\ntrain more\n")
+        self.assertEqual(self.invoke("--select", "alpha").stdout, "alpha\nviewer\n\n")
         result = subprocess.run(
             ["bash", str(self.checkout / "docker/run.sh"), "--cpu", "beta", "--num-frames", "2"],
             cwd=self.directory,
@@ -287,6 +303,79 @@ class TestExampleLauncher(unittest.TestCase):
                 )
                 argv = json.loads(result.stdout)
                 self.assertEqual([argv[i + 1] for i, value in enumerate(argv) if value == "--extra"], extras)
+
+    def root_wrapper(self, *arguments, typed=None):
+        """Run the copy of run.sh, with ``typed`` on its terminal if given; return (status, extras, example, stderr).
+
+        The extras are those that uv is asked for, and the example is what follows ``python -m PACKAGE.examples``:
+        its name and its arguments. Both are ``None`` when uv was not called.
+        """
+        stdin = subprocess.DEVNULL
+        if typed is not None:
+            # The menu needs a terminal: the keys wait in a pseudo-terminal that is the standard input of the script.
+            keyboard, stdin = pty.openpty()
+            self.addCleanup(os.close, keyboard)
+            self.addCleanup(os.close, stdin)
+            os.write(keyboard, typed.encode())
+        result = subprocess.run(
+            ["bash", str(self.checkout / "run.sh"), *arguments],
+            cwd=self.directory,
+            env=self.environment,
+            stdin=stdin,
+            capture_output=True,
+            text=True,
+        )
+        if not result.stdout:
+            return result.returncode, None, None, result.stderr
+        argv = json.loads(result.stdout)
+        python = argv.index("python")
+        self.assertEqual(argv[4:python:2], ["--extra"] * ((python - 4) // 2))
+        return result.returncode, argv[5:python:2], argv[python + 3 :], result.stderr
+
+    def test_root_wrapper_installs_the_extras_of_the_example_that_is_named_or_chosen_in_the_menu(self):
+        (self.examples / "example_delta.py").write_text(
+            '"""Example delta."""\nEXTRAS = ("more",)\n'
+            'MENU_QUESTIONS = (("With extra", ["--extra", "two words"], []), ("With tools", [], ["--train-steps=5"]))\n'
+            'if __name__ == "__main__":\n    pass\n'
+        )
+        for arguments, typed, extras, example in (
+            # Named, by its name or its number: the arguments are passed on as they are.
+            (["alpha", "--extra", "more"], None, ["examples"], ["alpha", "--extra", "more"]),
+            (
+                ["beta", "--output", "two words.npz"],
+                None,
+                ["examples", "train", "more"],
+                ["beta", "--output", "two words.npz"],
+            ),
+            (["2"], None, ["examples", "train", "more"], ["2"]),
+            (["delta"], "y\ny\n", ["examples", "more"], ["delta"]),
+            # Chosen in the menu: the name and the arguments of the answers are passed on.
+            ([], "1\n", ["examples"], ["alpha"]),
+            ([], "beta\n", ["examples", "train", "more"], ["beta"]),
+            ([], "delta\ny\ny\n", ["examples", "more"], ["delta", "--extra", "two words"]),
+            # An answer can name --train-steps as the command line can.
+            ([], "3\n\nn\n", ["examples", "more", "train"], ["delta", "--train-steps=5"]),
+        ):
+            with self.subTest(arguments=arguments, typed=typed):
+                status, installed, started, _ = self.root_wrapper(*arguments, typed=typed)
+                self.assertEqual((status, installed, started), (0, extras, example))
+
+    def test_root_wrapper_installs_nothing_when_the_menu_is_left_or_the_launcher_refuses(self):
+        (self.examples / "example_delta.py").write_text(
+            '"""Example delta."""\nMENU_QUESTIONS = (("With extra", ["--extra"], []),)\n'
+            'if __name__ == "__main__":\n    pass\n'
+        )
+        for arguments, typed, status, message in (
+            ([], "q\n", 0, "Select example (1-4"),
+            ([], "delta\nq\n", 0, "With extra (y/N): "),
+            # The launcher's own exit status for an example it does not know and for a menu without a terminal.
+            (["unknown", "--train-steps", "5"], None, 2, "Unknown example 'unknown'"),
+            ([], None, 2, "Select an example by name, or run in a terminal for the menu."),
+        ):
+            with self.subTest(arguments=arguments, typed=typed):
+                ended, installed, started, stderr = self.root_wrapper(*arguments, typed=typed)
+                self.assertEqual((ended, installed, started), (status, None, None))
+                self.assertIn(message, stderr)
 
 
 if __name__ == "__main__":

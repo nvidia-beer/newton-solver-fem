@@ -29,10 +29,12 @@ class TestDocker(unittest.TestCase):
         self.examples = self.checkout / "src" / self.package / "examples"
         self.examples.mkdir(parents=True)
         shutil.copyfile(root / "src" / source_package / "examples/__main__.py", self.examples / "__main__.py")
+        # The terminal-only example names an extra, which the selector prints on a line that the container never sees.
         for name, headless in (("visual", False), ("terminal", True)):
             (self.examples / f"example_{name}.py").write_text(
                 f'"""Discovered {name} example."""\nHEADLESS = {headless}\n'
-                'raise RuntimeError("listing must not import simulation code")\n'
+                + ('EXTRAS = ("train",)\n' if headless else "")
+                + 'raise RuntimeError("listing must not import simulation code")\n'
                 'if __name__ == "__main__":\n    pass\n'
             )
         commands = self.directory / "commands"
@@ -130,10 +132,19 @@ class TestDocker(unittest.TestCase):
                 self.assertIn("NVIDIA_DRIVER_CAPABILITIES=compute,utility", argv)
                 self.assertNotIn("--hostname", argv)
 
+    def test_terminal_example_that_names_an_extra_keeps_its_mode_and_its_arguments(self):
+        argv = json.loads(self.invoke("run.sh", "--cpu", "terminal", "--output", "two words.npz").stdout)
+        self.assertNotIn("--hostname", argv)
+        image = argv.index("newton-solver-launch-check:local")
+        self.assertEqual(
+            argv[image + 1 :],
+            ["python", "-m", self.package + ".examples", "terminal", "--device", "cpu", "--output", "two words.npz"],
+        )
+
     def test_menu_asks_the_questions_of_the_example_and_the_container_gets_the_answers(self):
         for name, headless, if_yes in (("terminal", True, ["--extra"]), ("visual", False, ["--viewer", "null"])):
             (self.examples / f"example_{name}.py").write_text(
-                f'"""Discovered {name} example."""\nHEADLESS = {headless}\n'
+                f'"""Discovered {name} example."""\nHEADLESS = {headless}\nEXTRAS = {("train",) if headless else ()}\n'
                 f'MENU_QUESTIONS = (("With extra", {if_yes}, []), ("With tools", [], ["--tools", "two words"]))\n'
                 'if __name__ == "__main__":\n    pass\n'
             )

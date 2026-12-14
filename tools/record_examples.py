@@ -115,7 +115,8 @@ def record(name, options):
     if headless:
         callback = hooks.get("record_terminal")
         if callback is None:
-            raise ValueError(f"{name} is terminal-only; provide record_terminal in tools/video_scenarios.py")
+            print(f"{name} is terminal-only; without record_terminal in tools/video_scenarios.py it has no clip")
+            return
         for pixels in callback(name, options.device, frames, options.width, options.height):
             write_frame(pixels, "optimization progress")
     else:

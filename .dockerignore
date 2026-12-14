@@ -8,6 +8,8 @@ __pycache__
 build
 dist
 imgui.ini
+trained_weights.npz*
+trained_checkpoint.npz*
 results
 nsys/results
 *.nsys-rep

@@ -13,6 +13,10 @@ results/
 # Viewer layout
 imgui.ini
 
+# Weights and resume file that train_neural_soft_optimizer writes to the current folder
+trained_weights.npz*
+trained_checkpoint.npz*
+
 # Test and coverage artifacts
 .pytest_cache/
 .coverage

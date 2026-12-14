@@ -79,6 +79,11 @@ and imports no torch. Checked on an NVIDIA GB10 with Warp 1.20.0, Newton
 1.8.0, NumPy 2.5.5 and torch 2.10.0+cu130; "before" is the trainer in Warp
 kernels, run from its own tree. Jobs of others shared the GPU and the CPU
 throughout; where a time was taken, what they did is said.
+The training tool of these records is now the example
+`train_neural_soft_optimizer`. Its defaults were those of the trainer,
+`--steps 500000 --scenes broad --budgets 10 20 30 --seed 20261210`: the
+default pool, seed and schedule of the records are these, where the example
+now defaults to the recipe of the bundled weights.
 `soft_baymax_neural` reserved four copies of a node in these runs and
 reserves eight now: the uncut body steps the same bits with either (200
 frames with the bundled weights, with and without self-contact), and the
@@ -177,7 +182,7 @@ runs across cuts were not repeated with eight.
   its residual at rest is 0.05 to 0.44 N where they leave
   $1.2\cdot10^{-5}$ N; the final check of the example passes.
 - The recipe of the bundled weights with this trainer, one run
-  (2026-12-14): `tools/train_neural_soft_optimizer.py --scenes baymax
+  (2026-12-14): `train_neural_soft_optimizer --scenes baymax
   --steps 140000 --budgets 5 10 20 --seed 317`, in two processes, the second
   resumed at the checkpoint of step 55,000, beside other jobs on the GPU: 11
   to 56 steps/s in the 140 records, 31 in their median, 1 h 31 min. Every

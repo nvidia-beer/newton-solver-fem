@@ -52,7 +52,8 @@ ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
 
 WORKDIR /workspace
 COPY . .
-# Torch for --train-steps of soft_baymax_neural: ./docker/build.sh -- --build-arg TRAIN="--extra train"
+# Torch for train_neural_soft_optimizer and --train-steps of soft_baymax_neural:
+# ./docker/build.sh -- --build-arg TRAIN="--extra train"
 ARG TRAIN=""
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --extra examples --extra profiling ${TRAIN} --python /usr/bin/python3.12

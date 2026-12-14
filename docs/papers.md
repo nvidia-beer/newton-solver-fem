@@ -95,7 +95,7 @@ networks in `inference/`, the trainer and its torch module in `training/`, the s
 | `nedo/collision/hash.py`: `GridQuery`, `SurfaceDetector` | `SurfaceContactDetector` in [detection.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/contact/detection.py) | Replaced: two refitted `wp.Bvh`, fixed rows and one flat list of the pairs of the rows instead of a hash grid with flat pair buffers. |
 | `nedo/collision/separators.py`: `separation_eps`, `vt_separator`, `ee_separator`, `division_plane`, `plane_truncation_t`, `_pair_eps`, `vt_division_plane`, `ee_division_plane` | `_vt_separator`, `_ee_separator`, `_division_point`, `plane_truncation_t`, `pair_separation_eps`, `vt_division_plane`, `ee_division_plane` in [separators.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/contact/separators.py) | Same rules, same constants. `pair_separation_eps` holds both `separation_eps` and `_pair_eps`. |
 | `nedo/collision/dat.py`: `DAT.project`, `_init_projection`, `_vt_truncate`, `_ee_truncate`, `_apply_truncation` | `DivideAndTruncate.project` with `_relative_displacement`, `_truncate_pairs`, `_apply` in [truncation.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/contact/truncation.py) | Same fractions and the same ray and ball rule; frame, travel and inversion guard differ. |
-| `nedo/train/runner.py`: `learning_rate`, `contact_scale`, `build_optimizers`, `train` | `TrainingConfig.learning_rate`, `TrainingConfig.stiffness_scale`, `Trainer`, `Trainer.step` in [training.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/training/training.py); [train_neural_soft_optimizer.py](../tools/train_neural_soft_optimizer.py); `PoolNetwork` in torch_network.py | Half cosine $10^{-4}$ to $10^{-7}$, weight decay $10^{-6}$, `torch.optim.Muon` with `match_rms_adamw` on the hidden weight matrices and `torch.optim.AdamW` on the rest, the summed gradients divided by the batch size, as in NeDO. |
+| `nedo/train/runner.py`: `learning_rate`, `contact_scale`, `build_optimizers`, `train` | `TrainingConfig.learning_rate`, `TrainingConfig.stiffness_scale`, `Trainer`, `Trainer.step` in [training.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/training/training.py); [example_train_neural_soft_optimizer.py](../src/newton_solver_fem/examples/example_train_neural_soft_optimizer.py); `PoolNetwork` in torch_network.py | Half cosine $10^{-4}$ to $10^{-7}$, weight decay $10^{-6}$, `torch.optim.Muon` with `match_rms_adamw` on the hidden weight matrices and `torch.optim.AdamW` on the rest, the summed gradients divided by the batch size, as in NeDO. |
 | `nedo/train/pool.py`: `horizons`, `EpisodePool.new_episode`, `accept_many` | `TrainingConfig.active_horizons`, `draw_horizon`, `Episode`, `Trainer.reset_pool` | Pool of 12, horizons 1 to 128 with unlocking, window and caps. |
 | `nedo/train/batch.py`: `TrainingBatch.iterate_and_backward`, `_TotalEnergy`, `_StaticGraphBucket.backward` | `Trainer.step`, `Episode.evaluate`, `PoolNetwork.backward` | The loss is the potential after the update; its analytic gradient, evaluated in Warp kernels, is the upstream gradient of `update.backward`. The arrays of the pool reach torch through `wp.to_torch` without a copy. |
 | `train.yaml`; `nedo/model.py`: `Model.edge_ratios` | Defaults of `TrainingConfig`; `Episode.finish_time_step` | Batch 8, budgets 10, 20 and 30, ramp from 1/300 over 100,000 steps, edge ratio 4 on 5 % of the edges, training without DAT. |
@@ -245,11 +245,12 @@ networks in `inference/`, the trainer and its torch module in `training/`, the s
   outside a 4 m region are replaced, in addition to NeDO's edge rule. torch
   differentiates the network and steps both optimizers as in NeDO, while the
   episodes and their physics are Warp kernels on arrays that torch shares;
-  the default seed is 20261210 where NeDO's is 317; and a checkpoint is one
+  the default seed of `TrainingConfig` is 20261210 where NeDO's is 317; and
+  a checkpoint is one
   `.npz` that stores the pool beside the network and the optimizers, so that
   a resumed run continues every episode where it was. The trained weights of
   this package
-  come from `tools/train_neural_soft_optimizer.py`; no NeDO checkpoint is
+  come from the example `train_neural_soft_optimizer`; no NeDO checkpoint is
   bundled or required.
 
 ### Not ported

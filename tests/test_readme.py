@@ -28,9 +28,10 @@ class TestReadme(unittest.TestCase):
         shutil.copyfile(source / "src" / package / "examples/__main__.py", self.examples / "__main__.py")
         self.add_example("first")
 
-    def add_example(self, name):
+    def add_example(self, name, headless=False):
         (self.examples / f"example_{name}.py").write_text(
-            f'"""Description for {name}."""\nraise RuntimeError("documentation must not import examples")\n'
+            f'"""Description for {name}."""\nHEADLESS = {headless}\n'
+            'raise RuntimeError("documentation must not import examples")\n'
             'if __name__ == "__main__":\n    pass\n'
         )
 
@@ -65,6 +66,18 @@ class TestReadme(unittest.TestCase):
         self.assertIn("Missing video or preview for first", required.stderr)
         self.assertEqual(self.build().returncode, 0)
         self.assertIn("$$M a = f$$", (self.root / "README.md").read_text())
+
+    def test_a_terminal_only_example_without_a_clip_says_so_and_only_an_example_with_a_viewer_needs_one(self):
+        self.add_example("first", headless=True)
+        self.assertEqual(self.build("--require-videos").returncode, 0)
+        cell = "Description for first.<br>Runs in the terminal and has no clip.<br>`./docker/run.sh first`"
+        self.assertIn(cell, (self.root / "README.md").read_text())
+        self.add_example("second")
+        self.assertIn("Missing video or preview for second", self.build("--require-videos").stderr)
+        self.assertEqual(self.build().returncode, 0)
+        text = (self.root / "README.md").read_text()
+        self.assertIn(cell, text)
+        self.assertIn("Description for second.<br>Video not recorded yet: ", text)
 
     def test_an_overview_stands_in_the_readme_in_place_of_the_method(self):
         (self.root / "docs/method.md").write_text("## Method\n\n$$M a = f$$\n")

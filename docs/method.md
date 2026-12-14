@@ -972,7 +972,8 @@ stands in it.
 
 A variant is trained like the bundled network ([Training](#training)):
 `Trainer(..., declaration=...)` trains the declaration it is given, the
-training tool takes `--declaration FILE` and trains the `DECLARATION` of
+example `train_neural_soft_optimizer` takes `--declaration FILE` and trains
+the `DECLARATION` of
 that Python file, and `--train-steps` of `soft_baymax_neural` trains the
 network that the weights of `--weights` declare. Muon trains every weight
 matrix but the last one of the direction and of the scale head, AdamW the
@@ -982,9 +983,10 @@ take the declaration: `SolverNeuralSoftOptimizer` refuses weights that
 neither set of its kernels takes when it is built, with the reason, so a new
 declaration is best handed to the solver once before a long run.
 
-Measured on an NVIDIA GB10. The training tool trained the second network
+Measured on an NVIDIA GB10. `train_neural_soft_optimizer` trained the second
+network
 from a copy of `tools/network_variant.py` outside the package for 3,000 steps
-of its default pool, at 85 steps/s where the bundled network took 53 to 58.
+of its pool, at 85 steps/s where the bundled network took 53 to 58.
 Interrupted after 1,234 steps and resumed at its checkpoint of step 1,000,
 the run wrote the bytes of an uninterrupted one. `soft_baymax_neural
 --no-self-collision --weights` then ran the file without torch, 120 frames
@@ -2405,7 +2407,8 @@ $\epsilon=10^{-8}$ and the same decoupled decay. These are the defaults of
 
 The rounding of that iteration belongs to the method, and it makes a Muon
 step sensitive to the order of its sums. At steps 2, 10, 30 and 60 of a run
-on the pool of the training tool, 62 to 75 of the 96 singular values of what
+on the pool of `train_neural_soft_optimizer`, 62 to 75 of the 96 singular
+values of what
 the iteration starts from for the largest matrix lay below $2^{-9}$ of the
 largest one, the bfloat16 rounding of that value, and one step of the
 iteration multiplies a small singular value by about $a$. A Muon step in
@@ -2424,8 +2427,9 @@ does not promise this on CUDA; a trainer restored from a checkpoint holds
 the saved state bit for bit and continued like the saving one in the same
 measurements.
 
-The trainer in Warp kernels that this one replaced and this one ran the
-training tool over the same schedule of 3,000 steps on an NVIDIA GB10, from
+The trainer in Warp kernels that this one replaced and this one ran
+`train_neural_soft_optimizer` over the same schedule of 3,000 steps on an
+NVIDIA GB10, from
 eight seeds each. From one seed the two draw the same episodes and follow
 each other at first: after 100 steps their convergence statistics differ by
 at most 0.0009 over the three budgets and after 300 steps by at most 0.010,
@@ -2470,13 +2474,18 @@ tetrahedra, the region of 4 m and the seed 20261210 are this package's own;
 NeDO's configuration has the seed 317. The network is no part of the
 schedule and has one name, the declaration that the trainer is given:
 `Trainer(..., declaration=...)`, by default `NetworkDeclaration.bundled()`,
-width 96 and depth 1, the size of NeDO's network. The training tool builds
+width 96 and depth 1, the size of NeDO's network. The example
+`train_neural_soft_optimizer` builds
 the bundled family at `--width` and `--depth` or takes the `DECLARATION` of
 `--declaration FILE`, and refuses a size beside a file. `Trainer` refuses a
 mesh that does not fit the region and a self-contact slot whose rows are full
-at rest. The training tool keeps the shares of the schedule, 1 % and 20 %,
-for other run lengths. `SceneDistribution.draw` draws the material, the loads
-and the start state of an episode:
+at rest. The example keeps the shares of the schedule, 1 % and 20 %,
+for other run lengths; its own defaults are the recipe of the bundled
+weights, 140,000 steps, 5, 10 or 20 iterations, the seed 317 and the ranges
+of `--scenes baymax` ([usage](usage.md#training-the-neural-soft-optimizer)).
+`SceneDistribution.draw` draws the material, the loads
+and the start state of an episode, by default from these ranges, which are
+`--scenes broad`:
 
 | Quantity | Draw |
 | --- | --- |
@@ -2502,9 +2511,11 @@ a suture phantom pad, a mesh of another project that is not bundled here
 finds 7,651,530 pairs at rest, of which rows of 256 hold 2,888,622; with the
 lengths that follow the mesh (1.56 mm, 0.23 mm, 0.39 mm) the fullest rows
 hold 38 vertex-triangle and 50 edge-edge pairs, as many as those of Baymax at
-half size (35 and 59). No mesh with self-contact of the training tool's pool
+half size (35 and 59). No mesh with self-contact of the pool of
+`train_neural_soft_optimizer`
 is finer than 8 mm in the 18 seeds that were looked at (the smallest median
-edge is 8.14 mm), so the default pool is trained with the three lengths as
+edge is 8.14 mm, which is also the smallest of the default seed 317), so the
+default pool is trained with the three lengths as
 they are set. `Trainer`
 refuses a slot whose rows are full at a detection at rest, with the counts;
 `contact_capacity` sets the rows. Detection takes the same time at any
@@ -2600,9 +2611,10 @@ repeated as well wherever it was measured, without a promise of torch that it
 always does: two runs of one seed took the same steps bit for bit, and a run
 resumed from a checkpoint, also one taken in the middle of time steps,
 continued as the uninterrupted run, on one device with one installation of
-Warp, NumPy and torch. On `cuda:0` of an NVIDIA GB10, two processes of the
-training tool wrote the same weights file and the same checkpoint, byte for
-byte, after 300 steps of the default pool, and so did a third that was
+Warp, NumPy and torch. On `cuda:0` of an NVIDIA GB10, two processes of
+`train_neural_soft_optimizer` wrote the same weights file and the same
+checkpoint, byte for
+byte, after 300 steps of its pool, and so did a third that was
 interrupted after 230 steps and resumed at its checkpoint of step 200; 3,000
 steps of the [second network](#a-variant-of-the-network) gave the same two
 files whether the run was interrupted after 1,234 steps and resumed at step

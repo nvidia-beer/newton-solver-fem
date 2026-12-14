@@ -5,7 +5,7 @@ Self-contained sparse Tet4/Hex8 FEM and interactive cutting for Newton.
 
 ## Examples
 
-One demonstration clip per example. Click a preview to open its MP4. Videos show physical simulations rendered offline; playback rate is not a performance measurement.
+One demonstration clip per example that opens a viewer. Click a preview to open its MP4. Videos show physical simulations rendered offline; playback rate is not a performance measurement.
 
 See the [example guide](docs/usage.md) for controls, prerequisites and detailed setup.
 
@@ -13,7 +13,7 @@ See the [example guide](docs/usage.md) for controls, prerequisites and detailed 
 | --- | --- |
 | **[diffsim_bear](src/newton_solver_fem/examples/diffsim/example_diffsim_bear.py)**<br>Optimize a full-resolution bear gait through sparse FEM, then simulate the learned controller.<br><a href="docs/media/diffsim_bear.mp4"><img src="docs/media/diffsim_bear.gif" width="420" alt="Optimize a full-resolution bear gait through sparse FEM, then simulate the learned controller."></a><br>Fresh live inference after one Adam update, using all 1,986 vertices, 5,354 tetrahedra and 80 substeps per frame.<br>`./docker/run.sh diffsim_bear` | **[linear_fem](src/newton_solver_fem/examples/example_linear_fem.py)**<br>Six deformable solids drop onto a floor: Tet4 box, sphere and Baymax; Hex8 cube, tire and pyramid.<br><a href="docs/media/linear_fem.mp4"><img src="docs/media/linear_fem.gif" width="420" alt="Six deformable solids drop onto a floor: Tet4 box, sphere and Baymax; Hex8 cube, tire and pyramid."></a><br>All six Tet4/Hex8 objects falling and deforming against the floor; default physics and resolution.<br>`./docker/run.sh linear_fem` |
 | **[soft_baymax_cg](src/newton_solver_fem/examples/example_soft_baymax_cg.py)**<br>A soft Baymax stepped by SolverFEM with conjugate gradients; cut it and lift it with the mouse.<br><a href="docs/media/soft_baymax_cg.mp4"><img src="docs/media/soft_baymax_cg.gif" width="420" alt="A soft Baymax stepped by SolverFEM with conjugate gradients; cut it and lift it with the mouse."></a><br>Six finite slices of the Baymax that SolverFEM steps with four substeps of up to 30 CG iterations per frame produce eleven disconnected material pieces; the clip then hides the skin and switches to an elevated, colored connectivity debug view.<br>`./docker/run.sh soft_baymax_cg` | **[soft_baymax_neural](src/newton_solver_fem/examples/example_soft_baymax_neural.py)**<br>A soft Baymax stepped by a learned optimizer that can be trained further first; cut it and lift it with the mouse.<br><a href="docs/media/soft_baymax_neural.mp4"><img src="docs/media/soft_baymax_neural.gif" width="420" alt="A soft Baymax stepped by a learned optimizer that can be trained further first; cut it and lift it with the mouse."></a><br>Six finite slices of the Baymax that the neural soft optimizer steps with the bundled weights, two substeps of five network iterations per frame and self-contact, leave eleven disconnected material pieces; the clip then hides the skin and switches to an elevated, colored connectivity debug view.<br>`./docker/run.sh soft_baymax_neural` |
-| **[tensor_core_mlp](src/newton_solver_fem/examples/example_tensor_core_mlp.py)**<br>A multi-layer perceptron (MLP) on tensor cores, inside the step, pulls 262,144 particles onto a spinning ring.<br><a href="docs/media/tensor_core_mlp.mp4"><img src="docs/media/tensor_core_mlp.gif" width="420" alt="A multi-layer perceptron (MLP) on tensor cores, inside the step, pulls 262,144 particles onto a spinning ring."></a><br>262,144 particles contract onto a ring and turn around its axis. Four times per frame a multi-layer perceptron 6-128-128-3 on tensor cores gives every particle its force from its position and velocity. The run ends with --test, which steps the same frames with the float32 kernels and accepts only forces of the two networks that agree within 32 float16 roundings.<br>`./docker/run.sh tensor_core_mlp` |  |
+| **[tensor_core_mlp](src/newton_solver_fem/examples/example_tensor_core_mlp.py)**<br>A multi-layer perceptron (MLP) on tensor cores, inside the step, pulls 262,144 particles onto a spinning ring.<br><a href="docs/media/tensor_core_mlp.mp4"><img src="docs/media/tensor_core_mlp.gif" width="420" alt="A multi-layer perceptron (MLP) on tensor cores, inside the step, pulls 262,144 particles onto a spinning ring."></a><br>262,144 particles contract onto a ring and turn around its axis. Four times per frame a multi-layer perceptron 6-128-128-3 on tensor cores gives every particle its force from its position and velocity. The run ends with --test, which steps the same frames with the float32 kernels and accepts only forces of the two networks that agree within 32 float16 roundings.<br>`./docker/run.sh tensor_core_mlp` | **[train_neural_soft_optimizer](src/newton_solver_fem/examples/example_train_neural_soft_optimizer.py)**<br>Train the neural soft optimizer network from scratch in the terminal; needs PyTorch and about 1.5 hours on a GPU.<br>Runs in the terminal and has no clip.<br>`./docker/run.sh train_neural_soft_optimizer` |
 
 ## How it works
 
@@ -83,7 +83,9 @@ $$
 The gradient of $G$ is known in closed form, so no reference solver and no
 recorded motion is needed. Training throws random bodies about (falling,
 spinning, stretched, pulled by springs), lets the network step them, and
-rewards steps that lower $G$. The bundled weights were trained this way, and
+rewards steps that lower $G$. The bundled weights were trained this way;
+`train_neural_soft_optimizer` trains a network from random weights in about
+1.5 hours on a GPU, and
 `soft_baymax_neural --train-steps N` continues that training on the Baymax
 before the window opens. PyTorch differentiates the network while it trains,
 as a module built from the same declaration that the solver runs; running
@@ -163,6 +165,8 @@ button cuts, right-drag lifts, middle-click releases.
 ./run.sh soft_baymax_neural --cutter_mode none        # no cutting tools
 ./run.sh soft_baymax_neural --train-steps 2000 --save-weights trained.npz
 ./run.sh soft_baymax_neural --weights trained.npz
+./run.sh train_neural_soft_optimizer       # train from scratch: PyTorch, about 1.5 hours
+./run.sh soft_baymax_neural --weights trained_weights.npz
 ```
 
 ## Read more

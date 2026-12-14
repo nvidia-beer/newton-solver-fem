@@ -128,10 +128,11 @@ else
     fi
     selection=$(python3 "$examples_main" "${selection_args[@]}")
     [[ -n $selection ]] || exit 0
-    # One line each: the example, its mode and the arguments of the answers to the questions of the menu.
+    # One line each: the example, its mode, its extras, which the image holds if it was built with them, and the
+    # arguments of the answers to the questions of the menu.
     mapfile -t selection <<< "$selection"
     example=${selection[0]} mode=${selection[1]}
-    set -- "${selection[@]:2}" "$@"
+    set -- "${selection[@]:3}" "$@"
     command=(python -m "$package.examples" "$example" --device "$device")
     if [[ $mode == headless ]]; then
         headless=1

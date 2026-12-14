@@ -39,14 +39,14 @@ def examples_section(root, package, examples, require_videos):
     """The clips come first in the README: one cell per discovered example."""
     text = [
         "## Examples\n",
-        "One demonstration clip per example. Click a preview to open its MP4. "
+        "One demonstration clip per example that opens a viewer. Click a preview to open its MP4. "
         "Videos show physical simulations rendered offline; "
         "playback rate is not a performance measurement.\n",
     ]
     if (root / "docs" / "usage.md").is_file():
         text.append("See the [example guide](docs/usage.md) for controls, prerequisites and detailed setup.\n")
     cells = []
-    for example, (description, _, module) in examples.items():
+    for example, (description, headless, module) in examples.items():
         media = root / "docs" / "media"
         clip = media / f"{example}.mp4"
         preview = next(
@@ -61,6 +61,8 @@ def examples_section(root, package, examples, require_videos):
                 caption = json.loads(sidecar.read_text()).get("caption", "")
                 if caption:
                     cell += html.escape(caption) + "<br>"
+        elif headless:
+            cell += "Runs in the terminal and has no clip.<br>"
         elif require_videos:
             raise ValueError(f"Missing video or preview for {example}")
         else:
@@ -161,7 +163,7 @@ def make_readme(root=ROOT, *, require_videos=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="Fail if README differs from generated content.")
-    parser.add_argument("--require-videos", action="store_true", help="Fail if any discovered example lacks a clip.")
+    parser.add_argument("--require-videos", action="store_true", help="Fail if an example with a viewer lacks a clip.")
     args = parser.parse_args()
     try:
         result = make_readme(require_videos=args.require_videos)
