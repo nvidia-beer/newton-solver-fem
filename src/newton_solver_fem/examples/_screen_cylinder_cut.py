@@ -8,15 +8,15 @@ from collections.abc import Callable
 
 import numpy as np
 
-from ._screen_pick import intersect_drag_plane, screen_ray
+from ._screen_pick import ScreenTool, intersect_drag_plane, screen_ray
 
 
-class ScreenCylinderCutTool:
+class ScreenCylinderCutTool(ScreenTool):
     """Preview a blue circle and submit a fixed camera ray on each left click.
 
     ``begin(origin, direction)`` returns the first visible surface point [m], or
-    ``None``. The hit depth sets the cylinder's world radius from an eight-pixel
-    framebuffer diameter. The caller consumes ``(origin, direction, radius)``
+    ``None``. The hit depth sets the cylinder's world radius from a diameter of
+    ``diameter_pixels`` framebuffer pixels. The caller consumes ``(origin, direction, radius)``
     and removes material through the object's full depth along that ray.
 
     A press submits one request; dragging or holding never repeats it. Release
@@ -30,9 +30,9 @@ class ScreenCylinderCutTool:
         model,
         *,
         begin: Callable[[np.ndarray, np.ndarray], np.ndarray | None],
-        can_start: Callable[[], bool] | None = None,
-        enabled: bool = False,
-        diameter_pixels: float = 8.0,
+        can_start: Callable[[], bool],
+        enabled: bool,
+        diameter_pixels: float,
     ):
         self.viewer, self.model = viewer, model
         self.window = getattr(getattr(viewer, "renderer", None), "window", None)
@@ -76,13 +76,6 @@ class ScreenCylinderCutTool:
     def active(self):
         return self._pressed and self.center is not None
 
-    @property
-    def pending(self):
-        return bool(self._pending)
-
-    def _owns_scene(self):
-        return getattr(self.viewer, "model", None) is self.model
-
     def _clear_marker(self):
         self.center = self.origin = self.direction = self._pixel = None
         self.radius = 0.0
@@ -98,19 +91,6 @@ class ScreenCylinderCutTool:
             self.cancel()
             return None
         return self._pending.popleft() if self._pending else None
-
-    def _gui_capturing(self):
-        gui = getattr(self.viewer, "gui", None)
-        return gui is not None and gui.is_mouse_capturing()
-
-    def _pointer(self, x, y):
-        gui = getattr(self.viewer, "gui", None)
-        io = getattr(getattr(gui, "ui", None), "io", None)
-        if io is not None:
-            width, height = self.window.get_size()
-            fb_width, fb_height = self.window.get_framebuffer_size()
-            if width > 0 and height > 0:
-                io.add_mouse_pos_event(x * fb_width / width, (height - y) * fb_height / height)
 
     def _pick(self, x, y):
         self._clear_marker()
@@ -154,7 +134,7 @@ class ScreenCylinderCutTool:
             return None
         if not self.enabled or self._pressed:
             return None
-        if self._gui_capturing() or (self._can_start is not None and not self._can_start()):
+        if self._gui_capturing() or not self._can_start():
             self._clear_marker()
             return None
         self._pick(x, y)
@@ -170,7 +150,7 @@ class ScreenCylinderCutTool:
             return self._handled
         self._pressed = True
         self._pointer(x, y)
-        if self._can_start is not None and not self._can_start():
+        if not self._can_start():
             self._clear_marker()
             return self._handled
         self._pick(x, y)
@@ -206,18 +186,12 @@ class ScreenCylinderCutTool:
             self.cancel()
             return None
         if self.enabled and symbol == self._escape:
-            other_gesture = self._can_start is not None and not self._can_start()
+            other_gesture = not self._can_start()
             self.cancel()
             # Let a lower attachment handler cancel its active grab. The line
             # helper below it still reserves Escape when every tool is idle.
             return None if other_gesture else self._handled
         return None
-
-    def on_deactivate(self):
-        self.cancel()
-
-    def on_resize(self, width, height):
-        self.cancel()
 
     def draw_overlay(self, imgui):
         if not self._owns_scene():

@@ -45,15 +45,20 @@ def show(examples, *, file):
         print(f"{index:2}) {name:<{width}}  {description}", file=file)
 
 
+def ask(prompt):
+    """Print ``prompt`` and return the line typed after it, stripped; ``q`` or the end of the input quits."""
+    print(prompt, end="", file=sys.stderr, flush=True)
+    line = sys.stdin.readline()
+    if not line or line.strip().lower() == "q":
+        raise SystemExit(0)
+    return line.strip()
+
+
 def choose(examples):
     show(examples, file=sys.stderr)
     names = list(examples)
     while True:
-        print(f"Select example (1-{len(names)}, name, Enter for 1, q to quit): ", end="", file=sys.stderr, flush=True)
-        line = sys.stdin.readline()
-        if not line or line.strip().lower() == "q":
-            raise SystemExit(0)
-        choice = line.strip() or "1"
+        choice = ask(f"Select example (1-{len(names)}, name, Enter for 1, q to quit): ") or "1"
         if choice in examples:
             return choice
         if choice.isdigit() and 1 <= int(choice) <= len(names):
@@ -65,7 +70,8 @@ def menu_arguments(module):
     """Ask the yes/no questions an example lists in ``MENU_QUESTIONS`` and return the arguments of the answers.
 
     ``MENU_QUESTIONS`` is a literal tuple of ``(question, arguments if yes, arguments if no)``. Enter takes the
-    answer without arguments, which is the example's default.
+    answer without arguments, which is the example's default. A question is asked again until the answer begins
+    with y or n.
     """
     path = Path(__file__).parent.joinpath(*module.split(".")).with_suffix(".py")
     questions = ()
@@ -77,8 +83,9 @@ def menu_arguments(module):
     arguments = []
     for question, if_yes, if_no in questions:
         default = "n" if if_yes else "y"
-        print(f"{question} ({'Y/n' if default == 'y' else 'y/N'}): ", end="", file=sys.stderr, flush=True)
-        answer = sys.stdin.readline().strip().lower()[:1] or default
+        answer = ""
+        while answer not in ("y", "n"):
+            answer = (ask(f"{question} ({'Y/n' if default == 'y' else 'y/N'}): ").lower() or default)[:1]
         arguments += if_yes if answer == "y" else if_no
     return arguments
 
@@ -112,12 +119,13 @@ def main(argv=None):
     if name not in examples:
         parser.error(f"Unknown example {name!r}. Choose: {', '.join(examples)}")
     _, headless, module = examples[name]
+    asked = menu_arguments(module) if chosen_in_menu else []
     if args.select:
-        # Docker uses this before opening a container or requiring a display.
-        print(name, "headless" if headless else "viewer")
+        # Docker uses this before opening a container or requiring a display: one line each for the name, the
+        # mode and every argument of the answers.
+        print(name, "headless" if headless else "viewer", *asked, sep="\n")
         return
     package = __package__ or Path(__file__).parent.parent.name + ".examples"
-    asked = menu_arguments(module) if chosen_in_menu else []
     module = f"{package}.{module}"
     sys.argv = [module, *asked, *args.arguments]
     runpy.run_module(module, run_name="__main__")

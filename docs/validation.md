@@ -211,11 +211,24 @@ again:
   resting body and the behaviour after cuts as with the bundled weights, and
   longer training was not measured.
 - The two examples and their shared module `_soft_baymax.py` replaced
-  `neural_soft_optimizer` and `linear_fem_baymax_cut` without an independent
-  review; their runs were not compared bit for bit with the examples they
-  replace.
-- The questions about self-collision and cutting tools are asked by
-  `./run.sh` only; the menu of `./docker/run.sh` does not ask them.
+  `neural_soft_optimizer` and `linear_fem_baymax_cut`. Compared at commit
+  `5a1466a`, their runs had the bits of `linear_fem_baymax_cut` wherever a
+  run repeats its own: on the CPU in 15 runs of 12 frames (no event, a hold,
+  two scripted incisions under each tool of `--cutter_mode`) and on `cuda:0`
+  for `soft_baymax_neural` without cut or hold over 300 frames.
+  After a cut or a hold on `cuda:0`, and with SolverFEM there, they differed
+  from the replaced example as two runs of one example do.
+  `neural_soft_optimizer` was another scene (self-contact by default, smaller
+  holds that let go, one scene for both solvers); its runs were not compared
+  bit for bit.
+- Without `--self-collision` a hold on a thin part of the falling body leaves
+  tetrahedra there nearly flat, and they stay so: after a hold on a foot or
+  on an arm (the pointer stays where it grabbed for 300 frames, then the hold
+  is cleared) the smallest det F was below 1e-4 during the next 3 s, and the
+  body was then 0.42 to 0.45 m high in place of 0.31 m and moved at 0.18 to
+  0.41 m/s (6 of 6 runs on `cuda:0`); `--test` passes on that body. With
+  `--self-collision` the body came to rest whole, 0.30 to 0.31 m high
+  ([test_example_soft_baymax.py](../tests/test_example_soft_baymax.py)).
 
 ## Historical measurements
 

@@ -60,7 +60,7 @@ class CylinderExtent:
     these conservative endpoints does not add material to the cut.
     """
 
-    def __init__(self, device=None):
+    def __init__(self, device):
         self.device = wp.get_device(device)
         self.block_dim = 256 if self.device.is_cuda else 1
         self._result = wp.empty(4, dtype=wp.float64, device=self.device)

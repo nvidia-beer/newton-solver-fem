@@ -29,6 +29,7 @@ from newton_solver_fem import load_weights, tetrahedral_block
 from newton_solver_fem.examples import _soft_baymax
 from newton_solver_fem.examples import example_soft_baymax_cg as cg
 from newton_solver_fem.examples import example_soft_baymax_neural as neural
+from newton_solver_fem.examples._screen_sphere_cut import project_sphere_marker
 
 DEVICE = os.environ.get("NEWTON_TEST_DEVICE", "cpu")
 ON_CUDA = wp.get_device(DEVICE).is_cuda
@@ -82,6 +83,8 @@ class Window:
 class Camera:
     """An orthographic camera 2 m in front of the body, with the ray and matrix conventions of the viewer's."""
 
+    near, far = 0.01, 100.0
+
     def get_world_ray(self, x, y):
         return np.array((1.0e-3 * x - 0.5, -2.0, 1.0e-3 * y)), np.array((0.0, 1.0, 0.0))
 
@@ -89,10 +92,11 @@ class Camera:
         return (0.0, 1.0, 0.0)
 
     def get_view_matrix(self):
-        return np.eye(4).flatten(order="F")
+        # The world point (x, y, z) is (x, z, -(y + 2)) for the camera, which looks along its own -z.
+        return np.array(((1.0, 0, 0, 0), (0, 0, 1.0, 0), (0, -1.0, 0, -2.0), (0, 0, 0, 1.0))).flatten(order="F")
 
     def get_projection_matrix(self):
-        return np.array(((2.0, 0, 0, 0), (0, 0, 2.0, -1.0), (0, 0, 0, 0), (0, 0, 0, 1.0))).flatten(order="F")
+        return np.array(((2.0, 0, 0, 0), (0, 2.0, 0, -1.0), (0, 0, 0, 0), (0, 0, 0, 1.0))).flatten(order="F")
 
 
 class Viewer(ViewerNull):
@@ -167,6 +171,16 @@ def state_bits(example):
     return [array.numpy().view(np.uint32) for array in (example.state_0.particle_q, example.state_0.particle_qd)]
 
 
+def lowest_while_landing(example, frames):
+    """Step ``frames`` frames with the final check after each; return the lowest height [m] a vertex reached."""
+    lowest = math.inf
+    for _ in range(frames):
+        example.step()
+        example.test_final()
+        lowest = min(lowest, float(body(example)[0][:, 2].min()))
+    return lowest
+
+
 class TestSoftBaymaxDrop(unittest.TestCase):
     def check_free_fall(self, module, *arguments, tolerance, sideways):
         """Drop the body for ``FALL_FRAMES``: its centre of mass falls as backward Euler with mass damping does."""
@@ -195,6 +209,29 @@ class TestSoftBaymaxDrop(unittest.TestCase):
         self.check_free_fall(cg, tolerance=5.0e-5, sideways=5.0e-6)
         self.check_free_fall(cg, "--substeps", "3", tolerance=5.0e-5, sideways=5.0e-6)
 
+    def test_the_options_of_the_scene_reach_the_model_of_either_example(self):
+        options = ("--young_modulus", "5000", "--density", "400", "--gravity", "1.62", "--drop_height", "0.5")
+        for module in (neural, cg):
+            with self.subTest(module.Example.SOLVER), soft_baymax(module, "--cutter_mode", "none", *options) as example:
+                q, _, mass = body(example)
+                # Twice the 7.5152 kg of the default density, 0.5 m above the floor.
+                self.assertAlmostEqual(float(mass.sum()), 15.0304, delta=1.0e-3)
+                self.assertAlmostEqual(float(q[:, 2].min()), 0.5, delta=1.0e-6)
+                # mu = E / (2 (1 + nu)) and lambda = E nu / ((1 + nu) (1 - 2 nu)) [Pa] with nu = 0.3.
+                materials = example.model.tet_materials.numpy()[: example.fragment_count]
+                np.testing.assert_allclose(materials[:, 0], 5000.0 / 2.6, rtol=1e-6)
+                np.testing.assert_allclose(materials[:, 1], 1500.0 / 0.52, rtol=1e-6)
+                np.testing.assert_allclose(example.model.gravity.numpy().ravel(), (0.0, 0.0, -1.62), rtol=1e-6)
+                # A hold of the learned optimizer pulls with at most the weight of the body plus its mass times
+                # 9.81 m/s^2 [N]; a hold of SolverFEM has no limit.
+                limit = 15.0304 * (1.62 + 9.81) if module is neural else math.inf
+                self.assertAlmostEqual(example.holds.maximum_force, limit, delta=0.02)
+        # A softer floor lets the landing body of SolverFEM sink deeper. Measured: 0.129 m at 1e5 N/m^3, and
+        # 0.074 m at the default.
+        with soft_baymax(cg, "--cutter_mode", "none", "--ground_stiffness", "1e5") as example:
+            lowest = lowest_while_landing(example, 30)
+            self.assertTrue(-0.14 < lowest < -0.115, lowest)
+
     def check_rest(self, module, floor):
         """Run to rest: the body lies still for the last second, on the floor, where it fell and whole."""
         with soft_baymax(module) as example:
@@ -222,6 +259,38 @@ class TestSoftBaymaxDrop(unittest.TestCase):
     def test_solverfem_lands_and_comes_to_rest_where_it_fell(self):
         # Measured: at its default budget SolverFEM lets the body sink 32.3 mm into the penalty floor.
         self.check_rest(cg, floor=(-0.04, 0.0))
+
+
+class TestSoftBaymaxFinalCheck(unittest.TestCase):
+    def test_the_final_check_refuses_a_body_under_the_floor_and_a_body_that_left_the_scene(self):
+        for module in (neural, cg):
+            with self.subTest(module.Example.SOLVER), soft_baymax(module, "--cutter_mode", "none") as example:
+                example.test_final()
+                q = example.state_0.particle_q
+                start = q.numpy().copy()
+                # The body starts 0.2 m above the floor: moved down by 0.49 m it is 0.29 m under it, which the
+                # check accepts, and moved down by 0.51 m it is 0.31 m under it.
+                q.assign(start - np.float32((0.0, 0.0, 0.49)))
+                example.test_final()
+                q.assign(start - np.float32((0.0, 0.0, 0.51)))
+                with self.assertRaisesRegex(AssertionError, "under the floor"):
+                    example.test_final()
+                # One vertex of the surface out of the scene is enough: the top of the head, moved sideways.
+                moved = start.copy()
+                moved[np.argmax(start[:, 2])] += (_soft_baymax.SCENE_RADIUS, 0.0, 0.0)
+                q.assign(moved)
+                with self.assertRaisesRegex(AssertionError, "left the scene"):
+                    example.test_final()
+            # A floor without stiffness carries nothing, and a body under it is where it has to be.
+            with soft_baymax(module, "--cutter_mode", "none", "--ground_stiffness", "0") as example:
+                q = example.state_0.particle_q
+                q.assign(q.numpy() - np.float32((0.0, 0.0, 0.51)))
+                example.test_final()
+
+    def test_solverfem_lands_within_the_floor_depth_of_the_final_check_at_one_substep(self):
+        # One substep is the smallest budget. Measured: the surface sinks 0.249 m into the penalty floor.
+        with soft_baymax(cg, "--cutter_mode", "none", "--substeps", "1") as example:
+            self.assertLess(lowest_while_landing(example, 45), -0.2)
 
 
 class TestSoftBaymaxMouse(unittest.TestCase):
@@ -274,6 +343,12 @@ class TestSoftBaymaxMouse(unittest.TestCase):
                 self.assertEqual((holds.count, len(tool.pins)), (0, 0))
                 self.assertFalse(holds.enabled.numpy().any())
 
+                # A button that goes up outside the window, on any of its four sides, cancels the grab.
+                for outside in ((belly[0], 1010.0), (belly[0], -10.0), (1010.0, belly[1]), (-10.0, belly[1])):
+                    self.assertTrue(window.dispatch("on_mouse_press", *belly, RIGHT, 0))
+                    self.assertTrue(window.dispatch("on_mouse_release", *outside, RIGHT, 0))
+                    self.assertEqual((tool.active, holds.count, len(tool.pins)), (False, 0, 0))
+
                 # Sixteen holds can be placed; a seventeenth press grabs nothing.
                 for count in range(1, 17):
                     self.assertTrue(window.dispatch("on_mouse_press", *belly, RIGHT, 0))
@@ -292,7 +367,7 @@ class TestSoftBaymaxMouse(unittest.TestCase):
                 self.assertIs(example.solver, stepper)
                 self.assertFalse(example.state_0.particle_qd.numpy().any())
 
-    def check_lift(self, module, tolerance):
+    def check_lift(self, module, tolerance, floor):
         """Lift the body 0.15 m by the belly, let it hang, release it: it hangs from the hold and then lands."""
         with soft_baymax(module, window=True) as example:
             window, tool, holds = example.viewer.renderer.window, example.screen_pick, example.holds
@@ -301,7 +376,12 @@ class TestSoftBaymaxMouse(unittest.TestCase):
             self.assertTrue(window.dispatch("on_mouse_press", *belly, RIGHT, 0))
             target = tool.target + (0.0, 0.0, 0.15)
             self.assertTrue(window.dispatch("on_mouse_drag", *lifted, 0.0, 150.0, RIGHT, 0))
-            for _ in range(HANG_FRAMES):
+            # The target does not jump to the request: a frame takes it up by 1/60 s at the speed limit of the
+            # holds, 16.7 mm, which the force limit of the learned optimizer does not shorten in the first frame.
+            example.step()
+            risen = float(holds.driven.numpy()[0][2]) - (target[2] - 0.15)
+            self.assertAlmostEqual(risen, holds.maximum_speed / 60.0, delta=1.0e-5)
+            for _ in range(HANG_FRAMES - 1):
                 example.step()
             # The target has arrived at the request, and the grip hangs m g / k = 7.4 mm below it.
             np.testing.assert_allclose(holds.driven.numpy()[0], target, atol=1.0e-6)
@@ -324,18 +404,19 @@ class TestSoftBaymaxMouse(unittest.TestCase):
                 example.step()
             q, qd, _ = body(example)
             self.assertLess(float(np.linalg.norm(qd, axis=1).max()), REST_SPEED)
+            self.assertTrue(floor[0] < float(q[:, 2].min()) < floor[1])
             self.assertLess(float(q[:, 2].max()) - float(q[:, 2].min()), LYING_HEIGHT[1])
             example.test_final()
 
     @unittest.skipUnless(ON_CUDA, "300 frames of the learned optimizer.")
     def test_the_mouse_lifts_the_body_of_the_learned_optimizer(self):
         # Measured: the hanging body still swings, and its grip is within 1.2 mm of its place at rest.
-        self.check_lift(neural, tolerance=2.5e-3)
+        self.check_lift(neural, tolerance=2.5e-3, floor=(-0.002, 0.002))
 
     @unittest.skipUnless(ON_CUDA, "300 frames of the Baymax.")
     def test_the_mouse_lifts_the_body_of_solverfem(self):
         # Measured: the grip is within 0.03 mm of its place at rest.
-        self.check_lift(cg, tolerance=2.0e-4)
+        self.check_lift(cg, tolerance=2.0e-4, floor=(-0.04, 0.0))
 
     def test_a_hold_catches_the_falling_body_of_the_learned_optimizer_on_any_device(self):
         with soft_baymax(neural, window=True) as example:
@@ -358,6 +439,31 @@ class TestSoftBaymaxMouse(unittest.TestCase):
             self.assertTrue(window.dispatch("on_key_press", ESCAPE, 0))
             example.step()
             self.assertEqual((holds.count, int(example.solver.balance_gate.numpy()[0])), (0, 1))
+
+    @unittest.skipUnless(ON_CUDA, "390 frames of the Baymax.")
+    def test_solverfem_survives_a_hold_asked_under_the_floor(self):
+        # The holds of SolverFEM have no force limit. Measured: the request presses the surface 0.20 to 0.24 m
+        # into the penalty floor, fragments down to the smallest volume that the guard allows (det F 0.005),
+        # and the released body jumps. Not asserted: in one run of four the released body keeps such fragments
+        # and lies 0.280 m high in place of 0.318 m, still moving at 0.09 m/s; and without the stretch clamp of
+        # the solver the press and the release give the same figures.
+        with soft_baymax(cg) as example:
+            for _ in range(90):
+                example.step()
+            q = body(example)[0]
+            hit = example._begin_pick(q[np.argmax(q[:, 2])] + (0.0, 0.0, 1.0), np.array((0.0, 0.0, -1.0)))
+            example._move_pick(np.array((hit[0], hit[1], -1.0)))
+            for _ in range(120):
+                example.step()
+            # Pressed more than 0.15 m under the floor, the body passes the final check: no fragment is inverted.
+            self.assertLess(float(body(example)[0][:, 2].min()), -0.15)
+            example.test_final()
+            example._cancel_pick()
+            for _ in range(180):
+                example.step()
+            # Let go, the body is back on the floor, where a lying body sinks 32 mm into it.
+            self.assertGreater(float(body(example)[0][:, 2].min()), -0.06)
+            example.test_final()
 
     def test_without_a_hold_the_learned_optimizer_keeps_the_bits_of_a_solver_without_the_hold_term(self):
         solver_class = neural.SolverNeuralSoftOptimizer
@@ -384,6 +490,30 @@ class TestSoftBaymaxMouse(unittest.TestCase):
                     for ours, theirs in zip(state_bits(example), (state.particle_q, state.particle_qd), strict=True):
                         np.testing.assert_array_equal(ours, theirs.numpy().view(np.uint32), f"frame {frame}")
                 self.assertEqual(example.solver.residual(), reference.residual())
+
+    @unittest.skipUnless(ON_CUDA, "480 frames of the learned optimizer.")
+    def test_with_self_contact_a_hold_on_a_foot_of_the_falling_body_leaves_it_whole_and_at_rest(self):
+        # The pointer stays where it grabbed a foot of the falling body, and Esc lets go after five seconds.
+        # Measured: the body then comes to rest 0.304 m high. Without --self-collision tetrahedra at the hold
+        # stay nearly flat and the body keeps moving, 0.45 m high (docs/validation.md).
+        with soft_baymax(neural, "--self-collision", window=True) as example:
+            window = example.viewer.renderer.window
+            q = body(example)[0]
+            feet = q[q[:, 2] < q[:, 2].min() + 0.05]
+            foot = feet[feet[:, 0] > 0.0].mean(axis=0)
+            self.assertTrue(window.dispatch("on_mouse_press", *pixel(foot), RIGHT, 0))
+            self.assertEqual(example.holds.count, 1)
+            for _ in range(300):
+                example.step()
+            self.assertTrue(window.dispatch("on_key_press", ESCAPE, 0))
+            fastest = []
+            for _ in range(180):
+                example.step()
+                fastest.append(float(np.linalg.norm(body(example)[1], axis=1).max()))
+            self.assertLess(max(fastest[-60:]), REST_SPEED)
+            q = body(example)[0]
+            self.assertTrue(LYING_HEIGHT[0] < float(np.ptp(q[:, 2])) < LYING_HEIGHT[1], float(np.ptp(q[:, 2])))
+            example.test_final()
 
     def test_the_grip_that_the_force_limit_reads_is_the_area_weighted_grip_of_a_patch_on_the_body(self):
         with soft_baymax(neural, window=True) as example:
@@ -415,6 +545,59 @@ class TestSoftBaymaxMouse(unittest.TestCase):
             reach = holds.maximum_force / holds.stiffness
             np.testing.assert_allclose(holds.driven.numpy()[0], grip + reach * direction, atol=2.0e-6)
 
+    def test_the_tools_leave_the_panel_its_clicks_drop_a_gesture_with_the_window_and_keep_their_sizes(self):
+        with soft_baymax(cg, window=True) as example:
+            window, viewer, holds = example.viewer.renderer.window, example.viewer, example.holds
+            belly = pixel(centre_of_mass(example))
+            # The weights that a pick returns place its point on its triangle.
+            triangle, weights, point = example._pick(*viewer.camera.get_world_ray(*belly))
+            corners = example.skin.points.numpy()[3 * triangle : 3 * triangle + 3]
+            np.testing.assert_allclose(weights @ corners, point, atol=1.0e-5)
+
+            # While the panel has the pointer, no press reaches a tool.
+            viewer.gui = types.SimpleNamespace(is_mouse_capturing=lambda: True)
+            for button in (LEFT, RIGHT):
+                self.assertIsNone(window.dispatch("on_mouse_press", *belly, button, 0))
+            self.assertEqual((holds.count, example.screen_cylinder.consume()), (0, None))
+            del viewer.gui
+
+            # A resize of the window and the loss of its focus end a grab and a line that is being drawn.
+            example.set_cutter_mode("line")
+            for event in (("on_resize", 800, 600), ("on_deactivate",)):
+                self.assertTrue(window.dispatch("on_mouse_press", *belly, RIGHT, 0))
+                self.assertEqual(holds.count, 1)
+                window.dispatch(*event)
+                self.assertEqual((example.screen_pick.active, holds.count), (False, 0))
+                self.assertTrue(window.dispatch("on_mouse_press", *belly, LEFT, 0))
+                self.assertIsNotNone(example.screen_cut.start)
+                window.dispatch(*event)
+                self.assertIsNone(example.screen_cut.start)
+
+            # A drag shorter than six pixels is a click and cuts nothing; six pixels are a stroke.
+            for length, stroke in ((5.99, False), (6.0, True)):
+                self.assertTrue(window.dispatch("on_mouse_press", 500.0, 500.0, LEFT, 0))
+                self.assertTrue(window.dispatch("on_mouse_release", 500.0 + length, 500.0, LEFT, 0))
+                self.assertEqual(example.screen_cut.pending, stroke)
+
+            # The sphere starts eight pixels wide on the screen.
+            example.set_cutter_mode("sphere")
+            self.assertTrue(window.dispatch("on_mouse_press", *belly, LEFT, 0))
+            sphere = example.screen_sphere
+            _, radius = project_sphere_marker(viewer.camera, sphere.center, sphere.radius, window.get_size())
+            self.assertAlmostEqual(2.0 * radius, 8.0, places=3)
+            sphere.cancel()
+
+            # The debug view draws a line for every anchor of a live hold: at the press from the anchor to itself.
+            self.assertTrue(window.dispatch("on_mouse_press", *belly, RIGHT, 0))
+            example.connection_debug.connections.enabled = True
+            with mock.patch.object(viewer, "log_lines") as lines:
+                example.render()
+            starts, ends = next(call.args[1:3] for call in lines.call_args_list if call.args[0] == "cut_debug/holds")
+            anchors = holds.enabled.numpy() != 0
+            self.assertGreater(int(anchors.sum()), 16)
+            np.testing.assert_allclose(starts.numpy()[anchors], ends.numpy()[anchors], atol=1.0e-5)
+            self.assertLess(float(np.abs(starts.numpy()[anchors] - point).max()), 0.1)
+
 
 class TestSoftBaymaxWithoutTools(unittest.TestCase):
     def test_with_a_tool_the_left_button_cuts_and_without_tools_it_stays_with_the_camera(self):
@@ -439,7 +622,7 @@ class TestSoftBaymaxWithoutTools(unittest.TestCase):
                     self.assertEqual(panel.combos, ["Cutter"])
                     # A left click on the belly is consumed and asks the cylinder for a hole.
                     self.assertTrue(window.dispatch("on_mouse_press", *pixel(centre_of_mass(example)), LEFT, 0))
-                    self.assertTrue(example.screen_cylinder.pending)
+                    self.assertIsNotNone(example.screen_cylinder.consume())
                 with soft_baymax(module, "--cutter_mode", "none", window=True) as example:
                     window, viewer, tool = example.viewer.renderer.window, example.viewer, example.screen_pick
                     # The pick tool alone takes input and draws.
@@ -455,7 +638,7 @@ class TestSoftBaymaxWithoutTools(unittest.TestCase):
                     belly = pixel(centre_of_mass(example))
                     self.assertIsNone(window.dispatch("on_mouse_press", *belly, LEFT, 0))
                     self.assertIsNone(window.dispatch("on_key_press", ESCAPE, 0))
-                    self.assertFalse(example.screen_cylinder.pending)
+                    self.assertIsNone(example.screen_cylinder.consume())
                     self.assertTrue(window.dispatch("on_mouse_press", *belly, RIGHT, 0))
                     self.assertEqual(example.holds.count, 1)
                     # A cut that is asked for all the same finds no reserve and leaves the body as it is.
@@ -470,6 +653,12 @@ class TestSoftBaymaxWithoutTools(unittest.TestCase):
                 none.step()
                 for ours, theirs in zip(state_bits(none), state_bits(tools), strict=True):
                     np.testing.assert_array_equal(ours, theirs, f"frame {frame}")
+
+    def test_the_parser_of_each_example_takes_the_arguments_of_its_menu_questions(self):
+        for module in (neural, cg):
+            for question, if_yes, if_no in module.MENU_QUESTIONS:
+                with self.subTest(module.Example.SOLVER, question=question):
+                    module.Example.create_parser().parse_args([*if_yes, *if_no])
 
 
 def small_block():

@@ -251,15 +251,24 @@ class TestNeuralCutPipeline(unittest.TestCase):
             (("--node_copies", "0"), "must be positive"),
             (("--young_modulus", "nan"), "must be finite"),
             (("--gravity", "inf"), "must be finite"),
+            (("--linear_damping", "nan"), "must be finite"),
+            (("--ground_stiffness", "inf"), "must be finite"),
             (("--young_modulus", "0"), "must be positive"),
             (("--density", "0"), "must be positive"),
             (("--drop_height", "-0.1"), "nonnegative"),
             (("--gravity", "-9.81"), "nonnegative"),
+            (("--linear_damping", "-0.5"), "nonnegative"),
+            (("--ground_stiffness", "-1"), "nonnegative"),
         )
         for module in (neural, cg):
             for arguments, message in refused:
                 with self.subTest(solver=module.Example.SOLVER, arguments=arguments):
-                    with self.assertRaisesRegex(ValueError, message), _cube_example(*arguments, module=module):
+                    # The example refuses them itself, before it builds a model.
+                    with (
+                        patch.object(_soft_baymax, "CutModel", side_effect=AssertionError("A model was built")),
+                        self.assertRaisesRegex(ValueError, message),
+                        _cube_example(*arguments, module=module),
+                    ):
                         pass
         own = {
             neural: (("--weights", "file.npz"), ("--train-steps", "2"), ("--save-weights", "file.npz")),

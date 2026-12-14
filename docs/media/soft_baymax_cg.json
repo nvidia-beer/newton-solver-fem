@@ -1,7 +1,7 @@
 {
   "example": "soft_baymax_cg",
   "module": "newton_solver_fem.examples.example_soft_baymax_cg",
-  "caption": "Six finite slices of the Baymax that SolverFEM steps with four substeps of up to 30 CG iterations per frame produce ten disconnected material pieces; the clip then hides the skin and switches to an elevated, colored connectivity debug view.",
+  "caption": "Six finite slices of the Baymax that SolverFEM steps with four substeps of up to 30 CG iterations per frame produce eleven disconnected material pieces; the clip then hides the skin and switches to an elevated, colored connectivity debug view.",
   "arguments": [
     "--test"
   ],

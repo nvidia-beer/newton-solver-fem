@@ -3,6 +3,7 @@
 import json
 import os
 import platform
+import pty
 import shutil
 import subprocess
 import tempfile
@@ -52,11 +53,12 @@ class TestDocker(unittest.TestCase):
             "import json, sys\nprint(json.dumps({'profile_args': sys.argv[1:]}))\n"
         )
 
-    def invoke(self, script, *arguments, check=True):
+    def invoke(self, script, *arguments, check=True, stdin=None):
         return subprocess.run(
             ["bash", str(self.checkout / "docker" / script), *arguments],
             env=self.environment,
             cwd=self.directory,
+            stdin=stdin,
             capture_output=True,
             text=True,
             check=check,
@@ -127,6 +129,43 @@ class TestDocker(unittest.TestCase):
                 self.assertIn("--gpus", argv)
                 self.assertIn("NVIDIA_DRIVER_CAPABILITIES=compute,utility", argv)
                 self.assertNotIn("--hostname", argv)
+
+    def test_menu_asks_the_questions_of_the_example_and_the_container_gets_the_answers(self):
+        for name, headless, if_yes in (("terminal", True, ["--extra"]), ("visual", False, ["--viewer", "null"])):
+            (self.examples / f"example_{name}.py").write_text(
+                f'"""Discovered {name} example."""\nHEADLESS = {headless}\n'
+                f'MENU_QUESTIONS = (("With extra", {if_yes}, []), ("With tools", [], ["--tools", "two words"]))\n'
+                'if __name__ == "__main__":\n    pass\n'
+            )
+        started = ["--device", "cpu"]
+        for typed, command in (
+            ("terminal\ny\nn\n", ["terminal", *started, "--extra", "--tools", "two words"]),
+            # Enter takes the answer without arguments, and an answer that is neither yes nor no is asked again.
+            ("terminal\n\nmaybe\nn\n", ["terminal", *started, "--tools", "two words"]),
+            # The answers decide on the window too: this one starts the example with a viewer without a display.
+            ("visual\ny\ny\n", ["visual", *started, "--viewer", "null", "--viewer", "null"]),
+            # q at a question starts nothing.
+            ("terminal\nq\n", None),
+        ):
+            with self.subTest(typed=typed):
+                # The menu needs a terminal: the keys wait in a pseudo-terminal that is the standard input of the
+                # script.
+                keyboard, terminal = pty.openpty()
+                self.addCleanup(os.close, keyboard)
+                self.addCleanup(os.close, terminal)
+                os.write(keyboard, typed.encode())
+                result = self.invoke("run.sh", "--cpu", stdin=terminal)
+                self.assertIn("With extra (y/N): ", result.stderr)
+                # Every typed line answered one prompt.
+                self.assertEqual(result.stderr.count("): "), typed.count("\n"))
+                if command is None:
+                    self.assertEqual(result.stdout, "")
+                else:
+                    self.assertEqual(json.loads(result.stdout)[-len(command) :], command)
+        # A named example is asked nothing.
+        named = self.invoke("run.sh", "--cpu", "terminal", stdin=subprocess.DEVNULL)
+        self.assertNotIn("With extra", named.stderr)
+        self.assertEqual(json.loads(named.stdout)[-3:], ["terminal", *started])
 
     def test_raw_command_preserves_arguments(self):
         argv = json.loads(

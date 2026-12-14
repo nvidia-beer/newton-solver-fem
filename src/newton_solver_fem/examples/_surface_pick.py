@@ -13,7 +13,6 @@ def _intersect(
     indices: wp.array[int],
     origin: wp.vec3,
     direction: wp.vec3,
-    offset: int,
     hits: wp.array[wp.vec3],
     nearest: wp.array[float],
 ):
@@ -34,7 +33,7 @@ def _intersect(
         if u >= 0.0 and v >= 0.0 and u + v <= 1.0 and t > 0.0:
             hit = wp.vec3(t, u, v)
             wp.atomic_min(nearest, 0, t)
-    hits[offset + face] = hit
+    hits[face] = hit
 
 
 @wp.kernel(enable_backward=False)
@@ -66,10 +65,10 @@ class SurfacePicker:
         self._winner = wp.empty(1, dtype=int, device=self.device)
         self._result = wp.zeros(4, dtype=float, device=self.device)
 
-    def pick(self, origin, direction, surfaces):
-        """Return (surface, triangle, triangle weights, world point), or None.
+    def pick(self, origin, direction, points, indices, count):
+        """Return (triangle, triangle weights, world point) of the nearest hit, or None.
 
-        ``surfaces`` contains ``(points, flat_indices, triangle_count)`` tuples.
+        The surface is the first ``count`` triangles of the flat ``indices`` into ``points``.
         Coordinates and ray origin are in meters. The direction is normalized
         here. Only four scalar hit values return to the CPU, once per press.
         """
@@ -80,32 +79,19 @@ class SurfacePicker:
         if length == 0.0:
             raise ValueError("Picking requires a nonzero ray direction")
         direction = direction / length
-        sizes = np.asarray([int(surface[2]) for surface in surfaces], dtype=np.int64)
-        if any(size < 0 or 3 * size > indices.size for (_, indices, _), size in zip(surfaces, sizes, strict=True)):
-            raise ValueError("Picking triangle counts must fit their index buffers")
-        count = int(sizes.sum())
-        if count == 0:
-            return None
         if self._hits.size != count:
             self._hits = wp.empty(count, dtype=wp.vec3, device=self.device)
         self._nearest.fill_(1.0e30)
         self._winner.fill_(count)
-        offset = 0
-        for (points, indices, _), size in zip(surfaces, sizes, strict=True):
-            if size:
-                wp.launch(
-                    _intersect,
-                    dim=int(size),
-                    inputs=[points, indices, wp.vec3(*origin), wp.vec3(*direction), offset, self._hits, self._nearest],
-                    device=self.device,
-                )
-            offset += int(size)
+        wp.launch(
+            _intersect,
+            dim=count,
+            inputs=[points, indices, wp.vec3(*origin), wp.vec3(*direction), self._hits, self._nearest],
+            device=self.device,
+        )
         wp.launch(_select, dim=count, inputs=[self._hits, self._nearest, self._winner], device=self.device)
         wp.launch(_read_hit, dim=1, inputs=[self._hits, self._winner, self._result], device=self.device)
         face, distance, u, v = self._result.numpy()
         if int(face) == count:
             return None
-        ends = sizes.cumsum()
-        surface = int(np.searchsorted(ends, int(face), side="right"))
-        local_face = int(face) - (0 if surface == 0 else int(ends[surface - 1]))
-        return surface, local_face, np.asarray((1.0 - u - v, u, v)), origin + float(distance) * direction
+        return int(face), np.asarray((1.0 - u - v, u, v)), origin + float(distance) * direction

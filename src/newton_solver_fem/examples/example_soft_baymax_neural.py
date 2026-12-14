@@ -29,7 +29,6 @@ Run: python -m newton_solver_fem.examples soft_baymax_neural
 from pathlib import Path
 from time import perf_counter
 
-import newton
 import newton.examples
 import numpy as np
 import warp as wp
@@ -63,20 +62,13 @@ WEIGHTS = Path(__file__).parent / "assets/neural_soft_optimizer.npz"
 # rate [m/s^2].
 HOLD_ACCELERATION = 9.81
 
-# The final check fails when a particle of the body is farther than this from the origin [m]: sixteen times
-# the height of the body at rest, 0.31 m, which starts above the origin.
-SCENE_RADIUS = 5.0
-
-# Self-contact with --self-collision. Pairs of the contact surface that lie closer than 0.5 mm at rest are not
-# tracked. A cut leaves such pairs micrometres apart, the truncation lets a tracked pair move by no more than
-# its gap per projection relative to the mean displacement of all nodes, and their nodes then stay behind
-# their piece and travel with that mean: without the exclusion a hold on a sliced Baymax threw the body out of
-# the scene or carried the piece without a hold along (docs/method.md, "Self-contact of a cut body"). The
-# radius stays below the depth of the points under a cut face, 0.75 mm, so the closed lips of a cut, 1.5 mm
-# apart there, stay tracked. The rows have twice the 192 and 288 places that the strokes of
-# tools/video_scenarios.py outgrew: in 6 of 8 runs the fullest rows held 68 to 187 vertex-triangle and 101 to
-# 272 edge-edge pairs, and in the other 2 the publication of the fifth stroke dropped up to 27 and 78 pairs
-# from full rows. The detector of a solver that is built anew at every cut is built with the fast constructor.
+# Self-contact with --self-collision; docs/method.md, "Self-contact of a cut body", gives the measurements.
+# Pairs of the contact surface that lie closer than 0.5 mm at rest are not tracked: a cut leaves such pairs
+# micrometres apart, and the truncation lets a tracked pair move by no more than its gap per projection, so
+# their nodes would stay behind their piece. The radius stays below the depth of the points under a cut face,
+# 0.75 mm, so the closed lips of a cut, 1.5 mm apart there, stay tracked. The rows hold twice the 192
+# vertex-triangle and 288 edge-edge places that the strokes of tools/video_scenarios.py outgrew. The detector
+# of a solver that is built anew at every cut is built with the fast constructor.
 SELF_CONTACT = SelfContact(rest_exclusion_radius=5.0e-4, vt_capacity=384, ee_capacity=576, bvh_constructor="lbvh")
 
 # Learning rate at the first step of --train-steps; it falls to 1e-7 along half a cosine. It is below the 1e-4 at
@@ -340,9 +332,7 @@ class Example(SoftBaymax):
         """Add the surface pairs that the solver dropped from full contact rows since the last reading.
 
         A solver counts from its construction on, and it is built at ``state_0``: the first reading of the
-        solver that a cut built holds what its one detection at the state of the cut body dropped. A solver
-        built at ``model.particle_q``, the rest positions of the pool, and then reset also counted the
-        detection there.
+        solver that a cut built holds what its one detection at the state of the cut body dropped.
         """
         vertex_triangle, edge_edge = self.solver.contact_overflow()
         self.dropped_pairs = (self.dropped_pairs[0] + vertex_triangle, self.dropped_pairs[1] + edge_edge)
@@ -378,11 +368,7 @@ class Example(SoftBaymax):
                 "from full rows: the surface is not guarded there."
             )
 
-    def _check_solver(self, q):
-        active = (self.model.particle_flags.numpy() & int(newton.ParticleFlags.ACTIVE)) != 0
-        farthest = float(np.linalg.norm(q[active], axis=1).max())
-        if farthest > SCENE_RADIUS:
-            raise AssertionError(f"Baymax left the scene: a particle is {farthest:.2f} m from the origin")
+    def _check_solver(self):
         self._count_dropped_pairs()
         if any(self.dropped_pairs):
             raise AssertionError(f"Contact rows overflowed: {self.dropped_pairs} surface pairs were dropped")

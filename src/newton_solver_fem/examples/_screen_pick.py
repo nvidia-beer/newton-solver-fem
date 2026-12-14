@@ -47,7 +47,38 @@ def intersect_drag_plane(origin, direction, point, normal):
     return np.asarray(origin) + distance * direction
 
 
-class ScreenPickTool:
+class ScreenTool:
+    """What the mouse tools share. A tool has the ``viewer`` whose ``window`` it reads, the ``model`` of its
+    scene and a ``cancel()`` that drops the gesture in progress."""
+
+    def _owns_scene(self):
+        # Example switching clears the model before constructing the next one;
+        # an old input helper must never intercept that next example's events.
+        return getattr(self.viewer, "model", None) is self.model
+
+    def _gui_capturing(self):
+        gui = getattr(self.viewer, "gui", None)
+        return gui is not None and gui.is_mouse_capturing()
+
+    def _pointer(self, x, y):
+        gui = getattr(self.viewer, "gui", None)
+        io = getattr(getattr(gui, "ui", None), "io", None)
+        if io is not None:
+            width, height = self.window.get_size()
+            fb_width, fb_height = self.window.get_framebuffer_size()
+            if width > 0 and height > 0:
+                # Consumed drags bypass ImGui's input handler. Keep its hover
+                # position current without giving it this scene-owned click.
+                io.add_mouse_pos_event(x * fb_width / width, (height - y) * fb_height / height)
+
+    def on_deactivate(self):
+        self.cancel()
+
+    def on_resize(self, width, height):
+        self.cancel()
+
+
+class ScreenPickTool(ScreenTool):
     """Control transient and persistent attachments without reading simulation state.
 
     ``begin`` raycasts the current surface once, reserves a transient attachment,
@@ -73,8 +104,8 @@ class ScreenPickTool:
         move: Callable[[np.ndarray], None],
         finish: Callable[[], None],
         cancel: Callable[[], None],
-        remove: Callable[[int], bool] | None = None,
-        can_start: Callable[[], bool] | None = None,
+        remove: Callable[[int], bool],
+        can_start: Callable[[], bool],
     ):
         self.viewer, self.model = viewer, model
         self.window = getattr(getattr(viewer, "renderer", None), "window", None)
@@ -104,18 +135,6 @@ class ScreenPickTool:
     @property
     def active(self):
         return self.target is not None
-
-    def _owns_scene(self):
-        return getattr(self.viewer, "model", None) is self.model
-
-    def _pointer(self, x, y):
-        gui = getattr(self.viewer, "gui", None)
-        io = getattr(getattr(gui, "ui", None), "io", None)
-        if io is not None:
-            width, height = self.window.get_size()
-            fb_width, fb_height = self.window.get_framebuffer_size()
-            if width > 0 and height > 0:
-                io.add_mouse_pos_event(x * fb_width / width, (height - y) * fb_height / height)
 
     def _ray(self, x, y):
         return screen_ray(self.viewer.camera, (x, y), self.window.get_size(), self.window.get_framebuffer_size())
@@ -147,24 +166,18 @@ class ScreenPickTool:
     def on_mouse_press(self, x, y, button, modifiers):
         if not self._owns_scene() or button not in (self._right, self._middle):
             return None
-        gui = getattr(self.viewer, "gui", None)
-        if gui is not None and gui.is_mouse_capturing():
+        if self._gui_capturing():
             return None
         if button == self._middle:
             self._middle_press = None
-            if (
-                self._remove is not None
-                and not self.active
-                and not modifiers
-                and (self._can_start is None or self._can_start())
-            ):
+            if not self.active and not modifiers and self._can_start():
                 index = self._pin_at(x, y)
                 if index is not None:
                     self._middle_press = (index, np.asarray((x, y)), False)
             # Let the camera receive its normal press/release pair. Only a
             # stationary click on a marker removes a hold; dragging still orbits.
             return None
-        if self._can_start is not None and not self._can_start():
+        if not self._can_start():
             return self._handled
         self.cancel()
         try:
@@ -216,13 +229,7 @@ class ScreenPickTool:
     def on_mouse_release(self, x, y, button, modifiers):
         if button == self._middle:
             pending, self._middle_press = self._middle_press, None
-            if (
-                pending is not None
-                and self._owns_scene()
-                and not self.active
-                and not modifiers
-                and (self._can_start is None or self._can_start())
-            ):
+            if pending is not None and self._owns_scene() and not self.active and not modifiers and self._can_start():
                 index, start, dragged = pending
                 if not dragged and np.linalg.norm(np.asarray((x, y)) - start) <= 6.0 and index < len(self.pins):
                     if self._remove(index):
@@ -256,12 +263,6 @@ class ScreenPickTool:
                 self.cancel()
                 return self._handled
         return None
-
-    def on_deactivate(self):
-        self.cancel()
-
-    def on_resize(self, width, height):
-        self.cancel()
 
     def _clip_coordinates(self, points):
         homogeneous = np.column_stack((points, np.ones(len(points))))

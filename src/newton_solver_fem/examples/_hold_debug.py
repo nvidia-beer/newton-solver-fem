@@ -72,10 +72,8 @@ class HoldDebug:
     ``render`` uses persistent device buffers and performs no host readback.
     """
 
-    def __init__(self, holds, device, *, name="cut_debug/holds"):
-        self.holds, self.device, self.name = holds, wp.get_device(device), str(name)
-        if self.device != holds.device:
-            raise ValueError("Hold diagnostics must use the attachments' device")
+    def __init__(self, holds):
+        self.holds, self.device, self.name = holds, holds.device, "cut_debug/holds"
         self.starts = wp.zeros(holds.anchor_capacity, dtype=wp.vec3, device=self.device)
         self.ends = wp.zeros_like(self.starts)
         self.colors = wp.full(holds.anchor_capacity, wp.vec3(0.2, 1.0, 0.3), dtype=wp.vec3, device=self.device)
@@ -90,18 +88,6 @@ class HoldDebug:
         arrays. Matching all four basis nodes avoids confusing neighbouring
         material samples that merely share a tetrahedral corner.
         """
-        if (
-            fragment_nodes.dtype != wp.int32
-            or fragment_nodes.ndim != 2
-            or fragment_nodes.shape[1] != 4
-            or components.dtype != wp.int32
-            or components.ndim != 1
-            or fragment_nodes.device != self.device
-            or components.device != self.device
-            or not isinstance(fragment_count, int)
-            or not 0 <= fragment_count <= min(fragment_nodes.shape[0], components.shape[0])
-        ):
-            raise ValueError("Hold diagnostics require a valid active prefix of device fragment nodes and labels")
         holds = self.holds
         if not holds.count:
             self.spanning_grips = ()
@@ -125,11 +111,8 @@ class HoldDebug:
             index for index, (lower, upper) in enumerate(self._ranges.numpy()[: holds.count]) if lower < upper
         )
 
-    def render(self, viewer, q, *, hidden=False):
+    def render(self, viewer, q):
         """Draw green attachment lines, updating their current endpoints [m]."""
-        if hidden:
-            self.hide(viewer)
-            return
         holds = self.holds
         wp.launch(
             _hold_lines,

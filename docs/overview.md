@@ -48,8 +48,11 @@ iteration ago and the step it took last time. It mixes them with the mean
 over the vertex's mesh neighbours, and answers with a direction per vertex
 and one step length per axis for the whole body. Five such iterations make a
 substep, two substeps a frame. The inputs are divided by their own size, so
-the same weights work for any mass, stiffness, step size and mesh, including
-a mesh that a cut has just changed.
+the same weights serve a range of mass, stiffness and step size, and a mesh
+that a cut has just changed. The range has an end. Measured on this body: it
+lands at a tenth to ten times its density, at ten times its stiffness and at
+one to eight substeps a frame; at a tenth of its stiffness or a hundred times
+its density it is thrown into the air.
 
 ## 3. Training without data
 
@@ -73,8 +76,9 @@ A penalty alone lets fast surfaces tunnel through each other. Divide and
 Truncate adds a guarantee: for every pair of surface pieces that are close,
 a plane is placed in the gap between them, and each vertex's step is cut
 short so that it stays on its own side. Pairs that are tracked can then not
-cross, whatever the network proposed. The same shortening keeps tetrahedra
-from turning inside out. Switch it on with `--self-collision`.
+cross, whatever the network proposed. `soft_baymax_neural --self-collision`
+switches it on. The same shortening keeps tetrahedra from turning inside out,
+with the option or without it.
 
 ## 5. Cutting
 
@@ -88,9 +92,11 @@ same weights.
 ## 6. The network runs on tensor cores
 
 Evaluating the network for every vertex in every iteration is the cost of
-the neural solver. `TensorCoreMLP` runs it in half precision on the GPU's
-tensor cores, one launch per evaluation, written as a Warp kernel without
-torch. The `tensor_core_mlp` example shows that building block on its own.
+the neural solver. Its layers run in half precision on the GPU's tensor
+cores, as Warp kernels without torch; an evaluation of the bundled network
+is five launches. `TensorCoreMLP` is the same building block for a plain
+multi-layer perceptron, one launch per evaluation; the `tensor_core_mlp`
+example shows it on its own.
 
 The layers of the optimizer network are declared once, as a short list of
 steps. The Warp kernels in single precision and the tensor-core kernels both
@@ -106,10 +112,10 @@ tetrahedra); the conditions and limits of each number are in the
 
 | | Neural | `SolverFEM` with CG |
 | --- | ---: | ---: |
-| Uncut drop, time per frame at equal error (17.6 mm) | 0.95 ms | 4.05 ms |
+| Uncut drop, time per frame at equal error (17.6 mm); neural without the inversion guard that the example keeps on | 0.95 ms | 4.05 ms |
 | Cut in three pieces, median frame, no self-contact | 2.57 ms | 5.63 ms |
 | Cut in three pieces, median frame, neural with self-contact | 4.35 ms | 5.63 ms (without) |
-| A frame in which a cut is made | 80 to 110 ms | 650 to 690 ms |
+| A frame in which a cut is made, no self-contact | 80 to 110 ms | 650 to 690 ms |
 | Surface vertices deeper than 0.1 mm inside other material after the cuts | 5 with self-contact | 1,032 (without) |
 
 ## What does not work yet
@@ -124,7 +130,7 @@ The full list is in
 
 ## Try it
 
-The two Baymax examples are the same scene with the two solvers. The left
+The two Baymax examples are the same body and tools with the two solvers. The left
 button cuts, right-drag lifts, middle-click releases.
 
 ```bash

@@ -12,7 +12,7 @@ See the [example guide](docs/usage.md) for controls, prerequisites and detailed 
 | Example | Example |
 | --- | --- |
 | **[diffsim_bear](src/newton_solver_fem/examples/diffsim/example_diffsim_bear.py)**<br>Optimize a full-resolution bear gait through sparse FEM, then simulate the learned controller.<br><a href="docs/media/diffsim_bear.mp4"><img src="docs/media/diffsim_bear.gif" width="420" alt="Optimize a full-resolution bear gait through sparse FEM, then simulate the learned controller."></a><br>Fresh live inference after one Adam update, using all 1,986 vertices, 5,354 tetrahedra and 80 substeps per frame.<br>`./docker/run.sh diffsim_bear` | **[linear_fem](src/newton_solver_fem/examples/example_linear_fem.py)**<br>Six deformable solids drop onto a floor: Tet4 box, sphere and Baymax; Hex8 cube, tire and pyramid.<br><a href="docs/media/linear_fem.mp4"><img src="docs/media/linear_fem.gif" width="420" alt="Six deformable solids drop onto a floor: Tet4 box, sphere and Baymax; Hex8 cube, tire and pyramid."></a><br>All six Tet4/Hex8 objects falling and deforming against the floor; default physics and resolution.<br>`./docker/run.sh linear_fem` |
-| **[soft_baymax_cg](src/newton_solver_fem/examples/example_soft_baymax_cg.py)**<br>A soft Baymax stepped by SolverFEM with conjugate gradients; cut it and lift it with the mouse.<br><a href="docs/media/soft_baymax_cg.mp4"><img src="docs/media/soft_baymax_cg.gif" width="420" alt="A soft Baymax stepped by SolverFEM with conjugate gradients; cut it and lift it with the mouse."></a><br>Six finite slices of the Baymax that SolverFEM steps with four substeps of up to 30 CG iterations per frame produce ten disconnected material pieces; the clip then hides the skin and switches to an elevated, colored connectivity debug view.<br>`./docker/run.sh soft_baymax_cg` | **[soft_baymax_neural](src/newton_solver_fem/examples/example_soft_baymax_neural.py)**<br>A soft Baymax stepped by a learned optimizer that can be trained further first; cut it and lift it with the mouse.<br><a href="docs/media/soft_baymax_neural.mp4"><img src="docs/media/soft_baymax_neural.gif" width="420" alt="A soft Baymax stepped by a learned optimizer that can be trained further first; cut it and lift it with the mouse."></a><br>Six finite slices of the Baymax that the neural soft optimizer steps with the bundled weights, two substeps of five network iterations per frame and no self-contact, leave nine disconnected material pieces; the clip then hides the skin and switches to an elevated, colored connectivity debug view.<br>`./docker/run.sh soft_baymax_neural` |
+| **[soft_baymax_cg](src/newton_solver_fem/examples/example_soft_baymax_cg.py)**<br>A soft Baymax stepped by SolverFEM with conjugate gradients; cut it and lift it with the mouse.<br><a href="docs/media/soft_baymax_cg.mp4"><img src="docs/media/soft_baymax_cg.gif" width="420" alt="A soft Baymax stepped by SolverFEM with conjugate gradients; cut it and lift it with the mouse."></a><br>Six finite slices of the Baymax that SolverFEM steps with four substeps of up to 30 CG iterations per frame produce eleven disconnected material pieces; the clip then hides the skin and switches to an elevated, colored connectivity debug view.<br>`./docker/run.sh soft_baymax_cg` | **[soft_baymax_neural](src/newton_solver_fem/examples/example_soft_baymax_neural.py)**<br>A soft Baymax stepped by a learned optimizer that can be trained further first; cut it and lift it with the mouse.<br><a href="docs/media/soft_baymax_neural.mp4"><img src="docs/media/soft_baymax_neural.gif" width="420" alt="A soft Baymax stepped by a learned optimizer that can be trained further first; cut it and lift it with the mouse."></a><br>Six finite slices of the Baymax that the neural soft optimizer steps with the bundled weights, two substeps of five network iterations per frame and no self-contact, leave nine disconnected material pieces; the clip then hides the skin and switches to an elevated, colored connectivity debug view.<br>`./docker/run.sh soft_baymax_neural` |
 | **[tensor_core_mlp](src/newton_solver_fem/examples/example_tensor_core_mlp.py)**<br>A multi-layer perceptron (MLP) on tensor cores, inside the step, pulls 262,144 particles onto a spinning ring.<br><a href="docs/media/tensor_core_mlp.mp4"><img src="docs/media/tensor_core_mlp.gif" width="420" alt="A multi-layer perceptron (MLP) on tensor cores, inside the step, pulls 262,144 particles onto a spinning ring."></a><br>262,144 particles contract onto a ring and turn around its axis. Four times per frame a multi-layer perceptron 6-128-128-3 on tensor cores gives every particle its force from its position and velocity. The run ends with --test, which steps the same frames with the float32 kernels and accepts only forces of the two networks that agree within 32 float16 roundings.<br>`./docker/run.sh tensor_core_mlp` |  |
 
 ## How it works
@@ -65,8 +65,11 @@ iteration ago and the step it took last time. It mixes them with the mean
 over the vertex's mesh neighbours, and answers with a direction per vertex
 and one step length per axis for the whole body. Five such iterations make a
 substep, two substeps a frame. The inputs are divided by their own size, so
-the same weights work for any mass, stiffness, step size and mesh, including
-a mesh that a cut has just changed.
+the same weights serve a range of mass, stiffness and step size, and a mesh
+that a cut has just changed. The range has an end. Measured on this body: it
+lands at a tenth to ten times its density, at ten times its stiffness and at
+one to eight substeps a frame; at a tenth of its stiffness or a hundred times
+its density it is thrown into the air.
 
 ## 3. Training without data
 
@@ -90,8 +93,9 @@ A penalty alone lets fast surfaces tunnel through each other. Divide and
 Truncate adds a guarantee: for every pair of surface pieces that are close,
 a plane is placed in the gap between them, and each vertex's step is cut
 short so that it stays on its own side. Pairs that are tracked can then not
-cross, whatever the network proposed. The same shortening keeps tetrahedra
-from turning inside out. Switch it on with `--self-collision`.
+cross, whatever the network proposed. `soft_baymax_neural --self-collision`
+switches it on. The same shortening keeps tetrahedra from turning inside out,
+with the option or without it.
 
 ## 5. Cutting
 
@@ -105,9 +109,11 @@ same weights.
 ## 6. The network runs on tensor cores
 
 Evaluating the network for every vertex in every iteration is the cost of
-the neural solver. `TensorCoreMLP` runs it in half precision on the GPU's
-tensor cores, one launch per evaluation, written as a Warp kernel without
-torch. The `tensor_core_mlp` example shows that building block on its own.
+the neural solver. Its layers run in half precision on the GPU's tensor
+cores, as Warp kernels without torch; an evaluation of the bundled network
+is five launches. `TensorCoreMLP` is the same building block for a plain
+multi-layer perceptron, one launch per evaluation; the `tensor_core_mlp`
+example shows it on its own.
 
 The layers of the optimizer network are declared once, as a short list of
 steps. The Warp kernels in single precision and the tensor-core kernels both
@@ -123,10 +129,10 @@ tetrahedra); the conditions and limits of each number are in the
 
 | | Neural | `SolverFEM` with CG |
 | --- | ---: | ---: |
-| Uncut drop, time per frame at equal error (17.6 mm) | 0.95 ms | 4.05 ms |
+| Uncut drop, time per frame at equal error (17.6 mm); neural without the inversion guard that the example keeps on | 0.95 ms | 4.05 ms |
 | Cut in three pieces, median frame, no self-contact | 2.57 ms | 5.63 ms |
 | Cut in three pieces, median frame, neural with self-contact | 4.35 ms | 5.63 ms (without) |
-| A frame in which a cut is made | 80 to 110 ms | 650 to 690 ms |
+| A frame in which a cut is made, no self-contact | 80 to 110 ms | 650 to 690 ms |
 | Surface vertices deeper than 0.1 mm inside other material after the cuts | 5 with self-contact | 1,032 (without) |
 
 ## What does not work yet
@@ -141,7 +147,7 @@ The full list is in
 
 ## Try it
 
-The two Baymax examples are the same scene with the two solvers. The left
+The two Baymax examples are the same body and tools with the two solvers. The left
 button cuts, right-drag lifts, middle-click releases.
 
 ```bash

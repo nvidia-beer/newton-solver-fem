@@ -48,13 +48,12 @@ class CutSkin:
 
     def update_surface(self, q: wp.array) -> wp.array:
         """Place the vertices at the node positions ``q`` [m], vec3, one per model particle; return ``points``."""
-        if self.capacity:
-            surface = self.surface
-            wp.launch(
-                _place_vertices,
-                dim=3 * self.capacity,
-                inputs=[q, surface.vertex_nodes, surface.weights, surface.count],
-                outputs=[self.points],
-                device=self.device,
-            )
+        surface = self.surface
+        wp.launch(
+            _place_vertices,
+            dim=3 * self.capacity,
+            inputs=[q, surface.vertex_nodes, surface.weights, surface.count],
+            outputs=[self.points],
+            device=self.device,
+        )
         return self.points

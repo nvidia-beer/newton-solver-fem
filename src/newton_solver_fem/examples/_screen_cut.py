@@ -8,6 +8,8 @@ from collections.abc import Callable
 
 import numpy as np
 
+from ._screen_pick import ScreenTool
+
 
 def project_screen_segment(camera, start, end, window_size, framebuffer_size):
     """Project a window-pixel segment through the camera's visible depth [m].
@@ -45,7 +47,7 @@ def project_screen_segment(camera, start, end, window_size, framebuffer_size):
     return quad[[[0, 1, 2], [0, 2, 3]]]
 
 
-class ScreenCutTool:
+class ScreenCutTool(ScreenTool):
     """Own scene left drags, preview their line, and queue cuts only on release.
 
     The helper registers window handlers ahead of the camera's handlers. GUI
@@ -53,10 +55,9 @@ class ScreenCutTool:
     only input geometry; simulated coordinates never return to the CPU.
     """
 
-    def __init__(self, viewer, model, *, minimum_drag_pixels=6.0, can_start: Callable[[], bool] | None = None):
+    def __init__(self, viewer, model, *, can_start: Callable[[], bool]):
         self.viewer, self.model = viewer, model
         self.window = getattr(getattr(viewer, "renderer", None), "window", None)
-        self.minimum_drag_pixels = float(minimum_drag_pixels)
         self._can_start = can_start
         self.start = self.end = None
         self._pending = deque()
@@ -88,29 +89,12 @@ class ScreenCutTool:
         self.start = self.end = None
         self._pending.clear()
 
-    def _owns_scene(self):
-        # Example switching clears the model before constructing the next one;
-        # an old input helper must never intercept that next example's events.
-        return getattr(self.viewer, "model", None) is self.model
-
-    def _pointer(self, x, y):
-        gui = getattr(self.viewer, "gui", None)
-        io = getattr(getattr(gui, "ui", None), "io", None)
-        if io is not None:
-            width, height = self.window.get_size()
-            fb_width, fb_height = self.window.get_framebuffer_size()
-            if width > 0 and height > 0:
-                # Consumed drags bypass ImGui's input handler. Keep its hover
-                # position current without giving it this scene-owned click.
-                io.add_mouse_pos_event(x * fb_width / width, (height - y) * fb_height / height)
-
     def on_mouse_press(self, x, y, button, modifiers):
         if not self._owns_scene() or button != self._left:
             return None
-        gui = getattr(self.viewer, "gui", None)
-        if gui is not None and gui.is_mouse_capturing():
+        if self._gui_capturing():
             return None
-        if self._can_start is not None and not self._can_start():
+        if not self._can_start():
             return self._handled
         self.start = self.end = np.asarray((x, y), dtype=np.float64)
         self._pointer(x, y)
@@ -136,7 +120,8 @@ class ScreenCutTool:
         self.start = self.end = None
         self._pointer(x, y)
         size = self.window.get_size()
-        if 0 <= x <= size[0] and 0 <= y <= size[1] and np.linalg.norm(end - start) >= self.minimum_drag_pixels:
+        # A drag shorter than six pixels is a click and cuts nothing.
+        if 0 <= x <= size[0] and 0 <= y <= size[1] and np.linalg.norm(end - start) >= 6.0:
             self._pending.append(
                 project_screen_segment(self.viewer.camera, start, end, size, self.window.get_framebuffer_size())
             )
@@ -152,12 +137,6 @@ class ScreenCutTool:
             self.cancel()
             return self._handled
         return None
-
-    def on_deactivate(self):
-        self.cancel()
-
-    def on_resize(self, width, height):
-        self.cancel()
 
     def draw_overlay(self, imgui):
         if self.start is None or not self._owns_scene():

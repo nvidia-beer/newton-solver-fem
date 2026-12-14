@@ -224,7 +224,7 @@ class Example(SoftBaymax):
         elif fraction < 0.999:
             ui.text(f"Contact limited the last step to {100.0 * fraction:.1f}% of its requested movement")
 
-    def _check_solver(self, q):
+    def _check_solver(self):
         if self.contact.piece_stiffness and int(self.contact.collision_counters.numpy()[2]):
             raise AssertionError("Baymax contains unresolved self-contact geometry")
 

@@ -80,6 +80,28 @@ class TestExampleLauncher(unittest.TestCase):
                 self.assertEqual(error.exception.code, 2)
                 run.assert_not_called()
 
+    def test_bundled_examples_take_the_answers_of_the_menu_and_are_asked_nothing_when_named(self):
+        functions = runpy.run_path(str(self.root / "src/newton_solver_fem/examples/__main__.py"))
+        for name, (_, _, module) in functions["discover"]().items():
+            answered = ["--self-collision", "--cutter_mode", "none"] if name.startswith("soft_baymax") else []
+            for arguments, typed, expected in (
+                ([], name + "\n\n\n", []),
+                ([], name + "\ny\nn\n", answered),
+                ([name], "y\nn\n", []),
+            ):
+                stdin = io.StringIO(typed)
+                stdin.isatty = lambda: True
+                with (
+                    self.subTest(name=name, arguments=arguments, typed=typed),
+                    patch.object(sys, "stdin", stdin),
+                    patch.object(sys, "argv", ["launcher"]),
+                    contextlib.redirect_stderr(io.StringIO()),
+                    patch("runpy.run_module") as run,
+                ):
+                    functions["main"](arguments)
+                    run.assert_called_once_with(f"newton_solver_fem.examples.{module}", run_name="__main__")
+                    self.assertEqual(sys.argv[1:], expected)
+
     def test_discovery_remains_dynamic_without_importing_examples(self):
         functions = runpy.run_path(str(self.launcher))
         self.assertEqual(
@@ -112,33 +134,71 @@ class TestExampleLauncher(unittest.TestCase):
         self.assertIn("Select example (1-3", output.getvalue())
         self.assertEqual(output.getvalue().count("Select "), 1)
 
+    def launch(self, main, arguments, typed):
+        """Run the launcher with ``typed`` on its terminal; return (lines printed, prompts, arguments of the example).
+
+        The arguments are ``None`` when no example was started; a launcher that leaves does so with exit code 0.
+        """
+        stdin, printed, prompts = io.StringIO(typed), io.StringIO(), io.StringIO()
+        stdin.isatty = lambda: True
+        with (
+            patch.object(sys, "stdin", stdin),
+            patch.object(sys, "argv", ["launcher"]),
+            contextlib.redirect_stdout(printed),
+            contextlib.redirect_stderr(prompts),
+            patch("runpy.run_module") as run,
+        ):
+            try:
+                main(arguments)
+            except SystemExit as error:
+                self.assertEqual(error.code, 0)
+            started = sys.argv[1:] if run.called else None
+        return printed.getvalue().splitlines(), prompts.getvalue(), started
+
     def test_the_menu_asks_the_questions_of_the_chosen_example_and_forwards_the_answers(self):
-        (self.examples / "example_gamma.py").write_text(
-            '"""Example gamma."""\n'
+        # The third example of the menu lies in a subfolder and has two questions.
+        (self.examples / "group").mkdir()
+        (self.examples / "group/example_delta.py").write_text(
+            '"""Example delta."""\n'
             'MENU_QUESTIONS = (("With extra", ["--extra"], []), ("With tools", [], ["--tools", "none"]))\n'
             'if __name__ == "__main__":\n    pass\n'
         )
-        functions = runpy.run_path(str(self.launcher))
-        cases = (("y\nn\n", ["--extra", "--tools", "none"]), ("\n\n", []), ("n\ny\n", []))
+        main = runpy.run_path(str(self.launcher))["main"]
+        cases = (
+            ("y\nn\n", ["--extra", "--tools", "none"]),
+            ("\n\n", []),
+            ("n\ny\n", []),
+            ("Y\nNo\n", ["--extra", "--tools", "none"]),
+            # An answer that is neither yes nor no is asked again, as often as it takes.
+            ("maybe\nn\n1\nn\n", ["--tools", "none"]),
+            ("x\nx\ny\n\n", ["--extra"]),
+            # q and the end of the input quit: the example is not started.
+            ("q\ny\ny\n", None),
+            ("y\nQ\ny\n", None),
+            ("y\n", None),
+        )
         for answers, expected in cases:
-            stdin = io.StringIO("3\n" + answers)
-            stdin.isatty = lambda: True
-            output = io.StringIO()
-            with (
-                self.subTest(answers=answers),
-                patch.object(sys, "stdin", stdin),
-                patch.object(sys, "argv", ["launcher"]),
-                contextlib.redirect_stderr(output),
-                patch("runpy.run_module"),
-            ):
-                functions["main"]([])
-                self.assertEqual(sys.argv[1:], expected)
-                self.assertIn("With extra (y/N): ", output.getvalue())
-                self.assertIn("With tools (Y/n): ", output.getvalue())
-        # An example chosen by name is asked nothing.
-        with patch.object(sys, "argv", ["launcher"]), patch("runpy.run_module"):
-            functions["main"](["gamma", "--viewer", "null"])
-            self.assertEqual(sys.argv[1:], ["--viewer", "null"])
+            with self.subTest(answers=answers):
+                printed, prompts, started = self.launch(main, [], "3\n" + answers)
+                self.assertEqual((printed, started), ([], expected))
+                if expected is not None:
+                    self.assertIn("With extra (y/N): ", prompts)
+                    self.assertIn("With tools (Y/n): ", prompts)
+        # An example given by its name or by its number is asked nothing.
+        for name in ("delta", "3"):
+            with self.subTest(name=name):
+                started = self.launch(main, [name, "--viewer", "null"], "y\nn\n")
+                self.assertEqual(started, ([], "", ["--viewer", "null"]))
+        # The selector of Docker asks the questions too and prints the arguments of the answers after name and
+        # mode. It asks a named example nothing, and prints nothing when q leaves a question.
+        selections = (
+            (["--select"], "3\ny\nn\n", ["delta", "viewer", "--extra", "--tools", "none"]),
+            (["--select"], "3\nq\n", []),
+        )
+        for arguments, typed, selection in selections:
+            with self.subTest(arguments=arguments, typed=typed):
+                self.assertEqual(self.launch(main, arguments, typed)[::2], (selection, None))
+        self.assertEqual(self.launch(main, ["--select", "delta"], "y\nn\n"), (["delta", "viewer"], "", None))
 
     def test_named_and_numeric_examples_forward_arguments_exactly(self):
         functions = runpy.run_path(str(self.launcher))
@@ -157,7 +217,7 @@ class TestExampleLauncher(unittest.TestCase):
             self.assertIn(message, result.stderr)
 
     def test_docker_selector_preserves_terminal_mode_and_arguments(self):
-        self.assertEqual(self.invoke("--select", "beta").stdout.strip(), "beta headless")
+        self.assertEqual(self.invoke("--select", "beta").stdout, "beta\nheadless\n")
         result = subprocess.run(
             ["bash", str(self.checkout / "docker/run.sh"), "--cpu", "beta", "--num-frames", "2"],
             cwd=self.directory,

@@ -7,7 +7,7 @@ from collections.abc import Callable
 
 import numpy as np
 
-from ._screen_pick import screen_ray
+from ._screen_pick import ScreenTool, screen_ray
 
 
 def _project_sphere_in_view(center, radius, projection, framebuffer):
@@ -38,7 +38,7 @@ def project_sphere_marker(camera, center, radius, framebuffer_size):
     return _project_sphere_in_view(point[:3], radius, projection, np.asarray(framebuffer_size))
 
 
-class ScreenSphereCutTool:
+class ScreenSphereCutTool(ScreenTool):
     """Advance a fixed-radius burr only while the scene owns a left-button hold.
 
     ``begin(origin, direction)`` raycasts the visible surface and returns a world
@@ -48,7 +48,7 @@ class ScreenSphereCutTool:
     throughout the hold, including when the pointer moves.
 
     Call :meth:`advance` once per elapsed interval. It returns the swept segment
-    and radius [m], without queuing any work. On release, ``finish`` can publish
+    and radius [m], without queuing any work. On release, ``finish`` publishes
     the already displayed segment synchronously, without advancing the sphere.
     Cancellation discards the gesture without calling ``finish``. The caller
     controls the clock and material removal.
@@ -60,11 +60,10 @@ class ScreenSphereCutTool:
         model,
         *,
         begin: Callable[[np.ndarray, np.ndarray], np.ndarray | None],
-        finish: Callable[[], None] | None = None,
-        can_start: Callable[[], bool] | None = None,
-        speed: float = 1.0,
-        enabled: bool = False,
-        diameter_pixels: float = 8.0,
+        finish: Callable[[], None],
+        can_start: Callable[[], bool],
+        speed: float,
+        enabled: bool,
     ):
         self.viewer, self.model = viewer, model
         self.window = getattr(getattr(viewer, "renderer", None), "window", None)
@@ -76,9 +75,6 @@ class ScreenSphereCutTool:
         self._pressed = False
         self._enabled = bool(enabled)
         self.speed = speed
-        self.diameter_pixels = float(diameter_pixels)
-        if not np.isfinite(self.diameter_pixels) or self.diameter_pixels <= 0:
-            raise ValueError("The sphere's pixel diameter must be finite and positive")
         self._left, self._escape, self._handled = 1, 65307, True
         if self.window is not None:
             import pyglet  # noqa: PLC0415
@@ -121,22 +117,10 @@ class ScreenSphereCutTool:
     def active(self):
         return self.center is not None
 
-    def _owns_scene(self):
-        return getattr(self.viewer, "model", None) is self.model
-
     def cancel(self):
         self.center = self.direction = None
         self.radius = 0.0
         self._pressed = False
-
-    def _pointer(self, x, y):
-        gui = getattr(self.viewer, "gui", None)
-        io = getattr(getattr(gui, "ui", None), "io", None)
-        if io is not None:
-            width, height = self.window.get_size()
-            fb_width, fb_height = self.window.get_framebuffer_size()
-            if width > 0 and height > 0:
-                io.add_mouse_pos_event(x * fb_width / width, (height - y) * fb_height / height)
 
     def _start_sphere(self, hit, direction):
         camera = self.viewer.camera
@@ -154,7 +138,7 @@ class ScreenSphereCutTool:
         for _ in range(32):
             radius = 0.5 * (lower + upper)
             _, pixels = _project_sphere_in_view(hit_view - radius * direction_view, radius, projection, framebuffer)
-            if 2.0 * pixels < self.diameter_pixels:
+            if 2.0 * pixels < 8.0:
                 lower = radius
             else:
                 upper = radius
@@ -168,13 +152,12 @@ class ScreenSphereCutTool:
             return None
         if not self.enabled or button != self._left:
             return None
-        gui = getattr(self.viewer, "gui", None)
-        if gui is not None and gui.is_mouse_capturing():
+        if self._gui_capturing():
             return None
         self.cancel()
         self._pressed = True
         self._pointer(x, y)
-        if self._can_start is not None and not self._can_start():
+        if not self._can_start():
             return self._handled
         try:
             origin, direction = screen_ray(
@@ -212,7 +195,7 @@ class ScreenSphereCutTool:
         self._pointer(x, y)
         self._pressed = False
         try:
-            if self.active and self._finish is not None:
+            if self.active:
                 self._finish()
         finally:
             self.cancel()
@@ -239,16 +222,10 @@ class ScreenSphereCutTool:
             self.cancel()
             return None
         if self.enabled and symbol == self._escape:
-            other_gesture = self._can_start is not None and not self._can_start()
+            other_gesture = not self._can_start()
             self.cancel()
             return None if other_gesture else self._handled
         return None
-
-    def on_deactivate(self):
-        self.cancel()
-
-    def on_resize(self, width, height):
-        self.cancel()
 
     def draw_overlay(self, imgui):
         if not self._owns_scene():

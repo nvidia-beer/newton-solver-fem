@@ -42,6 +42,14 @@ from newton_solver_fem.examples._screen_pick import ScreenPickTool
 from newton_solver_fem.examples._screen_sphere_cut import ScreenSphereCutTool
 from newton_solver_fem.examples._surface_pick import SurfacePicker
 
+# The final check fails when a point of the surface is farther than this from the origin [m]: sixteen times
+# the height of the body at rest, 0.31 m, which starts above the origin.
+SCENE_RADIUS = 5.0
+# The final check fails when a point of the surface is deeper than this under a floor that has a stiffness [m]:
+# the body at rest, 0.31 m high, then lies under the floor almost whole. While it lands, SolverFEM lets the body
+# sink 0.25 m into the penalty floor at one substep and 74 mm at its default four; the lying one sinks 32 mm.
+FLOOR_DEPTH = 0.3
+
 
 @wp.kernel
 def _clone_nodes(
@@ -65,11 +73,7 @@ def load_baymax():
     asset = load_asset(str(Path(__file__).parent / "assets/tet_baymax.usda"))
     points = asset["vertices"].astype(np.float64)[:, (0, 2, 1)] * (1.0, -1.0, 1.0)
     points[:, 2] -= points[:, 2].min()
-    elements = asset["tets"].copy()
-    vertices = points[elements]
-    negative = np.linalg.det((vertices[:, 1:] - vertices[:, :1]).transpose(0, 2, 1)) < 0.0
-    elements[negative, 1], elements[negative, 2] = elements[negative, 2].copy(), elements[negative, 1].copy()
-    return points, elements
+    return points, asset["tets"]
 
 
 class SoftBaymax:
@@ -86,7 +90,10 @@ class SoftBaymax:
     * ``_follow_cut(surface_count, clone_count)``, which makes the solver follow the model that a cut has just
       published, before the cutter commits it, and ``_revert_cut(surface_count)``, which undoes that for the
       model before the cut when the edit fails after all;
-    * ``_gui_solver(ui)``, its lines of the panel, and ``_check_solver(q)``, its part of the final check.
+    * ``_gui_solver(ui)``, its lines of the panel, and ``_check_solver()``, its part of the final check.
+
+    It may also override ``_finish_cut()``, called once the cutter has committed a cut, and ``_prepare_frame()``,
+    called before every frame.
 
     ``material_damping`` is the viscous damping [Pa s] of the model's material.
     """
@@ -96,10 +103,11 @@ class SoftBaymax:
         """Raise ``ValueError`` for options that no body can be built or stepped with."""
         if min(args.substeps, args.solver_iterations, args.node_copies) < 1:
             raise ValueError("Substeps, solver iterations and node copies must be positive")
-        if not np.isfinite([args.young_modulus, args.density, args.drop_height, args.gravity]).all():
-            raise ValueError("Material and drop parameters must be finite")
-        if args.young_modulus <= 0 or args.density <= 0 or args.drop_height < 0 or args.gravity < 0:
-            raise ValueError("Material values must be positive and drop height/gravity nonnegative")
+        nonnegative = args.drop_height, args.gravity, args.linear_damping, args.ground_stiffness
+        if not np.isfinite((args.young_modulus, args.density, *nonnegative)).all():
+            raise ValueError("Material, drop, damping and floor parameters must be finite")
+        if args.young_modulus <= 0 or args.density <= 0 or min(nonnegative) < 0:
+            raise ValueError("Material values must be positive and drop height, gravity, damping and floor nonnegative")
 
     def __init__(self, viewer, args, material_damping=0.0):
         self.validate(args)
@@ -171,7 +179,7 @@ class SoftBaymax:
             enabled=self.cutter_mode == "cylinder",
             diameter_pixels=args.cylinder_diameter_pixels,
         )
-        self.connection_debug = CutDebugView(viewer, self.device, self._debug_topology, kind="linear")
+        self.connection_debug = CutDebugView(viewer, self.device, self._debug_topology)
         self._hold_debug = None
         self._hold_debug_revision = None
         self._hold_revision = 0
@@ -200,6 +208,11 @@ class SoftBaymax:
         return min(capacity, self.cutter.surface.components.size)
 
     def reset(self):
+        """Build the uncut body anew at its drop height, with a new cutter, new holds, models and solver.
+
+        The display model stays bound to the viewer: binding it again would clear the overlays and the panel
+        callbacks of the tools.
+        """
         self.screen_cut.cancel()
         self.screen_sphere.cancel()
         self.screen_cylinder.cancel()
@@ -235,13 +248,9 @@ class SoftBaymax:
         qd = wp.zeros_like(q)
         self._cut_positions = wp.empty_like(q)
         self.fragment_count = len(self.reference_elements)
-        model, state = self._build_model(self.cutter.geometry, self.cutter.geometry.nodeindices, q, qd)
-        self._staged_model, self._staged_state = self._build_model(
-            self.cutter.geometry, self.cutter.geometry.nodeindices, q, qd
-        )
-        self._backup_model, self._backup_state = self._build_model(
-            self.cutter.geometry, self.cutter.geometry.nodeindices, q, qd
-        )
+        model, state = self._build_model(q, qd)
+        self._staged_model, self._staged_state = self._build_model(q, qd)
+        self._backup_model, self._backup_state = self._build_model(q, qd)
         surface_count = int(self.cutter.surface.count.numpy()[0])
         surface = CutSurfaceContact.reserve_surface(
             self.cutter.surface,
@@ -249,8 +258,6 @@ class SoftBaymax:
             self.args.surface_capacity or max(2 * surface_count, surface_count + 256),
         )
         self._install_physics(model, state, surface)
-        # Keep the display model bound: rebinding would clear cutting overlays
-        # and UI callbacks. The viewer resizes the drawing storage as needed.
         self.sim_time, self.cut_revision = 0.0, 0
         self.last_cut_ms, self.last_geometry_ms, self.last_rebuild_ms = 0.0, 0.0, 0.0
         self.cut_error = ""
@@ -285,10 +292,12 @@ class SoftBaymax:
             setattr(self, name, None)
         gc.collect()
 
-    def _build_model(self, geometry, nodes, q, qd):
+    def _build_model(self, q, qd):
+        """Return a model and a state of the uncut body at the positions ``q`` [m] and velocities ``qd`` [m/s]."""
+        geometry = self.cutter.geometry
         return self._model_factory.build(
             geometry.parent,
-            nodes,
+            geometry.nodeindices,
             self.cutter.volume_fractions,
             self.cutter.mass_integrals,
             self.fragment_count,
@@ -331,6 +340,16 @@ class SoftBaymax:
         """Called once the cutter has committed a cut: an example installs here what ``_follow_cut`` built."""
 
     def _apply_edit(self, propose):
+        """Make the edit that ``propose`` asks of the cutter, or leave the body as it was; return whether it was made.
+
+        ``propose(positions)`` passes the node positions [m] to one of the cutter's ``propose_*`` methods and
+        returns its diagnostics. An edit that changes no element is dropped. Otherwise the model and the state
+        of the cut body are staged, with the positions and velocities of the node copies, the model in use is
+        backed up and the staged one published; then the solver follows (``_follow_cut``), the cutter commits
+        and the example finishes (``_finish_cut``). A ``MemoryError``, ``ValueError`` or ``RuntimeError`` on
+        the way puts the model, the states, the holds and the surface back, calls ``_revert_cut`` if the staged
+        model was published and leaves the reason in ``cut_error``.
+        """
         start = perf_counter()
         published = False
         holds_staged = False
@@ -421,12 +440,14 @@ class SoftBaymax:
         if self.screen_pick.active and self.holds.active is None:
             self.screen_pick.cancel()
 
-    def _pick_cut_surface(self, origin, direction):
+    def _pick(self, origin, direction):
+        """Return (triangle, its weights, world point [m]) where the ray first meets the drawn surface, or None."""
         self.skin.update_surface(self.state_0.particle_q)
-        hit = self.surface_picker.pick(
-            origin, direction, [(self.skin.points, self._render_indices, self._surface_count)]
-        )
-        return None if hit is None else hit[3]
+        return self.surface_picker.pick(origin, direction, self.skin.points, self._render_indices, self._surface_count)
+
+    def _pick_cut_surface(self, origin, direction):
+        hit = self._pick(origin, direction)
+        return None if hit is None else hit[2]
 
     def _advance_sphere(self):
         now = perf_counter()
@@ -477,8 +498,6 @@ class SoftBaymax:
         self._sphere_segment_start = None
 
     def set_cutter_mode(self, mode):
-        if mode not in ("line", "cylinder", "sphere"):
-            raise ValueError("Cutter mode must be line, cylinder or sphere")
         self.screen_cut.cancel()
         self.screen_sphere.cancel()
         self.screen_cylinder.cancel()
@@ -489,13 +508,10 @@ class SoftBaymax:
         self._sphere_segment_start = None
 
     def _begin_pick(self, origin, direction):
-        self.skin.update_surface(self.state_0.particle_q)
-        hit = self.surface_picker.pick(
-            origin, direction, [(self.skin.points, self._render_indices, self._surface_count)]
-        )
+        hit = self._pick(origin, direction)
         if hit is None:
             return None
-        _, triangle, barycentric, point = hit
+        triangle, barycentric, point = hit
         if self.holds.begin(self.surface, self.cutter.geometry, triangle, barycentric, point, self.state_0.particle_q):
             self._hold_revision += 1
             return point
@@ -514,8 +530,7 @@ class SoftBaymax:
         return removed
 
     def _cancel_pick(self):
-        if hasattr(self, "holds"):
-            self.holds.cancel()
+        self.holds.cancel()
 
     def clear_holds(self):
         self.screen_pick.reset()
@@ -557,7 +572,7 @@ class SoftBaymax:
         self.connection_debug.render(self.state_0.particle_q, self.cut_revision)
         if self.connection_debug.enabled:
             if self._hold_debug is None:
-                self._hold_debug = HoldDebug(self.holds, self.device)
+                self._hold_debug = HoldDebug(self.holds)
             revision = (self.cut_revision, self._hold_revision, self.holds.count)
             if revision != self._hold_debug_revision:
                 self._hold_debug.rebuild(self.model.tet_indices, self.cutter.material_components, self.fragment_count)
@@ -606,13 +621,19 @@ class SoftBaymax:
         q, qd = self.state_0.particle_q.numpy(), self.state_0.particle_qd.numpy()
         if not np.isfinite(q).all() or not np.isfinite(qd).all():
             raise AssertionError("Baymax contains non-finite state")
-        self._check_solver(q)
+        surface = self.skin.update_surface(self.state_0.particle_q).numpy()[: 3 * self._surface_count]
+        farthest, lowest = float(np.linalg.norm(surface, axis=1).max()), float(surface[:, 2].min())
+        if farthest > SCENE_RADIUS:
+            raise AssertionError(f"Baymax left the scene: a point of its surface is {farthest:.2f} m from the origin")
+        if self.args.ground_stiffness and lowest < -FLOOR_DEPTH:
+            raise AssertionError(f"Baymax is under the floor: its lowest point is {-lowest:.3f} m below it")
+        self._check_solver()
         indices = self.model.tet_indices.numpy()[: self.fragment_count]
         corners = q[indices]
         gradients = (corners[:, 1:] - corners[:, :1]).transpose(0, 2, 1) @ self.model.tet_poses.numpy()[
             : self.fragment_count
         ]
-        if self.fragment_count and np.min(np.linalg.det(gradients)) <= 0.0:
+        if np.min(np.linalg.det(gradients)) <= 0.0:
             raise AssertionError("Baymax contains inverted material")
 
     @staticmethod
@@ -644,9 +665,11 @@ class SoftBaymax:
             "--self-collision",
             action=argparse.BooleanOptionalAction,
             default=False,
-            help="Enable contact between deformable surfaces and cut pieces (default: disabled).",
+            help="Enable contact between deformable surfaces and cut pieces.",
         )
-        parser.add_argument("--node_copies", type=int, default=4)
+        parser.add_argument(
+            "--node_copies", type=int, default=4, help="Reserved copies of every node, the original included."
+        )
         parser.add_argument(
             "--fragment_capacity", type=int, default=0, help="Reserved material fragments; zero selects automatically."
         )
@@ -654,6 +677,6 @@ class SoftBaymax:
             "--surface_capacity",
             type=int,
             default=0,
-            help="Initial boundary triangle reserve; grows automatically. Zero selects the initial size.",
+            help="Initial boundary triangle reserve, which grows when a cut needs more; zero selects automatically.",
         )
         return parser

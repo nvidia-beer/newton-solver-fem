@@ -27,8 +27,9 @@ After `soft_baymax_neural` or `soft_baymax_cg` is chosen in the menu, it asks wh
 self-collision and with cutting tools; Enter keeps the defaults (no self-collision, cutting tools).
 An example named on the command line is asked nothing and takes its options from there.
 
-For Docker, use `./docker/build.sh`, then `./docker/run.sh --list` or
-`./docker/run.sh <example>`. Visual Docker runs require a local X11 display and
+For Docker, use `./docker/build.sh`, then `./docker/run.sh --list`,
+`./docker/run.sh <example>` or `./docker/run.sh` for the same menu with the
+same questions. Visual Docker runs require a local X11 display and
 readable `XAUTHORITY`. For supported CPU/headless scenes, use
 `./docker/run.sh --cpu --headless <example>`.
 
@@ -154,9 +155,12 @@ body by 0.15 m and finds the grip 150 frames later within 0.2 mm of that
 point in `soft_baymax_cg` and, on a body that still swings, within 2.5 mm in
 `soft_baymax_neural`.
 
-`--test` checks the state at the end of a run of either example: it is finite
-and no fragment is inverted. `soft_baymax_neural` also asks that no particle
-is farther than 5 m from the origin and that no surface pair was dropped from
+`--test` checks the state at the end of a run of either example: it is finite,
+no fragment is inverted, no point of the surface is farther than 5 m from the
+origin and none is more than 0.3 m under a floor that has a stiffness; the
+landing body of `soft_baymax_cg` sinks 74 mm into its penalty floor, and
+0.25 m with `--substeps 1`.
+`soft_baymax_neural` also asks that no surface pair was dropped from
 a full contact row, and `soft_baymax_cg --self-collision` that no
 self-contact was left unresolved.
 
@@ -192,7 +196,7 @@ is described below. A weights file carries the declaration of its network, so
 `--weights` also runs a network of other layers
 ([A variant of the network](method.md#a-variant-of-the-network)).
 `--ground_stiffness` is the floor penalty and
-`--linear_damping` the mass damping coefficient c, which scales the potential
+`--linear_damping` the mass damping coefficient c, which scales the velocity
 by exp(-c h) over a step h. Every accepted cut builds the solver anew and
 records its frame again, as [the method](method.md#cutting-example)
 describes.

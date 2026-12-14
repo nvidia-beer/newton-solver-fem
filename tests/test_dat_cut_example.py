@@ -206,12 +206,12 @@ class TestNeuralCutSelfContact(unittest.TestCase):
             self.assertTrue(active.any() and not active.all())
             # Rows of the pool that hold no material are not part of the body, wherever they are.
             moved = start.copy()
-            moved[~active] += (0.0, 0.0, 2.0 * cutting.SCENE_RADIUS)
+            moved[~active] += (0.0, 0.0, 2.0 * _soft_baymax.SCENE_RADIUS)
             example.state_0.particle_q.assign(moved)
             example.test_final()
             # The cube as it is, moved as a whole: nothing but its distance from the origin has changed.
             moved = start.copy()
-            moved[active] += (0.0, 0.0, cutting.SCENE_RADIUS)
+            moved[active] += (0.0, 0.0, _soft_baymax.SCENE_RADIUS)
             example.state_0.particle_q.assign(moved)
             with self.assertRaisesRegex(AssertionError, "left the scene"):
                 example.test_final()

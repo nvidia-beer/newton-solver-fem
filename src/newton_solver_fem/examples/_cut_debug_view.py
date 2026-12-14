@@ -9,8 +9,8 @@ from newton_solver_fem import CutConnectivityDebug
 class CutDebugView:
     """Refresh topology only on demand; interpolate debug lines on the device."""
 
-    def __init__(self, viewer, device, topology, *, kind):
-        self.viewer, self.topology, self.kind = viewer, topology, kind
+    def __init__(self, viewer, device, topology):
+        self.viewer, self.topology = viewer, topology
         self.connections = CutConnectivityDebug(device=device)
         self._revision = None
         self._hide_skin = True
@@ -31,7 +31,7 @@ class CutDebugView:
             geometry, components, nodes = self.topology()
             self.connections.rebuild(geometry, components, basis_nodes=nodes)
             self._revision = revision
-        self.connections.render(self.viewer, q, kind=self.kind)
+        self.connections.render(self.viewer, q)
 
     def gui(self, ui):
         changed, self.connections.enabled = ui.checkbox("Debug element connections", self.enabled)
