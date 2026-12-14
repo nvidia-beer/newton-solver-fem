@@ -22,10 +22,10 @@ from torch import nn
 from torch.nn import functional
 from torch.optim import AdamW, Muon  # a torch without Muon: an ImportError, which Trainer explains
 
-from ....tensor_cores.stage import ACTIVATIONS
+from ....tensor_cores.stage import ACTIVATIONS, LAYER_NORM_EPSILON
 from ..declaration import NetworkDeclaration
-from ..inference.network import SOFT_CLIP, TINY, MeshNeighbours
-from ..weights import LAYER_NORM_EPSILON, MIN_LOG_SCALE, NetworkWeights
+from ..inference.network import SOFT_CLIP, TINY, mesh_neighbours
+from ..weights import MIN_LOG_SCALE, NetworkWeights
 
 ENTRIES = {
     "muon": {"momentum_buffer": np.isfinite},
@@ -211,8 +211,8 @@ class PoolNetwork:
             self._slots = []
             for first, size, slot_edges in zip(pool.first.tolist(), sizes.tolist(), edges, strict=True):
                 if id(slot_edges) not in lists:
-                    neighbours = MeshNeighbours.from_edges(slot_edges, size)
-                    lists[id(slot_edges)] = (self._index(neighbours.sources), self._index(neighbours.offsets[:-1]))
+                    sources, offsets = mesh_neighbours(slot_edges, size)
+                    lists[id(slot_edges)] = (self._index(sources), self._index(offsets[:-1]))
                 self._slots.append((torch.arange(first, first + size, device=self._device), *lists[id(slot_edges)]))
         self._batch = None
 

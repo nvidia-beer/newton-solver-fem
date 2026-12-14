@@ -4,7 +4,7 @@
 
 The network's declaration, the weights with their file format and the energy stay here; the solver and the trainer
 both use them. ``inference`` holds what a simulation runs: the solver and the network as Warp kernels. ``training``
-holds the trainer; its torch module is the one file that needs PyTorch, and it reads the neighbour table and two
+holds the trainer; its torch module is the one file that needs PyTorch, and it reads the neighbour lists and two
 constants of ``inference``. ``contact`` holds the self-contact: surface, detection and penalty, which both use, and
 the truncation after Divide and Truncate, which the solver uses.
 """

@@ -1738,7 +1738,7 @@ class TestTrainer(unittest.TestCase):
         episode = trainer.episodes[0]
         body, detector = episode.body, episode.contact.detector
         rest = wp.array(body.points, dtype=wp.vec3, device=DEVICE)
-        detector.clear_overflow()
+        detector.overflow.zero_()
         detector.detect(rest)
         np.testing.assert_array_equal(host(detector.overflow), (0, 0))
         # The three lengths are those of Baymax times the median edge over the reference edge of 8 mm.
@@ -1791,7 +1791,7 @@ class TestTrainer(unittest.TestCase):
         roomy = build(contact_reference_edge=0.0, contact_capacity=512)
         detector = roomy.episodes[1].contact.detector
         self.assertEqual((detector.query_radius, detector.vt_capacity, detector.ee_capacity), (0.01, 512, 512))
-        detector.clear_overflow()
+        detector.overflow.zero_()
         detector.detect(wp.array(roomy.episodes[1].body.points, dtype=wp.vec3, device=DEVICE))
         np.testing.assert_array_equal(host(detector.overflow), (0, 0))
         fullest = max(int(host(detector.vt_count).max()), int(host(detector.ee_count).max()))

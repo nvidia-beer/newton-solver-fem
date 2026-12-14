@@ -22,12 +22,6 @@ MIN_PLANE_SHARE = wp.constant(0.05)
 
 
 @wp.func
-def separation_eps(scale: float):
-    """Distance [m] every vertex keeps from its division plane: 1e-6, or four FP32 ulps of ``scale`` [m] if larger."""
-    return wp.max(_SEPARATION_EPS, _ULP_FACTOR * _FP32_EPS * scale)
-
-
-@wp.func
 def triangle_closest_point(a: wp.vec3, b: wp.vec3, c: wp.vec3, p: wp.vec3):
     """Closest point [m] of the triangle ``(a, b, c)`` to ``p``.
 
@@ -134,12 +128,6 @@ def _unit_cross(u: wp.vec3, v: wp.vec3, sine_sq: float):
 
 
 @wp.func
-def _feature_cross(u: wp.vec3, v: wp.vec3):
-    """Unit vector along ``u x v``, or zero when the two directions are degenerate or closer than 1e-4 rad."""
-    return _unit_cross(u, v, _PARALLEL_SINE_SQ)
-
-
-@wp.func
 def _needle_normal(p: wp.vec3, q: wp.vec3, o: wp.vec3):
     """Unit normal of the triangle with the longest edge ``(p, q)`` and the third corner ``o``, or zero.
 
@@ -158,7 +146,7 @@ def _needle_normal(p: wp.vec3, q: wp.vec3, o: wp.vec3):
     side = o - p
     if wp.length_sq(o - q) < wp.length_sq(side):
         side = o - q
-    return _feature_cross(edge, side - (wp.dot(side, edge) / edge_sq) * edge)
+    return _unit_cross(edge, side - (wp.dot(side, edge) / edge_sq) * edge, _PARALLEL_SINE_SQ)
 
 
 @wp.func
@@ -287,7 +275,7 @@ def _ee_separator(a0: wp.vec3, a1: wp.vec3, b0: wp.vec3, b1: wp.vec3, eps: float
         best_gap = float(0.0)
 
     da2, db2 = wp.length_sq(da), wp.length_sq(db)
-    cross_axis = _feature_cross(db, da)
+    cross_axis = _unit_cross(db, da, _PARALLEL_SINE_SQ)
 
     # Fallback axes: the common normal, each end against the other edge, and the closest-point axis made
     # perpendicular to either edge.
@@ -323,8 +311,7 @@ def _division_point(n: wp.vec3, neg_support: wp.vec3, gap: float, pos_approach: 
 
     The share of the negative side is ``neg_approach / (pos_approach + neg_approach)``, limited to
     ``[lo, 1 - lo]`` with ``lo = max(MIN_PLANE_SHARE, eps / gap)`` so that each side keeps at least ``eps``;
-    a gap below ``2 eps`` is halved. This is the rule of the Newton and NeDO code, which measures the share from
-    the negative side, not the formula printed as Eq. 5-12 of the paper.
+    a gap below ``2 eps`` is halved. This is the rule of the Newton and NeDO code, not the printed one (docs/papers.md).
     """
     share = float(0.5)
     if gap >= 2.0 * eps:
@@ -341,19 +328,12 @@ def pair_separation_eps(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3):
     """Separation distance [m] of a pair with the four vertices ``a`` to ``d`` [m], from their largest coordinate."""
     first = wp.max(wp.max(wp.abs(a)), wp.max(wp.abs(b)))
     second = wp.max(wp.max(wp.abs(c)), wp.max(wp.abs(d)))
-    return separation_eps(wp.max(1.0, wp.max(first, second)))
+    return wp.max(_SEPARATION_EPS, _ULP_FACTOR * _FP32_EPS * wp.max(1.0, wp.max(first, second)))
 
 
 @wp.func
 def vt_division_plane(
-    v: wp.vec3,
-    dv: wp.vec3,
-    t0: wp.vec3,
-    dt0: wp.vec3,
-    t1: wp.vec3,
-    dt1: wp.vec3,
-    t2: wp.vec3,
-    dt2: wp.vec3,
+    v: wp.vec3, dv: wp.vec3, t0: wp.vec3, dt0: wp.vec3, t1: wp.vec3, dt1: wp.vec3, t2: wp.vec3, dt2: wp.vec3
 ):
     """Division plane between the vertex ``v`` and the triangle ``(t0, t1, t2)`` [m] for the displacements ``d*`` [m].
 
@@ -361,12 +341,8 @@ def vt_division_plane(
     lies on the plane and ``eps`` [m] is the distance both sides must keep from it. ``valid`` is False when no
     axis certifies a positive gap; such a pair is left unconstrained.
 
-    A needle triangle is certified like any other, in every order of its corners and down to corners that are
-    collinear or coincide. This is measured, not proven: of 25 million pairs at ``4 eps`` or more from needles
-    with edges of 1 mm, 30 mm and 1 m, heights from a tenth of the edge to zero and coordinates up to 11 m,
-    every one was certified. Not promised are a pair closer than ``4 eps``, and the width of the certified gap:
-    the closest-point axis is taken as soon as it certifies ``2 eps``, which against a needle or a triangle of
-    metre size can be a small part of the distance. The plane is then nearer to one side than it had to be.
+    A needle triangle is certified like any other, down to corners that are collinear or coincide: measured, not
+    proven, for pairs at ``4 eps`` or more. The width of the certified gap is not promised; see docs/method.md.
     """
     eps = pair_separation_eps(v, t0, t1, t2)
     n, support, gap = _vt_separator(v, t0, t1, t2, eps)
@@ -379,14 +355,7 @@ def vt_division_plane(
 
 @wp.func
 def ee_division_plane(
-    a0: wp.vec3,
-    da0: wp.vec3,
-    a1: wp.vec3,
-    da1: wp.vec3,
-    b0: wp.vec3,
-    db0: wp.vec3,
-    b1: wp.vec3,
-    db1: wp.vec3,
+    a0: wp.vec3, da0: wp.vec3, a1: wp.vec3, da1: wp.vec3, b0: wp.vec3, db0: wp.vec3, b1: wp.vec3, db1: wp.vec3
 ):
     """Division plane between the edges ``(a0, a1)`` and ``(b0, b1)`` [m] for the displacements ``d*`` [m].
 

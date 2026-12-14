@@ -43,7 +43,7 @@ from newton_solver_fem import EmbeddedPlaneContact, IncrementalPotential, SelfCo
 from newton_solver_fem._src.cutting import tetrahedral_cut
 from newton_solver_fem._src.cutting.tetrahedral_cut import LinearCutSurface
 from newton_solver_fem._src.solvers.neural_soft_optimizer import energy
-from newton_solver_fem._src.solvers.neural_soft_optimizer.inference import network
+from newton_solver_fem._src.solvers.neural_soft_optimizer.inference import network, tensor_core_network
 from newton_solver_fem._src.solvers.neural_soft_optimizer.inference import solver as solver_module
 from newton_solver_fem.examples import _soft_baymax
 from newton_solver_fem.examples import example_soft_baymax_cg as cg
@@ -64,7 +64,7 @@ DT = 1.0 / 120.0
 
 
 def old_neighbours(edges, vertex_count):
-    """``MeshNeighbours.from_edges`` before: one ``np.unique`` over the keys of all directed pairs."""
+    """``mesh_neighbours`` before: one ``np.unique`` over the keys of all directed pairs."""
     vertices = np.arange(vertex_count, dtype=np.int64)
     rows = np.concatenate((edges[:, 0], edges[:, 1], vertices)).astype(np.int64)
     columns = np.concatenate((edges[:, 1], edges[:, 0], vertices)).astype(np.int64)
@@ -72,7 +72,7 @@ def old_neighbours(edges, vertex_count):
     rows, columns = np.divmod(keys, vertex_count)
     degree = np.bincount(rows, minlength=vertex_count)
     offsets = np.concatenate(([0], np.cumsum(degree)))
-    return columns.astype(np.int32), offsets.astype(np.int32), degree.astype(np.int32)
+    return columns.astype(np.int32), offsets.astype(np.int32)
 
 
 def old_pieces(tets, vertex_count):
@@ -302,9 +302,11 @@ def recorded_calls():
 
         return call
 
-    from_edges = recording("neighbours", network.MeshNeighbours.from_edges)
+    neighbours = recording("neighbours", network.mesh_neighbours)
     with ExitStack() as stack:
-        stack.enter_context(patch.object(network.MeshNeighbours, "from_edges", staticmethod(from_edges)))
+        # Each module that imports the function by its name holds a reference of its own.
+        for importer in (network, tensor_core_network):
+            stack.enter_context(patch.object(importer, "mesh_neighbours", neighbours))
         stack.enter_context(patch.object(solver_module, "_pieces", recording("pieces", solver_module._pieces)))
         stack.enter_context(patch.object(energy, "_stable_order", recording("order", energy._stable_order)))
         stack.enter_context(patch.object(energy, "_distinct_nodes", recording("distinct", energy._distinct_nodes)))
@@ -509,10 +511,9 @@ class HostFormChecks(unittest.TestCase):
         for name in expect:
             self.assertGreater(counts[name], 0, f"no call of {name} was recorded")
         for (edges, vertex_count), lists in calls["neighbours"]:
-            sources, offsets, degree = old_neighbours(edges, vertex_count)
-            self.assertTrue(same(lists.sources, sources), "the neighbour lists differ")
-            self.assertTrue(same(lists.offsets, offsets), "the offsets of the neighbour lists differ")
-            self.assertTrue(same(lists.degree, degree), "the degrees differ")
+            sources, offsets = old_neighbours(edges, vertex_count)
+            self.assertTrue(same(lists[0], sources), "the neighbour lists differ")
+            self.assertTrue(same(lists[1], offsets), "the offsets of the neighbour lists differ")
         for (tets, vertex_count), piece in calls["pieces"]:
             self.assertTrue(same(piece, old_pieces(tets, vertex_count)), "the pieces differ")
         for (keys,), order in calls["order"]:
@@ -617,18 +618,17 @@ class TestHostFormsOnRandomInputs(HostFormChecks):
         for vertex_count, edge_count in sizes:
             edges = rng.integers(0, vertex_count, size=(edge_count, 2))
             for kind in (np.int32, np.int64):
-                lists = network.MeshNeighbours.from_edges(edges.astype(kind), vertex_count)
-                sources, offsets, degree = old_neighbours(edges.astype(kind), vertex_count)
-                self.assertTrue(same(lists.sources, sources), (vertex_count, edge_count))
-                self.assertTrue(same(lists.offsets, offsets), (vertex_count, edge_count))
-                self.assertTrue(same(lists.degree, degree), (vertex_count, edge_count))
+                lists = network.mesh_neighbours(edges.astype(kind), vertex_count)
+                sources, offsets = old_neighbours(edges.astype(kind), vertex_count)
+                self.assertTrue(same(lists[0], sources), (vertex_count, edge_count))
+                self.assertTrue(same(lists[1], offsets), (vertex_count, edge_count))
 
     def test_neighbour_lists_of_the_edges_of_tetrahedra(self):
         _, tets = fixture.block(cells=(5, 4, 3))
         edges = np.concatenate([tets[:, pair] for pair in ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))])
-        lists = network.MeshNeighbours.from_edges(edges, int(tets.max()) + 3)
-        sources, offsets, degree = old_neighbours(edges, int(tets.max()) + 3)
-        self.assertTrue(same(lists.sources, sources) and same(lists.offsets, offsets) and same(lists.degree, degree))
+        lists = network.mesh_neighbours(edges, int(tets.max()) + 3)
+        sources, offsets = old_neighbours(edges, int(tets.max()) + 3)
+        self.assertTrue(same(lists[0], sources) and same(lists[1], offsets))
 
     def test_stable_order_and_distinct_nodes(self):
         rng = np.random.default_rng(12)
@@ -664,11 +664,10 @@ class TestHostFormsOnRandomInputs(HostFormChecks):
         vertex_count = 2 * node_count + 7
         self.assertGreater(vertex_count * vertex_count, 1 << 32)
         edges = np.concatenate([tets[:, pair] for pair in solver_module._TET_EDGES])
-        lists = network.MeshNeighbours.from_edges(edges, vertex_count)
-        sources, offsets, degree = old_neighbours(edges, vertex_count)
-        self.assertTrue(same(lists.sources, sources), "the neighbour lists differ")
-        self.assertTrue(same(lists.offsets, offsets), "the offsets of the neighbour lists differ")
-        self.assertTrue(same(lists.degree, degree), "the degrees differ")
+        lists = network.mesh_neighbours(edges, vertex_count)
+        sources, offsets = old_neighbours(edges, vertex_count)
+        self.assertTrue(same(lists[0], sources), "the neighbour lists differ")
+        self.assertTrue(same(lists[1], offsets), "the offsets of the neighbour lists differ")
         # Keys above 2^32 are among them: an edge between two of the highest vertices.
         self.assertGreater(int(edges.min(axis=1).max()) * vertex_count, 1 << 32)
         corners = tets.T.reshape(-1)

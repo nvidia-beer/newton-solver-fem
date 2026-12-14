@@ -35,7 +35,6 @@ update saturates its feature at ``SOFT_CLIP`` and leaves the outputs finite, and
 infinity, which is bounded like one that underflows. The update of a fixed vertex is zero in every case.
 """
 
-import dataclasses
 import itertools
 import numbers
 
@@ -43,9 +42,9 @@ import numpy as np
 import warp as wp
 
 from ....tensor_cores.mlp import activate
-from ....tensor_cores.stage import ACTIVATIONS, SLOT_READERS
+from ....tensor_cores.stage import ACTIVATIONS, LAYER_NORM_EPSILON, SLOT_READERS
 from ..declaration import FEATURE_COUNT
-from ..weights import LAYER_NORM_EPSILON, MIN_LOG_SCALE, NetworkWeights
+from ..weights import MIN_LOG_SCALE, NetworkWeights
 
 SOFT_CLIP = 10.0
 """Bound of every input feature: a feature ``u`` enters the network as ``SOFT_CLIP * tanh(u / SOFT_CLIP)``."""
@@ -60,86 +59,57 @@ SUM_BLOCK = 128
 """Vertices per partial sum of the two sums over vertices; a multiple of ``TILE``."""
 
 
-@dataclasses.dataclass(frozen=True, eq=False)
-class MeshNeighbours:
-    """Neighbour lists of one mesh as NumPy arrays (int32).
+def mesh_neighbours(edges: np.ndarray, vertex_count: int) -> tuple[np.ndarray, np.ndarray]:
+    """Neighbour lists of one mesh from its undirected ``edges`` of shape (M, 2): ``sources`` and ``offsets``, int32.
 
     Vertex ``i`` has the neighbours ``sources[offsets[i]:offsets[i + 1]]``: itself and every vertex it shares an
-    edge with, in ascending order. The lists are symmetric: ``j`` is in the list of ``i`` exactly when ``i`` is in
-    the list of ``j``. ``from_edges`` ensures that, and so must whoever fills the fields directly.
-
-    Two instances are equal only if they are the same object: the fields are arrays, which have no single truth
-    value to compare by.
+    edge with, in ascending order, so the mean over a list includes the vertex and a vertex without an edge has
+    itself as its only neighbour; ``offsets`` has shape (N + 1,) and ends with the total length. The lists are
+    symmetric: ``j`` is in the list of ``i`` exactly when ``i`` is in the list of ``j``. Each edge may appear once
+    or several times and in either direction. ``vertex_count`` is a positive integer of Python or of NumPy.
     """
-
-    sources: np.ndarray
-    """The lists one after the other, shape (sum of degree,)."""
-    offsets: np.ndarray
-    """Start of each list in ``sources`` and the total length, shape (N + 1,)."""
-    degree: np.ndarray
-    """Number of neighbours of each vertex, itself included, shape (N,)."""
-
-    @classmethod
-    def from_edges(cls, edges: np.ndarray, vertex_count: int) -> "MeshNeighbours":
-        """Build the lists of one mesh from undirected ``edges`` of shape (M, 2).
-
-        Each edge may appear once or several times and in either direction. Every vertex becomes its own neighbour,
-        so the mean over a list includes the vertex, and a vertex without an edge has itself as its only neighbour.
-        ``vertex_count`` is a positive integer of Python or of NumPy.
-        """
-        edges = np.asarray(edges)
-        if not isinstance(vertex_count, numbers.Integral) or vertex_count < 1:
-            raise ValueError(f"The vertex count must be a positive integer, got {vertex_count!r}.")
-        vertex_count = int(vertex_count)
-        if edges.ndim != 2 or edges.shape[1] != 2 or not np.issubdtype(edges.dtype, np.integer):
-            raise ValueError(f"Edges must be an integer array of shape (M, 2), got {edges.dtype} {edges.shape}.")
-        if edges.size and (edges.min() < 0 or edges.max() >= vertex_count):
-            raise ValueError(f"Edges must index the {vertex_count} vertices of the mesh.")
-        # A key ``row * vertex_count + column`` holds two vertices in one integer of 64 bits: it is below
-        # vertex_count^2, which passes 32 bits from 65,536 vertices on and stays below 2^62 for int32 indices.
-        kind = np.int64
-        scale = kind(vertex_count)
-        # One key per edge with its lower vertex first: sorted, the repeats of an edge are neighbours, whichever
-        # way they point. The tetrahedra of a solid name an inner edge about five times, so this sort is the
-        # long one and the lists are then built from a fifth of the keys.
-        first, second = edges[:, 0].astype(kind), edges[:, 1].astype(kind)
-        keys = np.minimum(first, second)
-        keys *= scale
-        keys += np.maximum(first, second)
-        keys.sort()
-        if len(keys):
-            fresh = np.empty(len(keys), dtype=np.bool_)
-            fresh[0] = True
-            np.not_equal(keys[1:], keys[:-1], out=fresh[1:])
-            keys = keys[fresh]
-        low, high = np.divmod(keys, scale)
-        # An edge from a vertex to itself adds nothing: every vertex is its own neighbour.
-        apart = low != high
-        if not apart.all():
-            low, high = low[apart], high[apart]
-        degree = np.bincount(low, minlength=vertex_count)
-        degree += np.bincount(high, minlength=vertex_count)
-        degree += 1
-        # One key per directed pair, each once: sorted, they order the lists by vertex and each list by neighbour.
-        vertices = np.arange(vertex_count, dtype=kind)
-        keys = np.concatenate((low * scale + high, high * scale + low, vertices * kind(vertex_count + 1)))
-        keys.sort()
-        # The row of every sorted key is known from the degrees, which leaves its column.
-        keys -= np.repeat(vertices * scale, degree)
-        offsets = np.zeros(vertex_count + 1, dtype=np.int32)
-        np.cumsum(degree, out=offsets[1:])
-        return cls(keys.astype(np.int32, copy=False), offsets, degree.astype(np.int32))
-
-    def table(self, rows: int, slots: int, unused: int) -> np.ndarray:
-        """The lists as a table, int32 of shape (rows, slots).
-
-        Row ``i`` starts with the neighbours of vertex ``i``; its other entries, and every row past the mesh, hold
-        ``unused``. ``rows`` is at least the vertex count and ``slots`` at least the largest degree.
-        """
-        table = np.full((rows, slots), unused, dtype=np.int32)
-        vertex = np.repeat(np.arange(len(self.degree)), self.degree)
-        table[vertex, np.arange(len(self.sources)) - self.offsets[vertex]] = self.sources
-        return table
+    edges = np.asarray(edges)
+    if not isinstance(vertex_count, numbers.Integral) or vertex_count < 1:
+        raise ValueError(f"The vertex count must be a positive integer, got {vertex_count!r}.")
+    vertex_count = int(vertex_count)
+    if edges.ndim != 2 or edges.shape[1] != 2 or not np.issubdtype(edges.dtype, np.integer):
+        raise ValueError(f"Edges must be an integer array of shape (M, 2), got {edges.dtype} {edges.shape}.")
+    if edges.size and (edges.min() < 0 or edges.max() >= vertex_count):
+        raise ValueError(f"Edges must index the {vertex_count} vertices of the mesh.")
+    # A key ``row * vertex_count + column`` holds two vertices in one integer of 64 bits: it is below
+    # vertex_count^2, which passes 32 bits from 65,536 vertices on and stays below 2^62 for int32 indices.
+    kind = np.int64
+    scale = kind(vertex_count)
+    # One key per edge with its lower vertex first: sorted, the repeats of an edge are neighbours, whichever
+    # way they point. The tetrahedra of a solid name an inner edge about five times, so this sort is the
+    # long one and the lists are then built from a fifth of the keys.
+    first, second = edges[:, 0].astype(kind), edges[:, 1].astype(kind)
+    keys = np.minimum(first, second)
+    keys *= scale
+    keys += np.maximum(first, second)
+    keys.sort()
+    if len(keys):
+        fresh = np.empty(len(keys), dtype=np.bool_)
+        fresh[0] = True
+        np.not_equal(keys[1:], keys[:-1], out=fresh[1:])
+        keys = keys[fresh]
+    low, high = np.divmod(keys, scale)
+    # An edge from a vertex to itself adds nothing: every vertex is its own neighbour.
+    apart = low != high
+    if not apart.all():
+        low, high = low[apart], high[apart]
+    degree = np.bincount(low, minlength=vertex_count)
+    degree += np.bincount(high, minlength=vertex_count)
+    degree += 1
+    # One key per directed pair, each once: sorted, they order the lists by vertex and each list by neighbour.
+    vertices = np.arange(vertex_count, dtype=kind)
+    keys = np.concatenate((low * scale + high, high * scale + low, vertices * kind(vertex_count + 1)))
+    keys.sort()
+    # The row of every sorted key is known from the degrees, which leaves its column.
+    keys -= np.repeat(vertices * scale, degree)
+    offsets = np.zeros(vertex_count + 1, dtype=np.int32)
+    np.cumsum(degree, out=offsets[1:])
+    return keys.astype(np.int32, copy=False), offsets
 
 
 def fixed_mask(fixed: np.ndarray) -> np.ndarray:
@@ -153,7 +123,7 @@ def fixed_mask(fixed: np.ndarray) -> np.ndarray:
 
 
 def check_buffers(
-    device, vertex_count: int, *, gradient, last_gradient, last_update, log_scale, update, new_log_scale
+    device, vertex_count: int, gradient, last_gradient, last_update, log_scale, update, new_log_scale
 ) -> None:
     """Check the Warp arrays of one evaluation on ``device`` for a mesh of ``vertex_count`` vertices.
 
@@ -197,8 +167,7 @@ def _tile_products(x: wp.array2d[wp.vec4], weight: wp.array2d[wp.vec4], bias: wp
     """Outputs ``4 chunk`` to ``4 chunk + 3`` of a linear layer for the four vertices of ``tile``.
 
     Row ``c`` of the result holds output ``4 chunk + c`` of the four vertices: its bias plus, over the inputs
-    ``k``, ``weight[k, chunk][c] * x[tile, k]``. The four rows are separate vectors while they are summed; as one
-    matrix the same sums took 1.6 times as long on the CPU.
+    ``k``, ``weight[k, chunk][c] * x[tile, k]``. The four rows are summed as separate vectors: a matrix took longer.
     """
     b = bias[chunk]
     total_0 = wp.vec4(b[0])
@@ -464,7 +433,7 @@ class ReferenceNetwork:
         self.device = device = wp.get_device(device)
         fixed = fixed_mask(fixed)
         self.vertex_count = count = len(fixed)
-        neighbours = MeshNeighbours.from_edges(edges, count)
+        sources, offsets = mesh_neighbours(edges, count)
         arrays = weights.arrays
         tiles = -(-count // TILE)
         blocks = -(-count // SUM_BLOCK)
@@ -490,8 +459,8 @@ class ReferenceNetwork:
                 wp.array(bias, dtype=dtype, device=device),
             )
 
-        self._offsets = wp.array(neighbours.offsets, dtype=wp.int32, device=device)
-        self._sources = wp.array(neighbours.sources, dtype=wp.int32, device=device)
+        self._offsets = wp.array(offsets, dtype=wp.int32, device=device)
+        self._sources = wp.array(sources, dtype=wp.int32, device=device)
         self._fixed = wp.array(fixed.astype(np.int32), dtype=wp.int32, device=device)
         self._squares = wp.zeros(blocks, dtype=wp.vec2d, device=device)
         self._rms = wp.zeros(1, dtype=wp.float32, device=device)
@@ -589,14 +558,7 @@ class ReferenceNetwork:
     def bind(self, *, gradient, last_gradient, last_update, log_scale, update, new_log_scale) -> None:
         """Set the Warp arrays ``evaluate`` reads and writes; see :func:`check_buffers` for types and shapes."""
         check_buffers(
-            self.device,
-            self.vertex_count,
-            gradient=gradient,
-            last_gradient=last_gradient,
-            last_update=last_update,
-            log_scale=log_scale,
-            update=update,
-            new_log_scale=new_log_scale,
+            self.device, self.vertex_count, gradient, last_gradient, last_update, log_scale, update, new_log_scale
         )
         count, fixed = self.vertex_count, self._fixed
         inputs = [gradient, last_gradient, last_update, log_scale, fixed, self._rms]

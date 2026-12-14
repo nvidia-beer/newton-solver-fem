@@ -18,9 +18,6 @@ FORMAT_VERSION = 2
 
 Version 1 held the width and the depth of the bundled family in place of the declaration; its files are read."""
 
-LAYER_NORM_EPSILON = 1.0e-5
-"""Variance offset of every LayerNorm, shared by all implementations of the network."""
-
 INITIAL_LOG_SCALE = math.log(1.0e-4)
 """Logarithm of the step scale [m] an episode starts from, per axis."""
 

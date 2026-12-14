@@ -76,6 +76,32 @@ def _matrix(
         values[first] += wp.diag(wp.vec3(0.0, 0.0, change))
 
 
+def _lumped_areas(positions: np.ndarray, triangles: np.ndarray) -> np.ndarray:
+    """Return the rest area [m²] that the boundary triangles give to the nodes, shape (N,), float64.
+
+    Each triangle gives one third of its area to each of its vertices; interior nodes receive zero.
+    ``positions`` [m] has the shape (N, 3) and ``triangles`` holds node indices, shape (F, 3).
+    """
+    if positions.ndim != 2 or positions.shape[1] != 3 or not np.isfinite(positions).all():
+        raise ValueError("The rest positions must be finite with shape (N, 3).")
+    if (
+        triangles.ndim != 2
+        or triangles.shape[1] != 3
+        or not np.issubdtype(triangles.dtype, np.integer)
+        or (triangles.size and (triangles.min() < 0 or triangles.max() >= len(positions)))
+    ):
+        raise ValueError(
+            "The triangles must be valid boundary triangles: integer node indices of shape (F, 3) inside the mesh."
+        )
+    corners = positions[triangles]
+    areas = np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1) / 2.0
+    if np.any(areas <= 0.0) or len(np.unique(np.sort(triangles, axis=1), axis=0)) != len(triangles):
+        raise ValueError("The surface triangles must be distinct and nondegenerate.")
+    lumped = np.zeros(len(positions), dtype=np.float64)
+    np.add.at(lumped, triangles.reshape(-1), np.repeat(areas / 3.0, 3))
+    return lumped
+
+
 class PlaneContact:
     """A frictionless floor using a finite surface penalty [N/m³].
 
@@ -97,25 +123,10 @@ class PlaneContact:
             raise ValueError("Plane contact requires a one-dimensional vec3 reference position array")
         self.device = reference_q.device
         self.height, self.surface_stiffness = float(height), float(stiffness)
-        positions = reference_q.numpy().astype(np.float64)
-        triangles = np.asarray(surface_triangles)
-        if (
-            not np.isfinite(positions).all()
-            or triangles.ndim != 2
-            or triangles.shape[1] != 3
-            or not np.issubdtype(triangles.dtype, np.integer)
-            or (triangles.size and (triangles.min() < 0 or triangles.max() >= len(positions)))
-        ):
-            raise ValueError("Plane contact requires finite reference positions and valid boundary triangles")
-        corners = positions[triangles]
-        areas = np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1) / 2.0
-        if np.any(areas <= 0) or len(np.unique(np.sort(triangles, axis=1), axis=0)) != len(triangles):
-            raise ValueError("Plane contact boundary triangles must be distinct and nondegenerate")
-        lumped = np.zeros(len(positions), dtype=np.float64)
-        np.add.at(lumped, triangles.reshape(-1), np.repeat(areas / 3.0, 3))
+        lumped = _lumped_areas(reference_q.numpy().astype(np.float64), np.asarray(surface_triangles))
         self.areas = wp.array(lumped, dtype=float, device=self.device)
         self.stiffness = wp.array(lumped * self.surface_stiffness, dtype=float, device=self.device)
-        self._matrix_diagonal = wp.zeros(len(positions), dtype=float, device=self.device)
+        self._matrix_diagonal = wp.zeros(len(lumped), dtype=float, device=self.device)
 
     def add_energy(self, q, energy):
         """Add floor energy [J], retaining Warp reverse-mode support."""

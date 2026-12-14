@@ -23,13 +23,11 @@ from ..contact.detection import SurfaceContactDetector
 from ..contact.embedded_contact import EmbeddedDivideAndTruncate, EmbeddedSelfContactPenalty, ProxyEmbedding
 from ..contact.embedded_surface import EmbeddedContactSurface
 from ..contact.self_contact import SelfContactPenalty
-from ..contact.surface import ContactSurface
+from ..contact.surface import _TET_EDGES, ContactSurface
 from ..contact.truncation import DivideAndTruncate
 from ..energy import IncrementalPotential
 from ..weights import INITIAL_LOG_SCALE, NetworkWeights
 from .network import ReferenceNetwork
-
-_TET_EDGES = ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))
 
 # The contact radius is compared with (1 - gamma) r_q, a product that binary rounding can leave a few ulps below
 # the decimal value the caller meant: (1 - 0.8) * 0.005 is 0.0009999999999999998.
@@ -45,7 +43,7 @@ _SUM_BLOCK = 128
 
 # Share of the gravity acceleration below which the gravity drop of the predictor fades in proportion to it.
 # A drop that follows the measured acceleration down to zero repeats in every later step what the iterations
-# once moved a vertex along gravity; see step 2 of SolverNeuralSoftOptimizer.
+# once moved a vertex along gravity; see docs/method.md, "Predictor and network".
 _DROP_KNEE = 0.5
 
 
@@ -265,8 +263,7 @@ class SelfContact:
             slowly, see :meth:`SolverNeuralSoftOptimizer.pair_list_overflow`.
         bvh_constructor: Constructor of the detector's two hierarchies: "sah", "median" or "lbvh". The
             tracked pairs do not depend on it. "sah" gives the shortest detections. "lbvh" builds faster on
-            CUDA, the detector of the Baymax surface in about 2.3 ms against 10.9 ms with "sah", and suits a
-            solver that is built anew after few detections, as one is at every cut.
+            CUDA and suits a solver that is built anew after few detections, as one is at every cut.
     """
 
     query_radius: float = 0.010
@@ -287,11 +284,8 @@ _NETWORKS = ("auto", "tensor_core", "float32")
 def _network_class(device, weights: NetworkWeights, network: str = "auto"):
     """Return the inference class for ``weights`` on ``device`` that the solver's ``network`` argument asks for.
 
-    ``"auto"`` returns the tensor-core kernels where they apply and their native code builds and loads. Where
-    they apply and it does not, the reason is given as a ``RuntimeWarning`` and the float32 kernels are returned.
-    ``"tensor_core"`` raises instead: ``ValueError`` where the kernels do not apply, with the reason, and
-    ``RuntimeError`` where they do not build. The ``tensor_cores`` package writes the stages of the declaration
-    as native CUDA code; ``"float32"``, and ``"auto"`` on the CPU, do not import the module that asks for it.
+    That argument states the rule. The ``tensor_cores`` package writes the stages of the declaration as native CUDA
+    code; ``"float32"``, and ``"auto"`` on the CPU, do not import the module that asks for it.
     """
     if network not in _NETWORKS:
         raise ValueError(f"The network must be one of {', '.join(map(repr, _NETWORKS))}, got {network!r}.")
@@ -303,7 +297,9 @@ def _network_class(device, weights: NetworkWeights, network: str = "auto"):
         tensor_core_network.check_support(device, weights)
         tensor_core_network.load_kernels(device, weights)
         return tensor_core_network.TensorCoreNetwork
-    if not tensor_core_network.supports(device, weights):
+    try:
+        tensor_core_network.check_support(device, weights)
+    except ValueError:
         return ReferenceNetwork
     try:
         tensor_core_network.load_kernels(device, weights)
@@ -421,23 +417,15 @@ class SolverNeuralSoftOptimizer(SolverBase):
     does, in this order:
 
     1. ``potential.begin_step`` with the incoming positions ``x`` and velocities ``v``.
-    2. Predictor: ``X0_i = x_i + h exp(-c h) v_i + h^2 clamp(a_i . g_hat, 0, |g|) min(1, s_i / 0.5) g_hat`` with
-       the acceleration ``a_i = (v_i - v_previous_i) / h`` of the previous step, the unit gravity direction
-       ``g_hat`` and ``s_i = max((v_i - exp(-c h) v_previous_i) . g_hat, 0) / (h |g|)``, the share of the
-       gravity acceleration that the previous step added to the damped inertia of the vertex. A vertex that
-       fell freely has ``v = exp(-c h) v_previous + h g`` and ``s = 1``: it takes the full gravity drop
-       ``h^2 |g|`` if ``c = 0`` or ``v_previous`` is against gravity. Otherwise its drop is smaller by
-       ``h (1 - exp(-c h)) v_previous . g_hat``, the damped part of the previous velocity, and it takes none
-       once ``v_previous`` reaches the speed at which damping balances gravity. A supported vertex and one
-       whose velocity only decayed have ``s = 0`` and take no drop. Below a share of 0.5 the drop fades in
-       proportion to ``s``. The next ``a`` contains the drop itself and what the iterations moved the vertex,
-       so a drop that followed ``a`` down to zero would repeat both in every later step. With the factor, where
-       nothing is truncated and ``v_previous`` is not against gravity, ``s_next <= max(2 s^2 + u, 0)`` for
-       ``s <= 0.5``, with ``u`` what the step adds to its predictor along gravity, over ``h^2 |g|``;
-       docs/method.md has the derivation and what was measured. ``v_previous`` are the velocities at the start
-       of the previous step, or ``v`` right after ``reset``, where ``a = 0``. Fixed vertices stay at ``x``.
-       ``g`` is the gravity of the vertex as the potential reads it, the entry of ``model.gravity`` of the
-       world of its particle.
+    2. Predictor: ``X0_i = x_i + h exp(-c h) v_i + h^2 clamp(a_i . g_hat, 0, |g|) min(1, s_i / 0.5) g_hat`` with the
+       acceleration ``a_i = (v_i - v_previous_i) / h`` of the previous step, the unit gravity direction ``g_hat`` and
+       ``s_i = max((v_i - exp(-c h) v_previous_i) . g_hat, 0) / (h |g|)``, the share of the gravity acceleration that
+       the previous step added to the damped inertia of the vertex. A supported vertex and one whose velocity only
+       decayed have ``s = 0`` and take no drop. Below a share of 0.5 the drop fades in proportion to ``s``;
+       docs/method.md, "Predictor and network", has the derivation and what was measured. ``v_previous`` are the
+       velocities at the start of the previous step, or ``v`` right after ``reset``, where ``a = 0``. Fixed vertices
+       stay at ``x``. ``g`` is the gravity of the vertex as the potential reads it, the entry of ``model.gravity`` of
+       the world of its particle.
     3. With truncation the predictor is projected from ``x``. If that uses up the travel radius of a surface
        vertex, the pairs are detected where the projection stopped and the rest of the way is projected once
        more, followed by one more detection if needed.
@@ -450,49 +438,36 @@ class SolverNeuralSoftOptimizer(SolverBase):
        the travel radius, or ``e L``, and the scale cannot grow until the positions overflow. A detection
        follows when the truncation asks for one.
 
-       On a model with cut fragments, tetrahedra with material whose ``model.cut_volume_fractions`` is below
-       1, the last of these iterations does two things more. A free node whose fragments keep less than a
-       tenth of the rest stiffness of their whole tetrahedra is soft. The network gives every node an update
-       of one size, a few percent or less of the way of a soft node to the minimiser of its own problem, so
-       such a node stays behind while the nodes around it move, its fragments flatten or stretch, and the
-       truncation then stops the other nodes of the flat ones. The soft nodes therefore take
-       ``potential.soft_node_steps``, a Newton step of the potential in each node alone, in place of their
-       rows of the update. And with truncation the proposal ``X + update`` passes ``potential.raise_volumes``
-       before it is truncated: one sweep of the projection of ``CutVolumeGuard`` moves the corners of a cut
-       fragment whose ``det F`` would fall below 0.05 back towards that value, because a fragment with a
-       small share of its tetrahedron cannot resist the nodes that it shares with larger ones. The sweep is
-       a safeguard and no bound: the truncation remains what keeps ``det F`` positive. The Newton step sees
-       the potential only: a soft node feels neither the self-contact penalty nor a gradient term, follows
-       the nodes around it that do, and keeps the force of those terms in :meth:`residual`. A model without
-       cut fragments launches neither and steps bit for bit as without them.
-    5. With ``balance_momentum``, in a step in which ``balance_gate`` is nonzero, one translation of every piece
-       along the balanced axes: ``X_i -= P sum_j m_j (X_j - x~_j) / sum_j m_j``, the sums over the particles
-       ``j`` of the piece of ``i``, with the inertial target ``x~_j = x_j + h exp(-c h) v_j + h^2 g``, the
-       masses of the model at construction and ``P`` the projection onto the balanced axes. These are
-       ``balance_axes``: by default the two axes of the floor with ``floor_stiffness`` and all three without.
-       Without self-contact a piece is a set of active particles that the tetrahedra of the solve connect: a
-       body, or a part that a cut separated from it. With self-contact all active particles are one piece.
-       Elasticity does not change under a translation of a piece, self-contact not under one of all
-       particles, and the floor not under one along it, so without gradient terms this is the exact minimiser
-       of the potential over these translations, and the momentum [kg m/s] of every piece along the balanced
-       axes obeys the equations of motion after the step, ``p_out = exp(-c h) p_in + h m g``, whatever the
-       iterations left undone. Two limits: the positions are single precision, so the velocity of the centre
-       of mass of a piece is off by up to ``ulp(|x|) / (2 h)`` per step and axis, ``x`` [m] being the
-       coordinates of the piece along the balanced axes, and that error accumulates: keep the solid near the
-       origin. And with self-contact, bodies that are not connected push each other through their pairs and
-       share the one translation: their total momentum is balanced, not that of each body. A translation
-       moves no vertex relative to another of its piece, up to one rounding of each coordinate: it changes
-       no guarded tetrahedron and, with self-contact, no pair, and takes nothing from the travel of the
-       truncation.
+       On a model with cut fragments, tetrahedra with material whose ``model.cut_volume_fractions`` is below 1, the last
+       of these iterations does two things more; docs/method.md, "Soft nodes and collapsing fragments", has the reasons.
+       The soft nodes, ``potential.soft_nodes``, take ``potential.soft_node_steps``, a Newton step of the potential in
+       each node alone, in place of their rows of the update. And with truncation the proposal ``X + update`` passes
+       ``potential.raise_volumes`` before it is truncated: one sweep of the projection of ``CutVolumeGuard`` moves the
+       corners of a cut fragment whose ``det F`` would fall below 0.05 back towards that value. The sweep is a safeguard
+       and no bound: the truncation remains what keeps ``det F`` positive. The Newton step sees the potential only: a
+       soft node feels neither the self-contact penalty nor a gradient term, follows the nodes around it that do, and
+       keeps the force of those terms in :meth:`residual`. A model without cut fragments launches neither and steps bit
+       for bit as without them.
+    5. With ``balance_momentum``, in a step in which ``balance_gate`` is nonzero, one translation of every piece along
+       the balanced axes: ``X_i -= P sum_j m_j (X_j - x~_j) / sum_j m_j``, the sums over the particles ``j`` of the
+       piece of ``i``, with the inertial target ``x~_j = x_j + h exp(-c h) v_j + h^2 g``, the masses of the model at
+       construction and ``P`` the projection onto the balanced axes, ``balance_axes``. Without self-contact a piece is a
+       set of active particles that the tetrahedra of the solve connect: a body, or a part that a cut separated from it.
+       With self-contact all active particles are one piece. Without gradient terms this is the exact minimiser of the
+       potential over these translations, and the momentum [kg m/s] of every piece along the balanced axes obeys the
+       equations of motion after the step, ``p_out = exp(-c h) p_in + h m g``, whatever the iterations left undone;
+       docs/method.md, "Step order and CUDA graphs", has the derivation, and ``balance_momentum`` and ``balance_axes``
+       below say what the caller answers for beside gradient terms. Two limits: the positions are single precision, so
+       the velocity of the centre of mass of a piece is off by up to ``ulp(|x|) / (2 h)`` per step and axis, ``x`` [m]
+       being the coordinates of the piece along the balanced axes, and that error accumulates: keep the solid near the
+       origin. And with self-contact, bodies that are not connected push each other through their pairs and share the
+       one translation: their total momentum is balanced, not that of each body. A translation moves no vertex relative
+       to another of its piece, up to one rounding of each coordinate: it changes no guarded tetrahedron and, with
+       self-contact, no pair, and takes nothing from the travel of the truncation.
 
-       Beside gradient terms the translations are the same, so after them the momentum of every piece along
-       the balanced axes is ``exp(-c h) p_in + h m g`` whatever the terms did: the balance cancels the net
-       force of the terms on the piece along those axes together with the impulse that the iterations left.
-       That is the equations of motion only for terms that do not change under a translation of a piece along
-       the balanced axes, such as a floor penalty whose normal is not balanced. While a term pushes along a
-       balanced axis, as a hold does while it is held, the caller sets ``balance_gate`` to 0. No piece is
-       translated in such a step: the term acts on the momentum, and so does the impulse that the iterations
-       left, for which nothing is guaranteed.
+       While a gradient term pushes along a balanced axis, as a hold does while it is held, the caller sets
+       ``balance_gate`` to 0. No piece is translated in such a step: the term acts on the momentum, and so does the
+       impulse that the iterations left, for which nothing is guaranteed.
     6. ``potential.finish_step``: ``v_out = (X - x) / h`` and ``q_out = X``.
 
     The history (last gradient, last update, step scale), the tracked pairs and their travel are carried from
@@ -591,23 +566,17 @@ class SolverNeuralSoftOptimizer(SolverBase):
             is balanced falls through that floor; the solver cannot check the axes against the terms. It
             needs ``balance_momentum`` and at least one axis, and it is refused where it names the up axis
             beside ``floor_stiffness``.
-        network: The kernels that evaluate the network. ``"auto"`` takes the tensor-core kernels where they
-            apply, on a CUDA device for which Warp compiles sm_80 or newer with a declaration within their
-            limits (``tensor_core_network.py`` names them), and the float32 kernels elsewhere; where the
-            tensor-core kernels apply and their native code does not build or load, it gives the reason as a
-            ``RuntimeWarning`` and takes the float32 kernels. ``"tensor_core"`` raises instead: ``ValueError``
-            with the reason where those kernels do not apply and ``RuntimeError`` where they do not build.
-            ``"float32"`` takes the float32 kernels, which also evaluate the weights beyond the float16 range
-            that the tensor-core kernels refuse.
-        state: The state that the first step starts from, or ``None`` for ``model.particle_q`` and
-            ``model.particle_qd``. Its ``particle_q`` [m] are the positions at which the surface pairs are
-            detected and its ``particle_qd`` [m/s] the velocities of the previous step, as after a
-            :meth:`reset` at this state, which then need not follow the construction: with self-contact it
-            would detect the pairs a second time. The detection of the construction is the first that
-            :meth:`contact_overflow` and :meth:`pair_list_overflow` count: a solver built at ``state`` counts
-            the one detection at that state, and a solver built without it and then :meth:`reset` also counts
-            the detection at ``model.particle_q``, whose pairs the reset replaced. ``state`` is not changed
-            and not kept.
+        network: The kernels that evaluate the network. ``"auto"`` takes the tensor-core kernels where they apply
+            (``tensor_core_network.py`` names their limits) and the float32 kernels elsewhere; where the tensor-core
+            kernels apply and their native code does not build or load, it gives the reason as a ``RuntimeWarning`` and
+            takes the float32 kernels. ``"tensor_core"`` raises instead: ``ValueError`` with the reason where those
+            kernels do not apply and ``RuntimeError`` where they do not build. ``"float32"`` takes the float32 kernels,
+            which also evaluate the weights beyond the float16 range that the tensor-core kernels refuse.
+        state: The state that the first step starts from, its ``particle_q`` [m] and ``particle_qd`` [m/s], or ``None``
+            for ``model.particle_q`` and ``model.particle_qd``. The solver starts as after a :meth:`reset` at this
+            state, which then need not follow the construction: with self-contact it would detect the pairs a second
+            time. The detection of the construction is the first that :meth:`contact_overflow` and
+            :meth:`pair_list_overflow` count. ``state`` is not changed and not kept.
 
     Attributes:
         potential: Incremental potential of the step.
@@ -796,7 +765,6 @@ class SolverNeuralSoftOptimizer(SolverBase):
         self._proposal = vectors() if self.truncation is not None else None
         self._log_scale = wp.zeros(3, dtype=wp.float32, device=device)
         self._new_log_scale = wp.zeros(3, dtype=wp.float32, device=device)
-        self._damped_dt = self.potential.dt * math.exp(-float(mass_damping) * self.potential.dt)
         self._gradient_terms = terms
         self._free = ~fixed
         self._q = self._qd = self._model_x = self._model_gradient = None
@@ -873,10 +841,9 @@ class SolverNeuralSoftOptimizer(SolverBase):
 
         potential.begin_step(q, qd)
         inputs = [q, qd, potential.fixed, potential._particle_world, self.model.gravity]
+        inputs += [potential.damped_dt, potential.dt]
         predicted = x if truncation is None else self._proposal
-        wp.launch(
-            _predict, count, [*inputs, self._damped_dt, potential.dt], [self._previous_qd, predicted], device=device
-        )
+        wp.launch(_predict, count, inputs, [self._previous_qd, predicted], device=device)
         if truncation is not None:
             truncation.project(potential.start, self._proposal, x)
             if self.contact is not None:
@@ -981,7 +948,7 @@ class SolverNeuralSoftOptimizer(SolverBase):
         detector = self.contact.detector
         # Converted before the counters are cleared: on the CPU the NumPy array is a view of them.
         vertex_triangle, edge_edge = (int(count) for count in detector.overflow.numpy())
-        detector.clear_overflow()
+        detector.overflow.zero_()
         return vertex_triangle, edge_edge
 
     def pair_list_overflow(self) -> int:
@@ -1067,22 +1034,12 @@ class SolverNeuralSoftOptimizer(SolverBase):
             # A target that the previous solver solved is a node copy whose material the cut removed and which
             # it gave to other material: it takes the row of its source like a copy that was not in use.
             source[targets] = source[sources]
-        # The cap is this solver's own: it lies below that of the previous one where only this one has
-        # self-contact.
+        # The cap is this solver's own: it lies below that of the previous one where only this one has self-contact.
         self._log_scale.assign(np.minimum(previous._log_scale.numpy(), np.float32(self._max_log_scale)))
-        source = source[rows]
-        wp.launch(
-            _take_history,
-            len(source),
-            [
-                wp.array(source, dtype=wp.int32, device=self.device),
-                previous._last_gradient,
-                previous._last_update,
-                previous._previous_qd,
-            ],
-            [self._last_gradient, self._last_update, self._previous_qd],
-            device=self.device,
-        )
+        source = wp.array(source[rows], dtype=wp.int32, device=self.device)
+        inputs = [source, previous._last_gradient, previous._last_update, previous._previous_qd]
+        outputs = [self._last_gradient, self._last_update, self._previous_qd]
+        wp.launch(_take_history, source.shape[0], inputs, outputs, device=self.device)
 
     def _restart(self, q: wp.array[wp.vec3], qd: wp.array[wp.vec3]) -> None:
         self._last_gradient.zero_()

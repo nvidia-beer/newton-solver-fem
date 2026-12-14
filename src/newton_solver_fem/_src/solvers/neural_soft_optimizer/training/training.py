@@ -935,8 +935,7 @@ class Episode:
     def _predict(self, out: wp.array[wp.vec3]) -> None:
         """Write the start iterate of the time step that begins at ``q`` and ``qd`` to ``out`` [m]."""
         scene, potential = self.scene, self.potential
-        damped_dt = scene.dt * math.exp(-scene.mass_damping * scene.dt)
-        inputs = [self.q, self.qd, self.qd_previous, potential.fixed, self.model.gravity, scene.dt, damped_dt]
+        inputs = [self.q, self.qd, self.qd_previous, potential.fixed, self.model.gravity, scene.dt, potential.damped_dt]
         wp.launch(_predict, potential.particle_count, inputs, [out], device=self.device)
 
     def _begin(self, start: wp.array[wp.vec3]) -> None:
@@ -945,7 +944,7 @@ class Episode:
         scene = self.scene
         self.potential.begin_step(self.q, self.qd)
         if self.contact is not None:
-            self.contact.detector.clear_overflow()
+            self.contact.detector.overflow.zero_()
             self.contact.detector.detect(start)
         time = (self.time_step + 1) * scene.dt
         self._spring_stiffness = scene.spring_stiffness if time <= scene.spring_release else 0.0

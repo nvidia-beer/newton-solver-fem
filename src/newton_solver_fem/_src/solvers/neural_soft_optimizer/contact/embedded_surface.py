@@ -24,15 +24,9 @@ import types
 import numpy as np
 import warp as wp
 
-from .detection import (
-    SurfaceContactDetector,
-    _row_contains,
-    edge_edge_separation,
-    positive_integer,
-    vertex_triangle_separation,
-)
+from .detection import _row_contains, edge_edge_separation, positive_integer, vertex_triangle_separation
 from .separators import ee_division_plane, vt_division_plane
-from .surface import _TET_EDGES, _follow, _row_offsets
+from .surface import _TET_EDGES, _detect, _follow, _recorded_pairs, _row_offsets
 
 # Weights within this distance are one binding, as in the cutting code (cutting/contact_topology.py).
 _WELD_TOLERANCE = 1.0e-6
@@ -93,9 +87,6 @@ _COINCIDING = 2.0e-7
 
 # A carried proxy must keep this share of the depth it had when it was created.
 _CARRIED_DEPTH = 0.999
-
-# First row capacity of the detections run here; it doubles until no pair is dropped.
-_ROW_CAPACITY = 32
 
 # Distance [m] that the ends of an edge must keep from the plane of a triangle, and the point where the edge meets
 # that plane from the three sides of the triangle, for the pair to count as a crossing in an audit. Proxy positions
@@ -173,41 +164,6 @@ def _first_largest(values, starts, run):
     """Return the index of the first largest value of every run."""
     hits = np.flatnonzero(values == np.maximum.reduceat(values, starts)[run])
     return hits[np.concatenate(([True], run[hits][1:] != run[hits][:-1]))]
-
-
-def _recorded_pairs(pairs, count):
-    """Return (row, entry) of the valid entries of detector rows, in row order.
-
-    ``pairs`` (R, K) and ``count`` (R,) are the device arrays of a detector; the rows are read back only when
-    one of them holds an entry.
-    """
-    count = count.numpy()
-    if not count.any():
-        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
-    pairs = pairs.numpy()
-    valid = np.arange(pairs.shape[1]) < count[:, None]
-    return np.nonzero(valid)[0], pairs[valid]
-
-
-def _detect(surface, positions, radius, detector=None):
-    """Return a detector of ``surface`` that holds every unfiltered pair closer than ``radius`` [m] at ``positions``.
-
-    ``detector`` is the one an earlier call returned for the surface: it reads the filters that the surface has
-    now and takes the new radius, so one detector serves several detections; a new one with rows twice as long
-    takes its place when a row was full. The hierarchies are built by "lbvh", the fastest to build; the recorded
-    rows do not depend on the constructor.
-    """
-    capacity = _ROW_CAPACITY
-    while True:
-        if detector is None:
-            detector = SurfaceContactDetector(
-                surface, radius, vt_capacity=capacity, ee_capacity=capacity, bvh_constructor="lbvh"
-            )
-        detector.query_radius = float(radius)
-        detector.detect(positions)
-        if not detector.overflow.numpy().any():
-            return detector
-        detector, capacity = None, 2 * detector.vt_capacity
 
 
 def canonical_bindings(nodes, weights):
@@ -403,12 +359,7 @@ def same_material_ee(nodes, weights):
 
 
 @wp.kernel(enable_backward=False)
-def _embed(
-    q: wp.array[wp.vec3],
-    nodes: wp.array2d[wp.int32],
-    weights: wp.array[wp.vec4],
-    x: wp.array[wp.vec3],
-):
+def _embed(q: wp.array[wp.vec3], nodes: wp.array2d[wp.int32], weights: wp.array[wp.vec4], x: wp.array[wp.vec3]):
     vertex = wp.tid()
     weight = weights[vertex]
     point = wp.vec3(0.0)
@@ -557,10 +508,7 @@ def _audit_crossings(
 
 @wp.kernel(enable_backward=False)
 def _audit_winding(
-    x: wp.array[wp.vec3],
-    faces: wp.array[wp.vec3i],
-    touching: wp.float64,
-    winding: wp.array[wp.float64],
+    x: wp.array[wp.vec3], faces: wp.array[wp.vec3i], touching: wp.float64, winding: wp.array[wp.float64]
 ):
     vertex = wp.tid()
     p = wp.vec3d(x[vertex])
@@ -658,35 +606,24 @@ class EmbeddedContactSurface:
     - ``u`` is built from rest planes: those of the faces at the vertex, where a cut face asks the point
       ``x + u`` to lie ``proxy_depth`` behind it and an original boundary face asks it not to lie in front, and
       those of the cut faces of the vertex's own side that pass it closely without holding it, see
-      :meth:`_nearby_walls`. Up to three planes are chosen, each the one that the step so far violates most, a
-      cut face by more than 2 % of the depth and a boundary face by more than 1e-8 m, and ``u`` is the shortest
-      step that meets the chosen planes with equality: on a flat lip the inward normal times the depth, on the
-      rim under a sharp angle a slide along the boundary, on the line where two cuts meet a step behind both.
-      A fourth plane is not kept. A cut face at the vertex may then be short of its depth, which
-      ``proxy_depths`` reports, and the point may lie in front of the plane of an original boundary face at the
-      vertex; the next rule still keeps it in material.
-      ``u`` is at most ``4 proxy_depth`` long; a longer one is shortened and the depth is lost.
-    - ``t = min(1, T / 3)``: ``T`` is how far the ray ``x + t u`` stays inside the material of the fragments that
-      share a node with the vertex. A proxy therefore lies inside the clipped material of a fragment of its own
-      side and at most a third of the way through it, so the two faces of a thin flap keep a third of its
-      thickness between their proxies.
-    - The proxy is bound to the four nodes of the fragment whose material holds it, with its barycentric weights
-      there, which are nonnegative and sum to one.
-    - The rest state of all proxies is then tested with the filters by identity, material point and rings: for
-      an edge that passes through a triangle while no filter excludes an end of the edge against the triangle,
-      and for a pair that no filter excludes whose proxies are closer than 2e-7 m while its primitives do not
-      touch on the published surface. The proxies of the vertices involved get half their step, and what
-      :meth:`_locate` allows of it, in up to four rounds; those that still take part afterwards go back to their
-      vertices. ``shortened`` marks them.
+      :meth:`_nearby_walls`. :meth:`_steps` chooses up to three of these planes, and ``u`` is the shortest step
+      that meets them with equality: on a flat lip the inward normal times the depth, on the rim under a sharp
+      angle a slide along the boundary, on the line where two cuts meet a step behind both. A fourth plane is
+      not kept. A cut face at the vertex may then be short of its depth, which ``proxy_depths`` reports, and the
+      point may lie in front of the plane of an original boundary face at the vertex; the next rule still keeps
+      it in material. A step longer than 4 depths (``_STEP_CAP``) is shortened and the depth is lost.
+    - ``t = min(1, T / 3)`` and the four nodes and weights of the proxy come from :meth:`_locate`. ``T`` is how
+      far the ray ``x + t u`` stays inside the material of the vertex's side: a proxy goes at most a third of
+      the way through it, so the two faces of a thin flap keep a third of its thickness between their proxies.
+    - The rest state of all proxies is then tested with the filters by identity, material point and rings.
+      :meth:`_untangle` shortens the proxies that take part in a tangle, see :meth:`_rest_tangles`, or takes
+      them back to their vertices; ``shortened`` marks them.
 
-    A vertex is a crack-front vertex (class ``VERTEX_FRONT``) when it carries both lips of a zero-width cut: two
-    cut faces with opposed rest normals, every corner of each within 1e-6 m of the rest plane of the other. It is
-    one material point of both sides and cannot be recessed into either. It keeps its place in the cut; if it
-    also carries a face of another cut it is recessed from that one within the plane of the first. The two faces
-    of a wedge of material between two cuts that meet under an angle are no lips: at 3 degrees they leave each
-    other's plane by 1e-6 m within 19 micrometres of the vertex, and the tip of the wedge is recessed as far as
-    its material allows. Only faces that stay within 1e-6 m of one plane over their whole extent are taken for
-    lips, which for faces of 30 mm is an angle below 0.002 degrees.
+    A crack-front vertex (class ``VERTEX_FRONT``) carries both lips of a zero-width cut, see :meth:`_constraints`.
+    It is one material point of both sides and cannot be recessed into either: it stays in the plane of the cut.
+    The two faces of a wedge of material between two cuts that meet under an angle are no lips, and the tip of
+    the wedge is recessed as far as its material allows. Only faces that stay within 1e-6 m of one plane over
+    their whole extent are taken for lips, which for faces of 30 mm is an angle below 0.002 degrees.
 
     What is guaranteed, in exact arithmetic and for rest coordinates: weights are nonnegative and sum to one; a
     proxy lies in the closure of the material of a fragment that shares a node with its vertex, on the inner
@@ -710,41 +647,32 @@ class EmbeddedContactSurface:
     **Proxies across cuts.** With ``previous``, a vertex whose binding existed on the previous surface keeps its
     proxy as a material point: the rest position of the old proxy is located again in the fragments of the
     vertex's side, and where a fragment with the old four nodes holds it, the old nodes and weights are kept
-    unchanged. A proxy is created anew only if the vertex was not recessed before, if the old position lies
-    behind the cut faces now at the vertex at less than 0.999 of its depth when it was created, if it lies off
-    the plane of a cut whose two lips the vertex now carries, if it misses what a cut face that now passes the
-    vertex asks by 2 % of the depth more than when it was created, or if the material of the vertex's side no
-    longer continues for three times the old step, the rule ``T / 3`` above. A kept proxy that the test of the
-    rest state then shortens is no longer the old material point, and ``carried`` is cleared for it.
-    ``clone_sources`` maps the node copies made since ``previous`` to their sources, so that a vertex whose
-    nodes were copied is recognised.
+    unchanged. A proxy is created anew only if the vertex was not recessed before or if the old position fails
+    one of the four tests of :meth:`_recess`: its depth, the plane of a cut at a crack front, the walls that now
+    pass the vertex and the rule ``T / 3`` above. A kept proxy that the test of the rest state then shortens is
+    no longer the old material point, and ``carried`` is cleared for it. ``clone_sources`` maps the node copies
+    made since ``previous`` to their sources, so that a vertex whose nodes were copied is recognised.
 
     **Filters.** A vertex-triangle pair (v, f) is excluded when v is a vertex of f (identity by welded vertex),
     when v and f share a material point, or when a vertex of f is within ``filter_rings - 1`` hops of v. An
     edge-edge pair is excluded when the edges share a welded vertex or a material point, or when a vertex of one
     is within ``filter_rings - 1`` hops of a vertex of the other. Hops are counted on the six edges of every
     unclipped fragment (volume fraction one), on the edges of the welded surface, and through the material of
-    clipped fragments: between two nodes that lie in the material of one fragment, and between a surface vertex
-    bound to several nodes and those of them that lie in the material of the fragment of one of its triangles.
-    A node lies in the material of a clipped fragment when its rest position is behind the plane of every usable
-    cut face of the fragment; a clipped fragment without such a face counts its four nodes: where it is a piece
-    of a tetrahedron beyond the end of an incision, all pieces keep its four nodes, so the cut cannot open
-    inside it. At a ``VERTEX_FRONT`` vertex the triangles are split by the side of the cut they lie on, and a
-    hop along a triangle reaches that vertex only for triangles of the same side; a hop along a tetrahedron edge
-    does not reach it. A lip of the cut at the vertex, a face that has a coincident opposed face there, lies on
-    the side its rest normal points away from; the normal is compared by its sign along that of the largest lip
-    at the vertex. Any other triangle at the vertex belongs to the side its centroid lies on. The sign is right
-    while two faces of one lip at the vertex are kinked against each other by less than a right angle at rest; a
-    cut made in a deformed state is kinked there. Next to a crack front the opposite lips are then pairs, while
-    neighbours on one lip are not. The hops through a tetrahedron in which the cut ends exclude the pair of
-    opposite lip edges that start at two of its nodes. With three rings the lips within two hops of a
-    crack-front vertex are excluded as well; :attr:`SurfaceAudit.lip_vt_filtered` and ``lip_ee_filtered`` count
-    what a surface excludes. An edge between two crack-front vertices belongs to both lips, and the rings exclude
-    its pairs with the edges of either lip around it. An edge of one lip, one hop from the front, can therefore
-    pass that front edge and cut the triangle of the other lip that hangs on it, while the vertex-triangle pairs
-    between the two are kept. Pairs that share a material point are found among the pairs closer than 1e-6 m on
-    the published surface at rest. On a body without cut faces the filters are those of ``ContactSurface`` for
-    the same rings and rest exclusion.
+    clipped fragments, see :meth:`_material_links`. At a ``VERTEX_FRONT`` vertex the triangles are split by the
+    side of the cut they lie on, and a hop along a triangle reaches that vertex only for triangles of the same
+    side; a hop along a tetrahedron edge does not reach it. :meth:`_ring_filter` reads the side of a lip from
+    the sign of its rest normal along that of the largest lip at the vertex, which is right while two faces of
+    one lip at the vertex are kinked against each other by less than a right angle at rest; a cut made in a
+    deformed state is kinked there. Next to a crack front the opposite lips are then pairs, while neighbours on
+    one lip are not. The hops through a tetrahedron in which the cut ends exclude the pair of opposite lip edges
+    that start at two of its nodes. With three rings the lips within two hops of a crack-front vertex are
+    excluded as well; :attr:`SurfaceAudit.lip_vt_filtered` and ``lip_ee_filtered`` count what a surface
+    excludes. An edge between two crack-front vertices belongs to both lips, and the rings exclude its pairs
+    with the edges of either lip around it. An edge of one lip, one hop from the front, can therefore pass that
+    front edge and cut the triangle of the other lip that hangs on it, while the vertex-triangle pairs between
+    the two are kept. Pairs that share a material point are found among the pairs closer than 1e-6 m on the
+    published surface at rest. On a body without cut faces the filters are those of ``ContactSurface`` for the
+    same rings and rest exclusion.
 
     The rest exclusion is one detection at the rest positions of the proxies; without cut faces these are the
     vertices, and the excluded pairs are those of ``ContactSurface``. With cut faces the radius must stay below
@@ -1017,8 +945,20 @@ class EmbeddedContactSurface:
         depth = np.where(is_cut, self.proxy_depth, 0.0)
         tolerance = np.where(is_cut, _ACTIVE_TOLERANCE * self.proxy_depth, _PLANE_SLACK)
 
+        # Index the fragments by the nodes of the cut-face vertices and the usable cut faces by fragment.
+        pool, tets = len(self._rest), self._tets
+        support = self._key_nodes[on_cut]
+        needed = np.zeros(pool, dtype=bool)
+        needed[support[support >= 0]] = True
+        fragment, corner = np.nonzero(needed[tets])
+        node = tets[fragment, corner]
+        order = np.argsort(node, kind="stable")
+        self._node_offsets, self._node_fragments = _row_offsets(node[order], pool), fragment[order]
+        cut_walls = np.flatnonzero(self._cut_face & self._usable)
+        order = np.argsort(self.face_fragments[cut_walls], kind="stable")
+        self._wall_offsets = _row_offsets(self.face_fragments[cut_walls][order], len(tets))
+        self._walls = cut_walls[order]
         # The cut faces that pass a vertex without holding it give rows of their own.
-        self._candidates()
         runs, walls, behind = self._nearby_walls(rows[starts], cut_offsets, normal[entries])
         own = len(rows)
         rows = np.concatenate((rows, rows[starts][runs]))
@@ -1155,21 +1095,6 @@ class EmbeddedContactSurface:
         steps *= stretch[:, None]
         return steps, np.where(inward, least * stretch, 0.0)
 
-    def _candidates(self):
-        """Index the fragments by the nodes of the cut-face vertices and the usable cut faces by fragment."""
-        pool, tets = len(self._rest), self._tets
-        support = self._key_nodes[self._on_cut]
-        needed = np.zeros(pool, dtype=bool)
-        needed[support[support >= 0]] = True
-        fragment, corner = np.nonzero(needed[tets])
-        node = tets[fragment, corner]
-        order = np.argsort(node, kind="stable")
-        self._node_offsets, self._node_fragments = _row_offsets(node[order], pool), fragment[order]
-        walls = np.flatnonzero(self._cut_face & self._usable)
-        order = np.argsort(self.face_fragments[walls], kind="stable")
-        self._wall_offsets = _row_offsets(self.face_fragments[walls][order], len(tets))
-        self._walls = walls[order]
-
     def _fragments_of(self, vertices):
         """Return the pairs (index into ``vertices``, fragment) of the fragments that hold a node of a binding.
 
@@ -1304,8 +1229,8 @@ class EmbeddedContactSurface:
             steps[known] = previous._proxy_rest[old] - self._true_rest[rows.vertices[known]]
             # The old proxy must lie as deep behind the cut faces now at the vertex as when it was created, in
             # the plane of a cut whose two lips the vertex now carries, no nearer to the walls that now pass
-            # the vertex than it was allowed then, and no further into the material of its side than a new
-            # proxy would go.
+            # the vertex than it was allowed then plus _ACTIVE_TOLERANCE depths, and no further into the
+            # material of its side than a new proxy would go (_ROOM times its step must still lie inside).
             depth = self._least_depth(steps)[known]
             keeps = np.isfinite(depth) & (depth >= _CARRIED_DEPTH * previous.proxy_depths[old])
             off_plane = np.einsum("ni,ni->n", steps[known], self._slit_normal[rows.vertices[known]])
@@ -1476,9 +1401,9 @@ class EmbeddedContactSurface:
             turned = np.einsum("ni,ni->n", self._unit[at_front], normal)
             lip = self._slit_corner[at_front, corner]
             beyond = np.einsum("ni,ni->n", centre[at_front] - self._true_rest[vertex[at_front]], normal)
-            # The material of a lip of the cut lies behind it, whatever the angle its rest plane makes with the
-            # largest lip at the vertex (a cut made in a deformed state is kinked at rest); another triangle
-            # belongs to the side it lies on.
+            # The material of a lip of the cut lies behind it, read from its rest normal along that of the
+            # largest lip at the vertex: right while the two are kinked by less than a right angle (a cut made
+            # in a deformed state is kinked at rest). Another triangle belongs to the side of its centroid.
             minus = np.where(lip, turned > 0.0, beyond < 0.0)
             face_hops[at_front[minus], corner] = far[vertex[at_front[minus]]]
 

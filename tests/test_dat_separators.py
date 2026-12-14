@@ -12,8 +12,8 @@ import warp as wp
 from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.detection import vertex_triangle_separation
 from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.separators import (
     ee_division_plane,
+    pair_separation_eps,
     plane_truncation_t,
-    separation_eps,
     triangle_closest_point,
     vt_division_plane,
 )
@@ -63,7 +63,9 @@ def _divide(
 
 @wp.kernel(enable_backward=False)
 def _eps_of(scale: wp.array[float], eps: wp.array[float]):
-    eps[wp.tid()] = separation_eps(scale[wp.tid()])
+    # A pair whose largest coordinate, of either sign, is the scale.
+    origin = wp.vec3(0.0)
+    eps[wp.tid()] = pair_separation_eps(origin, origin, wp.vec3(0.0, -scale[wp.tid()], 0.0), origin)
 
 
 @wp.kernel(enable_backward=False)

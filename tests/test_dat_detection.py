@@ -236,7 +236,7 @@ class TestSurfaceContactDetector(unittest.TestCase):
         self.assertGreater(self.assert_list_holds_the_rows(tight), 400)
         tight.detect(x)
         np.testing.assert_array_equal(tight.overflow.numpy(), np.multiply(dropped, 2))
-        tight.clear_overflow()
+        tight.overflow.zero_()
         np.testing.assert_array_equal(tight.overflow.numpy(), 0)
 
     def test_rows_depend_on_the_positions_and_not_on_earlier_detections(self):
@@ -375,7 +375,7 @@ class TestSurfaceContactDetector(unittest.TestCase):
                     self.assertEqual(len(set(listed)), len(listed))
                     self.assertLessEqual(set(listed), pairs)
                     self.assertEqual(len(listed), min(capacity, total))
-                short.clear_overflow()
+                short.overflow.zero_()
                 self.assertEqual(int(short.list_overflow.numpy()[0]), 2 * overflows)
         # Whichever row comes to stand across the end of the list or to start right behind it, one row counts
         # the overflow: the rows hold 1 to 33 pairs, so some of these lists end exactly with a row.

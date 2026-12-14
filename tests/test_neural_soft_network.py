@@ -27,9 +27,9 @@ from newton_solver_fem._src.solvers.neural_soft_optimizer import declaration as 
 from newton_solver_fem._src.solvers.neural_soft_optimizer.declaration import NetworkDeclaration
 from newton_solver_fem._src.solvers.neural_soft_optimizer.inference.network import (
     SUM_BLOCK,
-    MeshNeighbours,
     ReferenceNetwork,
     fixed_mask,
+    mesh_neighbours,
 )
 from newton_solver_fem._src.solvers.neural_soft_optimizer.weights import (
     FORMAT_VERSION,
@@ -456,54 +456,31 @@ class TestNetworkWeights(unittest.TestCase):
 
 class TestMeshNeighbours(unittest.TestCase):
     def test_each_list_holds_the_vertex_and_its_edge_neighbours_in_ascending_order(self):
-        neighbours = MeshNeighbours.from_edges(TINY_EDGES, 6)
-        np.testing.assert_array_equal(neighbours.degree, [len(row) for row in TINY_ROWS])
-        np.testing.assert_array_equal(neighbours.offsets, np.cumsum([0] + [len(row) for row in TINY_ROWS]))
-        np.testing.assert_array_equal(neighbours.sources, np.concatenate(TINY_ROWS))
-        for name in ("sources", "offsets", "degree"):
-            self.assertEqual(getattr(neighbours, name).dtype, np.int32, name)
-
-    def test_the_table_fills_unused_slots_and_rows_past_the_mesh_with_the_given_entry(self):
-        neighbours = MeshNeighbours.from_edges(TINY_EDGES, 6)
-        table = neighbours.table(8, 5, 9)
-        self.assertEqual((table.shape, table.dtype), ((8, 5), np.int32))
-        for vertex, row in enumerate(TINY_ROWS):
-            np.testing.assert_array_equal(table[vertex], row + [9] * (5 - len(row)))
-        np.testing.assert_array_equal(table[6:], 9)
-        # The smallest table: as many rows as vertices and as many slots as the longest list.
-        np.testing.assert_array_equal(neighbours.table(6, 4, -1), table[:6, :4] - 10 * (table[:6, :4] == 9))
+        sources, offsets = mesh_neighbours(TINY_EDGES, 6)
+        np.testing.assert_array_equal(offsets, np.cumsum([0] + [len(row) for row in TINY_ROWS]))
+        np.testing.assert_array_equal(sources, np.concatenate(TINY_ROWS))
+        self.assertEqual((sources.dtype, offsets.dtype), (np.int32, np.int32))
 
     def test_invalid_edges_are_rejected(self):
         with self.assertRaisesRegex(ValueError, "index the 3 vertices"):
-            MeshNeighbours.from_edges(np.array([[0, 3]]), 3)
+            mesh_neighbours(np.array([[0, 3]]), 3)
         with self.assertRaisesRegex(ValueError, "index the 3 vertices"):
-            MeshNeighbours.from_edges(np.array([[-1, 2]]), 3)
+            mesh_neighbours(np.array([[-1, 2]]), 3)
         with self.assertRaisesRegex(ValueError, "shape"):
-            MeshNeighbours.from_edges(np.array([0, 1, 2]), 3)
+            mesh_neighbours(np.array([0, 1, 2]), 3)
         with self.assertRaisesRegex(ValueError, "integer"):
-            MeshNeighbours.from_edges(np.array([[0.0, 1.0]]), 3)
+            mesh_neighbours(np.array([[0.0, 1.0]]), 3)
         with self.assertRaisesRegex(ValueError, "positive"):
-            MeshNeighbours.from_edges(np.empty((0, 2), dtype=np.int32), 0)
+            mesh_neighbours(np.empty((0, 2), dtype=np.int32), 0)
         with self.assertRaisesRegex(ValueError, "positive integer"):
-            MeshNeighbours.from_edges(TINY_EDGES, 6.0)
+            mesh_neighbours(TINY_EDGES, 6.0)
 
     def test_vertex_count_may_be_a_numpy_integer(self):
         # The usual way to count the vertices of an edge list.
         count = TINY_EDGES.max() + 1
         self.assertIsInstance(count, np.integer)
-        neighbours = MeshNeighbours.from_edges(TINY_EDGES, count)
-        counted = MeshNeighbours.from_edges(TINY_EDGES, 5)
-        for name in ("sources", "offsets", "degree"):
-            np.testing.assert_array_equal(getattr(neighbours, name), getattr(counted, name), err_msg=name)
-
-    def test_instances_compare_and_hash_by_identity(self):
-        first = MeshNeighbours.from_edges(TINY_EDGES, 6)
-        second = MeshNeighbours.from_edges(TINY_EDGES, 6)
-        # A comparison field by field would ask arrays for one truth value and raise.
-        self.assertTrue(first == first)
-        self.assertFalse(first == second)
-        self.assertTrue(first != second)
-        self.assertEqual(len({first, second, first}), 2)
+        for lists, counted in zip(mesh_neighbours(TINY_EDGES, count), mesh_neighbours(TINY_EDGES, 5), strict=True):
+            np.testing.assert_array_equal(lists, counted)
 
     def test_the_fixed_mask_is_a_non_empty_boolean_vector(self):
         mask = np.array([True, False, False])

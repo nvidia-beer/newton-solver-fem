@@ -1,11 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 #
-# The elastic density is the smooth branch of this package's SolverFEM
-# tetrahedron kernel, which comes from Newton's stable Neo-Hookean tetrahedra
-# (Apache-2.0). The incremental potential with its damped inertial predictor
-# and the element gradient V P Dm^-T from cofactor columns follow NeDO
-# (nedo/energy, Apache-2.0).
+# The elastic density is the smooth branch of this package's SolverFEM tetrahedron kernel, which comes from Newton's
+# stable Neo-Hookean tetrahedra (Apache-2.0). The incremental potential with its damped inertial predictor and the
+# element gradient V P Dm^-T from cofactor columns follow NeDO (nedo/energy, Apache-2.0).
 """Incremental potential of one implicit Euler step of a tetrahedral solid, with its nodal gradient."""
 
 import math
@@ -14,6 +12,7 @@ import numpy as np
 import warp as wp
 from newton import Model, ParticleFlags
 
+from ...cutting.plane_contact import _lumped_areas
 from ...cutting.volume_guard import _longest_edge
 
 # The energy adds in double precision to this many partial sums, so that the threads do not wait for one target.
@@ -50,11 +49,7 @@ def _begin_step(
 
 @wp.kernel(enable_backward=False)
 def _finish_step(
-    x: wp.array[wp.vec3],
-    start: wp.array[wp.vec3],
-    fixed: wp.array[wp.int32],
-    inverse_dt: float,
-    qd: wp.array[wp.vec3],
+    x: wp.array[wp.vec3], start: wp.array[wp.vec3], fixed: wp.array[wp.int32], inverse_dt: float, qd: wp.array[wp.vec3]
 ):
     i = wp.tid()
     if fixed[i] != 0:
@@ -317,10 +312,7 @@ def _sum_volume_requests(
 
 @wp.kernel(enable_backward=False)
 def _apply_volume_corrections(
-    correction: wp.array[wp.vec3],
-    most_asks: wp.array[wp.int32],
-    nodes: wp.array[wp.int32],
-    x: wp.array[wp.vec3],
+    correction: wp.array[wp.vec3], most_asks: wp.array[wp.int32], nodes: wp.array[wp.int32], x: wp.array[wp.vec3]
 ):
     k = wp.tid()
     if most_asks[0] > 0:
@@ -380,119 +372,77 @@ def area_lumped_stiffness(rest_positions, surface_triangles, stiffness: float) -
     """
     if not math.isfinite(stiffness) or stiffness < 0.0:
         raise ValueError("The surface stiffness must be finite and nonnegative.")
-    positions = _host(rest_positions, np.float64)
-    triangles = _host(surface_triangles, None)
-    if positions.ndim != 2 or positions.shape[1] != 3 or not np.isfinite(positions).all():
-        raise ValueError("The rest positions must be finite with shape (N, 3).")
-    if (
-        triangles.ndim != 2
-        or triangles.shape[1] != 3
-        or not np.issubdtype(triangles.dtype, np.integer)
-        or (triangles.size and (triangles.min() < 0 or triangles.max() >= len(positions)))
-    ):
-        raise ValueError("The surface triangles must be integer node indices of shape (F, 3) inside the mesh.")
-    corners = positions[triangles]
-    areas = np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1) / 2.0
-    if np.any(areas <= 0.0) or len(np.unique(np.sort(triangles, axis=1), axis=0)) != len(triangles):
-        raise ValueError("The surface triangles must be distinct and nondegenerate.")
-    lumped = np.zeros(len(positions), dtype=np.float64)
-    np.add.at(lumped, triangles.reshape(-1), np.repeat(areas / 3.0, 3))
-    return lumped * float(stiffness)
+    return _lumped_areas(_host(rest_positions, np.float64), _host(surface_triangles, None)) * float(stiffness)
 
 
 class IncrementalPotential:
     """Incremental potential ``G(X)`` [J] of one implicit Euler step and its nodal gradient [N].
 
-    ``G(X) = sum_i m_i/(2 h^2) |X_i - x_i - d_i|^2 + sum_e V_e psi(F_e(X))
-    + 1/2 sum_i k_i min(n.X_i - height, 0)^2``
+    ``G(X) = sum_i m_i/(2 h^2) |X_i - x_i - d_i|^2 + sum_e V_e psi(F_e(X)) + 1/2 sum_i k_i min(n.X_i - height, 0)^2``
 
-    ``x`` are the positions at the start of the step and
-    ``d_i = h exp(-c h) v_i + h^2 g_i`` is the inertial displacement for the
-    velocities ``v`` at the start of the step, the mass damping ``c`` and the
-    gravity ``g_i`` of the world of particle ``i``. As in Newton's solvers
-    that is the entry ``model.particle_world[i]`` of ``model.gravity``, and
-    the last entry for a particle of no world. ``model.gravity`` is read on
-    the device at every ``begin_step``. A minimiser of ``G`` is the end
-    position of the step.
+    ``x`` are the positions at the start of the step and ``d_i = h exp(-c h) v_i + h^2 g_i`` is the inertial
+    displacement for the velocities ``v`` at the start of the step, the mass damping ``c`` and the gravity ``g_i`` of
+    the world of particle ``i``. As in Newton's solvers that is the entry ``model.particle_world[i]`` of
+    ``model.gravity``, and the last entry for a particle of no world. ``model.gravity`` is read on the device at every
+    ``begin_step``. A minimiser of ``G`` is the end position of the step.
 
-    The elastic density is the stable Neo-Hookean one of ``SolverFEM`` on its
-    smooth branch, without its stretch clamp and its volume floor:
-    ``psi(F) = mu/2 (I_C - 3) - mu/2 log(I_C + 1) + lambda/2 (J - alpha)^2 + psi_0``
-    with ``I_C = |F|_F^2``, ``J = det F``, ``alpha = 1 + 3 mu / (4 lambda)`` and
-    ``psi_0`` such that ``psi(I) = 0``. Its first Piola stress is
-    ``P = mu (1 - 1/(I_C + 1)) F + lambda (J - alpha) cof F``. Neither divides
-    by ``J``, so both stay finite for inverted and collapsed elements. The
-    damping column of ``model.tet_materials`` is not used: this potential has
-    no viscous term.
+    The elastic density is the stable Neo-Hookean one of ``SolverFEM`` on its smooth branch, without its stretch clamp
+    and its volume floor: ``psi(F) = mu/2 (I_C - 3) - mu/2 log(I_C + 1) + lambda/2 (J - alpha)^2 + psi_0`` with
+    ``I_C = |F|_F^2``, ``J = det F``, ``alpha = 1 + 3 mu / (4 lambda)`` and ``psi_0`` such that ``psi(I) = 0``. Its
+    first Piola stress is ``P = mu (1 - 1/(I_C + 1)) F + lambda (J - alpha) cof F``. Neither divides by ``J``, so both
+    stay finite for inverted and collapsed elements. The damping column of ``model.tet_materials`` is not used: this
+    potential has no viscous term.
 
-    The floor is the plane ``n.X = height`` with ``n`` the unit vector of
-    ``model.up_axis``; it is the conservative penalty of ``PlaneContact``.
+    The floor is the plane ``n.X = height`` with ``n`` the unit vector of ``model.up_axis``; it is the conservative
+    penalty of ``PlaneContact``.
 
-    Masses, particle flags, rest shapes and materials are read once at
-    construction. Tetrahedra whose ``mu`` and ``lambda`` are both zero carry no
-    material and are left out. A particle with zero inverse mass is fixed:
-    its gradient row is zero, its inertial displacement is zero and
-    ``finish_step`` gives it zero velocity. Its energy terms are kept; they
-    are constant while the caller leaves it at its start position.
+    Masses, particle flags, rest shapes and materials are read once at construction. Tetrahedra whose ``mu`` and
+    ``lambda`` are both zero carry no material and are left out. A particle with zero inverse mass is fixed: its
+    gradient row is zero, its inertial displacement is zero and ``finish_step`` gives it zero velocity. Its energy terms
+    are kept; they are constant while the caller leaves it at its start position.
 
-    A particle without the ``ACTIVE`` flag is not part of the potential. The
-    potential holds one row per active particle, in the order of the model:
-    ``active_particles`` lists their model indices, and every array that the
-    methods take or keep has the shape (R,) of the rows. With every particle
-    active the rows are the particles of the model, R = N, and no index is
-    kept. A tetrahedron with material on an inactive particle is refused.
+    A particle without the ``ACTIVE`` flag is not part of the potential. The potential holds one row per active
+    particle, in the order of the model: ``active_particles`` lists their model indices, and every array that the
+    methods take or keep has the shape (R,) of the rows. With every particle active the rows are the particles of the
+    model, R = N, and no index is kept. A tetrahedron with material on an inactive particle is refused.
 
-    Call ``begin_step`` once per step, before ``gradient``, ``energy`` and
-    ``finish_step``. These four methods only launch kernels on buffers
-    allocated here and may be recorded in a CUDA graph. The model holds a
-    single world.
+    Call ``begin_step`` once per step, before ``gradient``, ``energy`` and ``finish_step``. These four methods only
+    launch kernels on buffers allocated here and may be recorded in a CUDA graph. The model holds a single world.
 
-    On a model with ``cut_volume_fractions``, as ``CutModel`` builds, two
-    further methods serve an optimizer whose updates have one size for all
-    nodes. ``soft_node_steps`` gives the nodes that a cut left with less than
-    a tenth of their rest stiffness a Newton step of ``G`` in each node alone,
-    and ``raise_volumes`` moves a proposal towards ``det F >= 0.05`` in its
-    cut fragments. Both only launch kernels on buffers allocated here, may be
-    recorded in a CUDA graph, repeat bit for bit, and launch nothing on a
-    model without such nodes or fragments.
+    On a model with ``cut_volume_fractions``, as ``CutModel`` builds, two further methods serve an optimizer whose
+    updates have one size for all nodes. ``soft_node_steps`` gives the nodes that a cut left with less than a tenth of
+    their rest stiffness a Newton step of ``G`` in each node alone, and ``raise_volumes`` moves a proposal towards
+    ``det F >= 0.05`` in its cut fragments. Both only launch kernels on buffers allocated here, may be recorded in a
+    CUDA graph, repeat bit for bit, and launch nothing on a model without such nodes or fragments.
 
     Args:
         model: Model with tetrahedra from ``newton.ModelBuilder``, N particles.
         dt: Step size ``h`` [s].
         mass_damping: Mass-proportional damping rate ``c`` [1/s].
-        floor_stiffness: Nodal floor stiffness ``k`` [N/m], NumPy or Warp
-            array of shape (N,) with one value per particle of the model, or
-            ``None`` for no floor. See :func:`area_lumped_stiffness`. The
-            values of inactive particles are not used.
+        floor_stiffness: Nodal floor stiffness ``k`` [N/m], NumPy or Warp array of shape (N,) with one value per
+            particle of the model, or ``None`` for no floor. See :func:`area_lumped_stiffness`. The values of inactive
+            particles are not used.
         floor_height: Position of the floor along the up axis [m].
 
     Attributes:
         device: Warp device of the model and of every buffer.
         particle_count: Number of rows ``R``, the active particles.
-        active_particles: Model index of the particle of each row, ascending,
-            shape (R,), int32, or ``None`` when every particle of the model is
-            active and row ``i`` is particle ``i``; to be read only.
+        active_particles: Model index of the particle of each row, ascending, shape (R,), int32, or ``None`` when every
+            particle of the model is active and row ``i`` is particle ``i``; to be read only.
         dt: Step size ``h`` [s].
-        fixed: 1 where the particle of the row is fixed, else 0, shape (R,),
-            int32; set at construction and to be read only.
+        damped_dt: ``h exp(-c h)`` [s], the factor on the velocities in the inertial displacement.
+        fixed: 1 where the particle of the row is fixed, else 0, shape (R,), int32; set at construction and to be read
+            only.
         start: Positions ``x`` at the start of the step [m], shape (R,).
         inertial_displacement: ``d`` [m], shape (R,), zero on fixed rows.
-        soft_nodes: Rows of the soft nodes, ascending, shape (K,), int32, or
-            ``None`` without one; to be read only. A free node is soft when
-            its fragments keep less than a tenth of the rest stiffness
-            ``sum_e V_e (mu_e + lambda_e) |b_e|^2`` of their whole tetrahedra,
-            ``b_e`` [1/m] being the gradient of its shape function in ``e``,
-            and every one of them has ``mu > 0``.
+        soft_nodes: Rows of the soft nodes, ascending, shape (K,), int32, or ``None`` without one; to be read only. A
+            free node is soft when its fragments keep less than a tenth of the rest stiffness
+            ``sum_e V_e (mu_e + lambda_e) |b_e|^2`` of their whole tetrahedra, ``b_e`` [1/m] being the gradient of its
+            shape function in ``e``, and every one of them has ``mu > 0``.
     """
 
     def __init__(
-        self,
-        model: Model,
-        dt: float,
-        *,
-        mass_damping: float = 0.0,
-        floor_stiffness=None,
-        floor_height: float = 0.0,
+        self, model: Model, dt: float, *, mass_damping: float = 0.0, floor_stiffness=None, floor_height: float = 0.0
     ):
         if not math.isfinite(dt) or dt <= 0.0:
             raise ValueError("The step size must be finite and positive.")
@@ -551,14 +501,13 @@ class IncrementalPotential:
             mu = lam = inverse_volume = np.zeros(0, dtype=np.float64)
             indices = np.zeros((0, 4), dtype=np.int32)
             poses = np.zeros((0, 3, 3), dtype=np.float32)
-        # (V mu [J], V lambda [J], alpha, 1/(6 V) [1/m^3]). The gradient reads
-        # them rounded to single precision. The energy needs them in double
-        # precision: it is first order in J - 1 at rest, where a rounded rest
-        # volume would leave an offset.
+        # (V mu [J], V lambda [J], alpha, 1/(6 V) [1/m^3]). The gradient reads them rounded to single precision. The
+        # energy needs them in double precision: it is first order in J - 1 at rest, where a rounded rest volume would
+        # leave an offset.
         volume = 1.0 / inverse_volume
         constants = np.stack((volume * mu, volume * lam, 1.0 + 0.75 * mu / lam, inverse_volume / 6.0), axis=1)
-        # Corner c of element e has the id c T + e. A stable sort by node lists
-        # the corners of each node in ascending id, a fixed summation order.
+        # Corner c of element e has the id c T + e. A stable sort by node lists the corners of each node in ascending
+        # id, a fixed summation order.
         corners = indices.T.reshape(-1)
         offsets = np.zeros(count + 1, dtype=np.int32)
         offsets[1:] = np.cumsum(np.bincount(corners, minlength=count))
@@ -579,7 +528,7 @@ class IncrementalPotential:
         self.inertial_displacement = wp.zeros(count, dtype=wp.vec3, device=self.device)
         self._particle_world = array(model.particle_world.numpy()[rows], wp.int32) if compact else model.particle_world
         self._gravity = model.gravity
-        self._damped_dt = self.dt * math.exp(-float(mass_damping) * self.dt)
+        self.damped_dt = self.dt * math.exp(-float(mass_damping) * self.dt)
         self._inertia_stiffness = array(mass / self.dt**2, wp.float32)
         self._floor_stiffness = array(floor, wp.float32)
         self._floor_axis = int(model.up_axis)
@@ -618,10 +567,9 @@ class IncrementalPotential:
             self._volume_asks = wp.zeros(len(cut), dtype=wp.int32, device=self.device)
             self._volume_correction = wp.zeros(len(cut_nodes), dtype=wp.vec3, device=self.device)
             self._volume_most_asks = wp.zeros(1, dtype=wp.int32, device=self.device)
-            # Rest stiffness of a corner up to a common factor: V (mu + lambda) |b|^2 with b [1/m] the gradient
-            # of its shape function, a row of the inverse rest edge matrix or minus their sum. The three terms
-            # of a sum are added in their order, column by column: a sum along an axis of three entries takes
-            # several times as long.
+            # Rest stiffness of a corner up to a common factor: V (mu + lambda) |b|^2 with b [1/m] the gradient of its
+            # shape function, a row of the inverse rest edge matrix or minus their sum. The three terms of a sum are
+            # added in their order, column by column: a sum along an axis of three entries takes several times as long.
             b = poses.astype(np.float64)
             stiffness = volume * (mu + lam)
             kept = np.empty((len(indices), 4), dtype=np.float64)
@@ -654,15 +602,15 @@ class IncrementalPotential:
 
         Both have the shape (R,) of the rows.
         """
-        inputs = [q, qd, self.fixed, self._particle_world, self._gravity, self._damped_dt, self.dt * self.dt]
+        inputs = [q, qd, self.fixed, self._particle_world, self._gravity, self.damped_dt, self.dt * self.dt]
         outputs = [self.start, self.inertial_displacement]
         wp.launch(_begin_step, self.particle_count, inputs, outputs, device=self.device)
 
     def gradient(self, x: wp.array[wp.vec3], out: wp.array[wp.vec3]) -> None:
         """Write ``out_i = dG/dX_i`` [N] at the positions ``x`` [m], shape (R,); fixed rows are exactly zero.
 
-        The result is bitwise repeatable: elements write their four corner
-        gradients to their own slots and each node sums its slots in a fixed order.
+        The result is bitwise repeatable: elements write their four corner gradients to their own slots and each node
+        sums its slots in a fixed order.
         """
         inputs = [x, self._tet_indices, self._tet_poses, self._tet_constants]
         wp.launch(_corner_gradients, self._tet_indices.shape[0], inputs, [self._corner_gradient], device=self.device)
@@ -675,12 +623,10 @@ class IncrementalPotential:
 
         The caller zeroes ``out``.
 
-        The sum is formed in double precision from the stored single-precision
-        positions, so differences between nearby states are resolved. On a
-        CUDA device its terms are added in the order the threads arrive, so
-        repeated calls agree to the rounding of that sum only, and not bit
-        for bit as ``gradient`` does. A step that branches on a comparison of
-        energies is therefore not bitwise repeatable.
+        The sum is formed in double precision from the stored single-precision positions, so differences between nearby
+        states are resolved. On a CUDA device its terms are added in the order the threads arrive, so repeated calls
+        agree to the rounding of that sum only, and not bit for bit as ``gradient`` does. A step that branches on a
+        comparison of energies is therefore not bitwise repeatable.
         """
         inputs = [x, self._tet_indices, self._tet_poses, self._tet_constants_double]
         wp.launch(_elastic_energy, self._tet_indices.shape[0], inputs, [self._energy_partial], device=self.device)

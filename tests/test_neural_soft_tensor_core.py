@@ -32,7 +32,7 @@ from newton_solver_fem._src import tensor_cores
 from newton_solver_fem._src.solvers.neural_soft_optimizer.declaration import NetworkDeclaration
 from newton_solver_fem._src.solvers.neural_soft_optimizer.inference import solver as solver_module
 from newton_solver_fem._src.solvers.neural_soft_optimizer.inference import tensor_core_network
-from newton_solver_fem._src.solvers.neural_soft_optimizer.inference.network import MeshNeighbours, ReferenceNetwork
+from newton_solver_fem._src.solvers.neural_soft_optimizer.inference.network import ReferenceNetwork, mesh_neighbours
 from newton_solver_fem._src.solvers.neural_soft_optimizer.inference.tensor_core_network import TensorCoreNetwork
 from newton_solver_fem._src.solvers.neural_soft_optimizer.weights import (
     INITIAL_LOG_SCALE,
@@ -226,7 +226,7 @@ def _activations(
     tid = wp.tid()
     _activations_native(x, gelu, silu, tid)
     for i in range(32):
-        scale_head_silu[32 * tid + i] = tensor_core_network._silu(x[32 * tid + i])
+        scale_head_silu[32 * tid + i] = tensor_core_network.activate(x[32 * tid + i], 0)
         soft_clip[32 * tid + i] = tensor_core_network._soft_clip(x[32 * tid + i])
 
 
@@ -330,7 +330,10 @@ device = wp.get_device(sys.argv[1])
 declaration = NetworkDeclaration.bundled()
 weights = NetworkWeights(declaration, {name: np.zeros(shape, dtype=np.float32) for name, shape in declaration.shapes.items()})
 assert device.get_cuda_compile_arch() == 75
-assert not tensor_core_network.supports(device, weights)
+try:
+    tensor_core_network.check_support(device, weights)
+except ValueError as error:
+    print("support:", error)
 assert solver._network_class(device, weights) is ReferenceNetwork
 try:
     tensor_core_network.TensorCoreNetwork(weights, np.array([[0, 1]]), np.zeros(2, dtype=bool), device=device)
@@ -372,11 +375,13 @@ class TestSupport(unittest.TestCase):
         }
         for message, declaration in refused.items():
             weights = reference.drawn_weights(rng, declaration)
-            self.assertFalse(tensor_core_network.supports(DEVICE, weights))
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                tensor_core_network.check_support(DEVICE, weights)
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 TensorCoreNetwork(weights, edges, fixed, device=DEVICE)
         self.assertFalse(tensor_core_network.is_available("cpu"))
-        self.assertFalse(tensor_core_network.supports("cpu", BUNDLED))
+        with self.assertRaisesRegex(ValueError, "Warp compiles sm_80 or newer, got cpu"):
+            tensor_core_network.check_support("cpu", BUNDLED)
         with self.assertRaisesRegex(ValueError, "Warp compiles sm_80 or newer, got cpu"):
             TensorCoreNetwork(BUNDLED, edges, fixed, device="cpu")
 
@@ -388,7 +393,11 @@ class TestSupport(unittest.TestCase):
             with self.subTest(units=declaration.units):
                 # One module per stage, written and not compiled here.
                 self.assertEqual(len(tensor_core_network.reporters(weights)), len(declaration.stages))
-                self.assertEqual(tensor_core_network.supports(DEVICE, weights), AVAILABLE)
+                if AVAILABLE:
+                    tensor_core_network.check_support(DEVICE, weights)
+                else:
+                    with self.assertRaisesRegex(ValueError, NEEDS_TENSOR_CORES[:-1]):
+                        tensor_core_network.check_support(DEVICE, weights)
 
     def test_the_folded_stages_compute_the_declared_network_in_float64(self):
         rng = np.random.default_rng(4)
@@ -456,7 +465,8 @@ class TestSupport(unittest.TestCase):
             [sys.executable, "-c", OLDER_COMPILE_TARGET, DEVICE], capture_output=True, text=True, timeout=600
         )
         self.assertEqual(finished.returncode, 0, finished.stderr)
-        self.assertIn(f"construction: {NEEDS_TENSOR_CORES[:-1]}, got {DEVICE}.", finished.stdout)
+        for refusal in ("support", "construction"):
+            self.assertIn(f"{refusal}: {NEEDS_TENSOR_CORES[:-1]}, got {DEVICE}.", finished.stdout)
         self.assertIn(
             f"loading: The tensor-core kernels were compiled without their matrix instruction on {DEVICE}: the "
             "native code reports architecture 0, Warp 750.",
@@ -1285,7 +1295,7 @@ class TestMemory(unittest.TestCase):
             with self.subTest(vertex_count=vertex_count, hub=hub):
                 edges = scattered_edges(rng, vertex_count, hub)
                 episode = draw_episode(rng, edges, rng.random(vertex_count) < 0.2)
-                longest.add(int(MeshNeighbours.from_edges(edges, vertex_count).degree.max()) % 2)
+                longest.add(int(np.diff(mesh_neighbours(edges, vertex_count)[1]).max()) % 2)
                 plain = evaluate(TensorCoreNetwork, weights, episode)
                 self.assertTrue(np.isfinite(plain[0]).all() and np.isfinite(plain[1]).all())
                 for fill in (0, 255):

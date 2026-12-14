@@ -29,9 +29,8 @@ def _normal_load(distance: float, radius: float, stiffness: float) -> float:
 def _units(radius: float, stiffness: float, units_of_load: float) -> wp.float64:
     """Return the number of units in 1 N [1/N]: ``units_of_load`` of them make the largest load k r of a pair.
 
-    The quotient is taken in FP32: a double-precision division in the launch over the pairs cost it 15 us on
-    the GPU it was measured on, against 5 us for all the rest of it. A largest load below the smallest normal
-    FP32 number has no FP32 reciprocal; it gets no units, so that every push rounds to nothing.
+    The division is in FP32: in double precision it cost more than the rest of the launch over the pairs. A largest load
+    below the smallest normal FP32 number has no FP32 reciprocal; it gets no units, and every push rounds to nothing.
     """
     per_load = 1.0 / (stiffness * radius)
     if not wp.isfinite(per_load):
@@ -193,20 +192,9 @@ class SelfContactPenalty:
     and the tighter bound is the caller's to check;
     :class:`SolverNeuralSoftOptimizer` does.
 
-    The pairs are read from the detector's pair list, and from its rows when
-    the list had no room for all of them. :func:`pair_threads` sizes the
-    launch for the longer of the two, so that on CUDA every pair of the list
-    and every row has a thread of its own up to the largest launch. Many
-    threads push on one vertex, in an order that changes between runs. The
-    gradient does not depend on it: each push on a vertex is rounded to a
-    whole number of units of k r / 2^bits, the largest load of a pair being
-    k r, the integers are added, which is exact in any order, and the sum of a
-    vertex is turned into FP32 and added to the gradient once. ``bits`` is 40,
-    or less where the rows could hold 2^21 pairs or more, so that not even
-    full rows of pairs at the largest load on one vertex overflow 64 bits. The
-    rounding moves a push by at most half a unit, 5e-13 of the largest load at
-    40 bits, where one FP32 addition is off by up to 6e-8 of the sum it adds
-    to.
+    Each push on a vertex is rounded to a whole number of units of k r / 2^bits and the integers are added, which is
+    exact in any order: the gradient does not depend on the order of the threads (docs/method.md). The rounding moves
+    a push by at most half a unit, where one FP32 addition is off by up to 6e-8 of the sum it adds to.
 
     Attributes:
         detector: The detector whose pairs are evaluated.
@@ -219,12 +207,11 @@ class SelfContactPenalty:
     def __init__(self, detector: SurfaceContactDetector, *, radius: float, stiffness: float):
         if not math.isfinite(radius) or radius <= 0.0 or radius > detector.query_radius:
             raise ValueError("The contact radius must be finite, positive and at most the detector's query radius.")
-        if not math.isfinite(stiffness) or stiffness < 0.0:
-            raise ValueError("The contact stiffness must be finite and nonnegative.")
         self.detector = detector
         self.device = detector.device
         self.radius = float(radius)
-        self.stiffness = wp.array([stiffness], dtype=float, device=self.device)
+        self.stiffness = wp.zeros(1, dtype=float, device=self.device)
+        self.set_stiffness(stiffness)
         # Launch dimension of the kernels over the pairs: for the entries of the pair list or for the rows,
         # whichever are more, because the rows are read whenever the list had no room for the pairs of a detection.
         rows = detector.vt_count.shape[0] + detector.ee_count.shape[0]
@@ -251,27 +238,10 @@ class SelfContactPenalty:
         # A launch with an array of another device is not always refused: a CUDA array on the CPU crashes.
         if x.device != self.device or output.device != self.device:
             raise ValueError("The contact penalty requires its arrays on the device of its detector.")
-        wp.launch(
-            kernel,
-            self._threads,
-            [
-                x,
-                surface.vertices,
-                surface.faces,
-                surface.edges,
-                detector.vt_pairs,
-                detector.vt_count,
-                detector.ee_pairs,
-                detector.ee_count,
-                detector.pairs,
-                detector.pair_count,
-                self._threads,
-                self.radius,
-                self.stiffness,
-                *trailing,
-            ],
-            device=self.device,
-        )
+        inputs = [x, surface.vertices, surface.faces, surface.edges, detector.vt_pairs, detector.vt_count]
+        inputs += [detector.ee_pairs, detector.ee_count, detector.pairs, detector.pair_count, self._threads]
+        inputs += [self.radius, self.stiffness, *trailing]
+        wp.launch(kernel, self._threads, inputs, device=self.device)
 
     def add_gradient(self, x: wp.array[wp.vec3], gradient: wp.array[wp.vec3]) -> None:
         """Add dE/dx [N] at positions ``x`` [m] to ``gradient``; both have shape (V,) and live on ``device``.
@@ -281,9 +251,5 @@ class SelfContactPenalty:
         if gradient.dtype != wp.vec3 or gradient.shape != x.shape:
             raise ValueError("The contact gradient requires one vec3 entry for every vertex of the mesh.")
         self._launch(_add_pushes, x, gradient, [self._units_of_load, self._pushes])
-        wp.launch(
-            _add_gradient,
-            gradient.shape[0],
-            [self._pushes, self.radius, self.stiffness, self._units_of_load, gradient],
-            device=self.device,
-        )
+        inputs = [self._pushes, self.radius, self.stiffness, self._units_of_load]
+        wp.launch(_add_gradient, gradient.shape[0], inputs, [gradient], device=self.device)

@@ -28,10 +28,7 @@ from .truncation import DivideAndTruncate
 
 @wp.kernel(enable_backward=False)
 def _embed(
-    values: wp.array[wp.vec3],
-    nodes: wp.array2d[wp.int32],
-    weights: wp.array[wp.vec4],
-    embedded: wp.array[wp.vec3],
+    values: wp.array[wp.vec3], nodes: wp.array2d[wp.int32], weights: wp.array[wp.vec4], embedded: wp.array[wp.vec3]
 ):
     proxy = wp.tid()
     weight = weights[proxy]
@@ -313,13 +310,8 @@ class ProxyEmbedding:
         order by one thread, so the result has the same bits in every run.
         """
         self._check(values, embedded)
-        wp.launch(
-            _add_transposed,
-            self._support_rows.shape[0],
-            [self._support_rows, self._support_offsets, self._support_proxies, self._support_weights, embedded],
-            [values],
-            device=self.device,
-        )
+        inputs = [self._support_rows, self._support_offsets, self._support_proxies, self._support_weights, embedded]
+        wp.launch(_add_transposed, self._support_rows.shape[0], inputs, [values], device=self.device)
 
 
 class EmbeddedDivideAndTruncate(DivideAndTruncate):
@@ -338,39 +330,13 @@ class EmbeddedDivideAndTruncate(DivideAndTruncate):
        seven planes of each of its tetrahedra.
     2. The travel ball of radius ``travel_radius`` bounds every node with weight in a proxy.
 
-    Why this keeps the proxies apart, in exact arithmetic. Every node ends with a factor ``f_k = tau_k t_k`` in
-    [0, 1] on its ``r_k``, and the weights of a proxy sum to one, so proxy j moves by ``a + sum_k w_jk f_k r_k``.
-    Its approach to the plane, moved by ``a``, is ``sum_k w_jk f_k (-n . r_k) <= sum_k w_jk f_k a_k``. That is at
-    most ``A_j <= rho_j`` in the first case, at most ``gamma rho_j`` in the second, and at most zero without
-    room, whatever further shortening the other planes, the tetrahedra and the travel ball apply: the bound
-    only falls when a factor falls. So both primitives of a listed pair, convex hulls of their proxies, end
-    ``eps`` from the plane on their own sides, as along the whole straight path. The travel of proxy j since
-    the last detection is ``sum_k w_jk travel_k``, no longer than the longest travel of its nodes, so an
-    unlisted pair keeps ``(1 - gamma) query_radius`` as in :class:`DivideAndTruncate`. The sum ``A_j`` of
-    positive parts is needed: the net approach ``-n . sum_k w_jk r_k`` can vanish while one node approaches
-    and another recedes, and a plane of another pair may then stop the receding node alone.
-
     For a proxy bound to one node, ``A_j`` is the approach of the node and the rule is
     ``separators.plane_truncation_t``, evaluated by that function. A pair is listed, certified or left
     unconstrained as in :class:`DivideAndTruncate`, with the proxies in place of the vertices.
 
-    The guarantee is for the proxy surface. In FP32 a proxy is evaluated from rounded node positions with an
-    error of about one ulp of its coordinates on top of what :class:`DivideAndTruncate` lists; at coordinates
-    below 1 m that is 6e-8 m per proxy and stays inside ``eps / 2``. Pairs that the filters of the surface
-    exclude are not guarded: within its filter rings the proxy surface can fold through itself, and it does
-    where fragments are pressed nearly flat. The published surface of a cut body lies outside the proxy surface
-    by the image of the proxy depth under the deformation: it may overlap itself by twice that depth where the
-    fragments at the cut have their rest shape, and by more where they are stretched along the recess.
-
-    The rule keeps the proxies apart, not moving. A plane stands where its pair is at the start of a projection,
-    so a pair that travels as one, relative to ``a``, advances along its normal by less than its gap per
-    projection: the primitive in front leaves, and the one behind keeps ``gamma`` of its room. A pair closer than
-    ``2 eps``, 2e-6 m, has no room, and a node keeps the smallest fraction of all its planes. The nodes of pairs
-    that lie micrometres apart therefore stay where they are relative to ``a`` while their piece moves, and ``a``
-    is the mean over all rows: where two pieces move differently, such nodes of either piece travel with the
-    mean of both and stretch their fragments. A cut leaves such pairs, and the rest exclusion of the surface
-    leaves them out, ``EmbeddedContactSurface(rest_exclusion_radius=...)``; a pair that it leaves out is not
-    guarded. docs/method.md gives what was measured on a sliced Baymax with and without it.
+    docs/method.md, "Self-contact of a cut body", proves that this keeps the proxies apart and lists the limits: the
+    guarantee is for the proxy surface and the pairs that its filters leave, and pairs that lie micrometres apart
+    lock their nodes unless ``EmbeddedContactSurface(rest_exclusion_radius=...)`` leaves them out, unguarded.
 
     Both methods allocate nothing and read nothing back, so they may be recorded in a CUDA graph.
 
@@ -430,29 +396,10 @@ class EmbeddedDivideAndTruncate(DivideAndTruncate):
         surface = embedding.surface
         embedding.embed(current, self._points)
         embedding.embed(self._relative, self._moves)
-        wp.launch(
-            _truncate_proxy_pairs,
-            self._pair_threads,
-            [
-                self._points,
-                self._moves,
-                self._relative,
-                embedding.nodes,
-                embedding.weights,
-                surface.faces,
-                surface.edges,
-                detector.vt_pairs,
-                detector.vt_count,
-                detector.ee_pairs,
-                detector.ee_count,
-                detector.pairs,
-                detector.pair_count,
-                self._pair_threads,
-                self.gamma,
-                self._fraction,
-            ],
-            device=self.device,
-        )
+        inputs = [self._points, self._moves, self._relative, embedding.nodes, embedding.weights, surface.faces]
+        inputs += [surface.edges, detector.vt_pairs, detector.vt_count, detector.ee_pairs, detector.ee_count]
+        inputs += [detector.pairs, detector.pair_count, self._pair_threads, self.gamma, self._fraction]
+        wp.launch(_truncate_proxy_pairs, self._pair_threads, inputs, device=self.device)
 
 
 class EmbeddedSelfContactPenalty:

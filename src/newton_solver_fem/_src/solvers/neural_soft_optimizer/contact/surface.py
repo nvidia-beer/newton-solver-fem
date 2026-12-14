@@ -13,8 +13,8 @@ from .detection import SurfaceContactDetector, positive_integer
 
 _TET_EDGES = np.array(((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)))
 
-# First row capacity of the rest-pose detection; it doubles until no pair is dropped.
-_REST_CAPACITY = 32
+# First row capacity of the detections run by _detect; it doubles until no pair is dropped.
+_ROW_CAPACITY = 32
 
 
 def _unique_pairs(rows, columns, width):
@@ -36,9 +36,38 @@ def _follow(rows, columns, offsets, targets):
 
 
 def _recorded_pairs(pairs, count):
-    """Return (row, entry) of the valid entries of detector rows, in row order."""
+    """Return (row, entry) of the valid entries of detector rows, in row order.
+
+    ``pairs`` (R, K) and ``count`` (R,) are the device arrays of a detector; the rows are read back only when
+    one of them holds an entry.
+    """
+    count = count.numpy()
+    if not count.any():
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+    pairs = pairs.numpy()
     valid = np.arange(pairs.shape[1]) < count[:, None]
     return np.nonzero(valid)[0], pairs[valid]
+
+
+def _detect(surface, positions, radius, detector=None):
+    """Return a detector of ``surface`` that holds every unfiltered pair closer than ``radius`` [m] at ``positions``.
+
+    ``detector`` is the one an earlier call returned for the surface: it reads the filters that the surface has
+    now and takes the new radius, so one detector serves several detections; a new one with rows twice as long
+    takes its place when a row was full. The hierarchies are built by "lbvh", the fastest to build; the recorded
+    rows do not depend on the constructor.
+    """
+    capacity = _ROW_CAPACITY
+    while True:
+        if detector is None:
+            detector = SurfaceContactDetector(
+                surface, radius, vt_capacity=capacity, ee_capacity=capacity, bvh_constructor="lbvh"
+            )
+        detector.query_radius = float(radius)
+        detector.detect(positions)
+        if not detector.overflow.numpy().any():
+            return detector
+        detector, capacity = None, 2 * detector.vt_capacity
 
 
 class ContactSurface:
@@ -83,13 +112,7 @@ class ContactSurface:
     """
 
     def __init__(
-        self,
-        tet_indices,
-        rest_positions,
-        *,
-        filter_rings: int = 2,
-        rest_exclusion_radius: float = 0.0,
-        device=None,
+        self, tet_indices, rest_positions, *, filter_rings: int = 2, rest_exclusion_radius: float = 0.0, device=None
     ):
         elements = np.asarray(tet_indices)
         positions = np.asarray(rest_positions, dtype=np.float64)
@@ -154,12 +177,12 @@ class ContactSurface:
         self._set_filters(vt_rows, vt_faces, ee_rows, ee_edges)
 
         if rest_exclusion_radius > 0.0:
-            detector = self._detect_at_rest()
-            close_rows, close_faces = _recorded_pairs(detector.vt_pairs.numpy(), detector.vt_count.numpy())
+            detector = _detect(self, self.rest_positions, self.rest_exclusion_radius)
+            close_rows, close_faces = _recorded_pairs(detector.vt_pairs, detector.vt_count)
             vt_rows, vt_faces = _unique_pairs(
                 np.concatenate((vt_rows, close_rows)), np.concatenate((vt_faces, close_faces)), len(faces)
             )
-            close_rows, close_edges = _recorded_pairs(detector.ee_pairs.numpy(), detector.ee_count.numpy())
+            close_rows, close_edges = _recorded_pairs(detector.ee_pairs, detector.ee_count)
             ee_rows, ee_edges = _unique_pairs(
                 np.concatenate((ee_rows, close_rows)), np.concatenate((ee_edges, close_edges)), len(edges)
             )
@@ -167,23 +190,8 @@ class ContactSurface:
 
     def _set_filters(self, vt_rows, vt_faces, ee_rows, ee_edges):
         """Store pairs sorted by (row, entry) as the compressed filter rows."""
-        self.vt_filter_offsets = wp.array(
-            _row_offsets(vt_rows, self.vertices.shape[0]), dtype=wp.int32, device=self.device
-        )
-        self.vt_filter = wp.array(vt_faces, dtype=wp.int32, device=self.device)
-        self.ee_filter_offsets = wp.array(
-            _row_offsets(ee_rows, self.edges.shape[0]), dtype=wp.int32, device=self.device
-        )
-        self.ee_filter = wp.array(ee_edges, dtype=wp.int32, device=self.device)
-
-    def _detect_at_rest(self):
-        """Return a detector holding every topologically unfiltered pair closer than the exclusion radius at rest."""
-        capacity = _REST_CAPACITY
-        while True:
-            detector = SurfaceContactDetector(
-                self, self.rest_exclusion_radius, vt_capacity=capacity, ee_capacity=capacity
-            )
-            detector.detect(self.rest_positions)
-            if not detector.overflow.numpy().any():
-                return detector
-            capacity *= 2
+        on = {"dtype": wp.int32, "device": self.device}
+        self.vt_filter_offsets = wp.array(_row_offsets(vt_rows, self.vertices.shape[0]), **on)
+        self.vt_filter = wp.array(vt_faces, **on)
+        self.ee_filter_offsets = wp.array(_row_offsets(ee_rows, self.edges.shape[0]), **on)
+        self.ee_filter = wp.array(ee_edges, **on)

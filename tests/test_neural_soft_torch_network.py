@@ -17,7 +17,7 @@ import newton_solver_fem
 from newton_solver_fem import SolverNeuralSoftOptimizer, load_weights, save_weights
 from newton_solver_fem._src.solvers.neural_soft_optimizer.declaration import NetworkDeclaration
 from newton_solver_fem._src.solvers.neural_soft_optimizer.inference import tensor_core_network
-from newton_solver_fem._src.solvers.neural_soft_optimizer.inference.network import MeshNeighbours, ReferenceNetwork
+from newton_solver_fem._src.solvers.neural_soft_optimizer.inference.network import ReferenceNetwork, mesh_neighbours
 from newton_solver_fem._src.solvers.neural_soft_optimizer.training import training
 from newton_solver_fem._src.solvers.neural_soft_optimizer.weights import NetworkWeights
 
@@ -68,11 +68,11 @@ def inputs_of(episodes, dtype, device="cpu"):
     sources, offsets = [], []
     vertices = entries = 0
     for episode in episodes:
-        neighbours = MeshNeighbours.from_edges(episode.edges, len(episode.fixed))
-        sources.append(neighbours.sources + vertices)
-        offsets.append(neighbours.offsets[:-1] + entries)
+        episode_sources, episode_offsets = mesh_neighbours(episode.edges, len(episode.fixed))
+        sources.append(episode_sources + vertices)
+        offsets.append(episode_offsets[:-1] + entries)
         vertices += len(episode.fixed)
-        entries += len(neighbours.sources)
+        entries += len(episode_sources)
 
     def packed(name):
         values = np.concatenate([np.atleast_2d(getattr(episode, name)) for episode in episodes])

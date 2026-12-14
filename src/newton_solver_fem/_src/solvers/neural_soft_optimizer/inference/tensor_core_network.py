@@ -42,9 +42,10 @@ import warp as wp
 
 from .... import tensor_cores
 from ....tensor_cores import is_available
+from ....tensor_cores.mlp import activate
 from ..declaration import FEATURE_COUNT
-from ..weights import LAYER_NORM_EPSILON, MIN_LOG_SCALE, NetworkWeights
-from .network import SOFT_CLIP, TINY, MeshNeighbours, _at_least, check_buffers, fixed_mask
+from ..weights import MIN_LOG_SCALE, NetworkWeights
+from .network import SOFT_CLIP, TINY, _at_least, check_buffers, fixed_mask, mesh_neighbours
 
 ROW_BLOCK = 128
 """Threads per block of the stages, which work per warp of 16 rows."""
@@ -53,10 +54,7 @@ MAX_BLOCK = 1024
 """Largest number of threads of a block on a CUDA device: the scale head sums one block per unit."""
 
 VERTEX_BLOCK = 256
-"""Threads per block of ``_gradient_statistics``, one vertex each.
-
-Measured on Baymax, 8,965 vertices: with 128, 256 and 512 an evaluation takes the same time within 0.2 us (larger
-blocks cost in this launch what fewer blocks save in ``_gradient_rms``), with 1024 this launch 0.5 us more."""
+"""Threads per block of ``_gradient_statistics``, one vertex each; docs/method.md gives the times of other sizes."""
 
 _Floats = wp.array[wp.float32]
 _Ints = wp.array[wp.int32]
@@ -68,11 +66,6 @@ _Pairs = wp.array[wp.vec2]
 @wp.func
 def _soft_clip(x: float):
     return SOFT_CLIP * wp.tanh(x * (1.0 / SOFT_CLIP))
-
-
-@wp.func
-def _silu(x: float):
-    return x / (1.0 + wp.exp(-x))
 
 
 @wp.kernel(enable_backward=False)
@@ -167,7 +160,7 @@ def _encode(
 
 @wp.kernel(enable_backward=False)
 def _scale_hidden(pool: wp.array[wp.int64], rows: int, weight: _Rows, bias: _Floats, hidden: _Floats):
-    """First layer of the scale head and its SiLU: one unit per block of threads, one product per thread.
+    """First layer of the scale head and its SiLU, activation 0: one unit per block of threads, one product per thread.
 
     Thread ``k`` of block ``unit`` multiplies ``weight[unit, k]`` by the mean of column ``k`` over all ``rows``
     vertices that the ``"pool"`` of the stages added. With a NaN row every mean is NaN, and so is every unit.
@@ -175,7 +168,7 @@ def _scale_hidden(pool: wp.array[wp.int64], rows: int, weight: _Rows, bias: _Flo
     unit, k = wp.tid()
     total = wp.tile_sum(wp.tile(weight[unit, k] * tensor_cores.pooled_mean(pool, k, rows)))[0]
     if k == 0:
-        hidden[unit] = _silu(bias[unit] + total)
+        hidden[unit] = activate(bias[unit] + total, 0)
 
 
 @wp.kernel(enable_backward=False)
@@ -242,14 +235,12 @@ def _stages(weights: NetworkWeights) -> tuple[list[tuple], dict[str, np.ndarray]
     return [tuple(steps) for steps in stages], folded
 
 
-def _stage_options() -> dict:
-    """What the stages are built with, apart from their steps, kernels and labels.
+_STAGE_OPTIONS = {"block_dim": ROW_BLOCK, "epsilon": tensor_cores.stage.LAYER_NORM_EPSILON, "guard": False}
+"""What the stages are built with, apart from their steps, kernels and labels.
 
-    ``guard=False`` saves the comparisons of the guard: the features are bounded by the soft clip and the weights
-    by float16, and a non-finite input arrives as a NaN feature. A value that leaves the float16 range all the
-    same rounds to an infinity; with the guard it would become NaN.
-    """
-    return {"block_dim": ROW_BLOCK, "epsilon": LAYER_NORM_EPSILON, "guard": False}
+``guard=False`` saves the comparisons of the guard: the features are bounded by the soft clip and the weights by
+float16, and a non-finite input arrives as a NaN feature. A value that leaves the float16 range all the same rounds
+to an infinity; with the guard it would become NaN."""
 
 
 def _kernels(index: int) -> dict:
@@ -264,7 +255,7 @@ def reporters(weights: NetworkWeights) -> list:
     """
     stages, folded = _stages(weights)
     shapes = {name: array.shape for name, array in folded.items()}
-    sources = [tensor_cores.stage.native_source(steps, shapes, **_stage_options()) for steps in stages]
+    sources = [tensor_cores.stage.native_source(steps, shapes, **_STAGE_OPTIONS) for steps in stages]
     return [tensor_cores.stage.kernels(source, **_kernels(index))[1] for index, source in enumerate(sources)]
 
 
@@ -282,15 +273,6 @@ def check_support(device, weights: NetworkWeights) -> None:
             f"The tensor-core kernels need a CUDA device for which Warp compiles "
             f"sm_{tensor_cores.native.MINIMUM_ARCHITECTURE} or newer, got {wp.get_device(device)}."
         )
-
-
-def supports(device, weights: NetworkWeights) -> bool:
-    """Whether :class:`TensorCoreNetwork` evaluates ``weights`` on ``device``; :func:`check_support` says why not."""
-    try:
-        check_support(device, weights)
-    except ValueError:
-        return False
-    return True
 
 
 def load_kernels(device, weights: NetworkWeights) -> None:
@@ -325,20 +307,11 @@ class TensorCoreNetwork:
     leaves that range, with weights of about 1e19 in both layers, the new step scale is NaN and that of
     ``ReferenceNetwork`` finite.
 
-    Accuracy. The outputs differ from those of ``ReferenceNetwork`` by float16 rounding. Measured on an NVIDIA
-    GB10 with Warp 1.20.0 over the 6,000 evaluations of the first 600 frames of the Baymax drop example (bundled
-    weights, 8,965 vertices, 2 substeps of 5 iterations), both networks reading the same inputs: the direction,
-    which is the update divided by its step scale, differed by 1.4e-4 to 1.7e-3 in the root mean square over its
-    entries (median 1.6e-4) and by at most 1.3e-2 at its worst entry, the new logarithm of the step scale by at
-    most 9.6e-3 (median 6.3e-4) and the update by 0.09 % to 1.2 % of its Euclidean norm (median 0.32 %). The sums
-    of the Warp kernels are float32 sums per block.
+    Accuracy. The outputs differ from those of ``ReferenceNetwork`` by float16 rounding; "Predictor and network" in
+    docs/method.md gives the differences measured. The sums of the Warp kernels are float32 sums per block.
 
-    Non-finite inputs are treated as by ``ReferenceNetwork``, but for the sign of an infinite update where
-    ``log_scale`` is +inf. With at least one free vertex, a NaN in the gradient, the last gradient or the last
-    update of a free vertex or in ``log_scale``, and an infinite entry in the gradient of a free vertex, make
-    ``new_log_scale`` NaN on every axis and the update of every free vertex NaN. An infinite entry of the last
-    gradient or of the last update saturates its feature and leaves the outputs finite. The update of a fixed
-    vertex is zero in every case.
+    Non-finite inputs are treated as by ``ReferenceNetwork``, whose module docstring gives the rules, but for the
+    sign of an infinite update where ``log_scale`` is +inf.
     """
 
     def __init__(self, weights: NetworkWeights, edges: np.ndarray, fixed: np.ndarray, *, device):
@@ -357,11 +330,11 @@ class TensorCoreNetwork:
         given = {}
         if len(stages) > 1:
             # The lists refuse a mesh whose rows the kernels could not index with 32 bits, before anything is built.
-            neighbours = MeshNeighbours.from_edges(edges, count)
-            given["neighbours"] = tensor_cores.neighbour_lists(neighbours.offsets, neighbours.sources, device)
+            sources, offsets = mesh_neighbours(edges, count)
+            given["neighbours"] = tensor_cores.neighbour_lists(offsets, sources, device)
         try:
             self._stages = [
-                tensor_cores.Stage(steps, folded, device=device, **_kernels(index), **_stage_options())
+                tensor_cores.Stage(steps, folded, device=device, **_kernels(index), **_STAGE_OPTIONS)
                 for index, steps in enumerate(stages)
             ]
         except OverflowError as error:
@@ -399,14 +372,7 @@ class TensorCoreNetwork:
     def bind(self, *, gradient, last_gradient, last_update, log_scale, update, new_log_scale) -> None:
         """Set the Warp arrays ``evaluate`` reads and writes; see :func:`~.network.check_buffers`."""
         check_buffers(
-            self.device,
-            self.vertex_count,
-            gradient=gradient,
-            last_gradient=last_gradient,
-            last_update=last_update,
-            log_scale=log_scale,
-            update=update,
-            new_log_scale=new_log_scale,
+            self.device, self.vertex_count, gradient, last_gradient, last_update, log_scale, update, new_log_scale
         )
         count, fixed, statistics, hidden = self.vertex_count, self._fixed, self._statistics, self._hidden
         encode, *later = self._stages

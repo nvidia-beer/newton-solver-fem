@@ -713,9 +713,11 @@ is written in the Warp language in FP32, on the CPU and on CUDA, and takes any
 declaration whose linear layers, the last one of the direction aside, have a
 multiple of four units. It launches one kernel per step, a linear layer
 together with the activation or the addition behind it. A thread of a linear
-layer computes four outputs for four vertices, and the two sums over vertices,
-the squares of the gradient and the pooled features, are taken per block of
-128 vertices in float64 and the blocks added in index order.
+layer computes four outputs for four vertices and sums them as four separate
+vectors: as one matrix the same sums took 1.6 times as long on the CPU. The
+two sums over vertices, the squares of the gradient and the pooled features,
+are taken per block of 128 vertices in float64 and the blocks added in index
+order.
 [TensorCoreNetwork](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/inference/tensor_core_network.py)
 serves, on CUDA devices for which Warp compiles sm_80 or newer, the
 declarations within the limits of its kernels, the bundled family at widths 32
@@ -779,7 +781,8 @@ samples 0.12 and 0.13 s, at load averages of 10 and 24 on its 20 cores).
 Against the FP32 kernels the outputs differ by the FP16 rounding: over the 6,000
 evaluations of the first 600 frames of
 that drop of the uncut Baymax (bundled weights, 8,965 vertices, 2 substeps of 5
-iterations) $D$, taken as $u_{ia}e^{-\ell_a^+}$, differs by
+iterations, Warp 1.20.0), both sets of kernels reading the same inputs, $D$,
+taken as $u_{ia}e^{-\ell_a^+}$, differs by
 $1.4\cdot10^{-4}$ to $1.7\cdot10^{-3}$ in the root mean square and by
 $0.6\cdot10^{-3}$ to $1.3\cdot10^{-2}$ at the worst entry, $\ell^+$ by
 $1.9\cdot10^{-4}$ to $9.6\cdot10^{-3}$ and $u$ by 0.09 % to 1.2 % of its
@@ -829,7 +832,11 @@ Two more forms cost about 1 µs per evaluation each and are avoided: a local
 vector indexed by a variable, which the compiler keeps in memory, so the
 kernel of the first stage takes the vertex arrays as (N, 3) floats, and a
 branch that the lanes of one warp take differently, so `_feature` selects its
-source.
+source. The blocks of `_gradient_statistics` have 256 vertices
+(`VERTEX_BLOCK`): on the Baymax mesh, 8,965 vertices, an evaluation takes the
+same time within 0.2 µs with 128, 256 and 512, as larger blocks cost in this
+launch what fewer blocks save in `_gradient_rms`, and with 1024 this launch
+takes 0.5 µs more.
 
 Warp compiles for one architecture per device. Where it emits PTX, that is
 the lowest architecture among the CUDA devices of the machine that is sm_75
@@ -1021,7 +1028,12 @@ and a detection refits them, which allocates nothing. The recorded pairs do
 not depend on the constructor. On CUDA the heuristic builds on the host and
 `"lbvh"` on the device: the detector of Baymax is built in 2.3 ms with
 `"lbvh"` against 10.9 ms, and its detections are about a tenth longer
-afterwards.
+afterwards. Both hierarchies of the uncut Baymax are built in 8 ms by the
+heuristic and in 0.5 ms by `"lbvh"`; a detection is then 8 to 11 % shorter
+with the heuristic along the whole drop of 600 frames, the body toppled and at
+rest included, which pays for the build after some 300 detections. `"median"`
+builds in 6 ms on CUDA and detected no faster than the heuristic. On the CPU,
+where Warp has no `"lbvh"`, both names build with the heuristic, in 12 ms.
 One launch (`_detect`) fills one row per boundary vertex with triangle ids and
 one row per boundary edge with the ids of higher-numbered edges, so each
 unordered edge pair is stored once. A row first keeps the boxes that its
@@ -1032,14 +1044,41 @@ A row holds at most `vt_capacity` or `ee_capacity` entries: of a longer row
 the lowest ids are kept and the others are counted in `overflow`, which the
 solver returns from `contact_overflow()`.
 
+The launch has this shape because of how a traversal runs on CUDA; the times
+are those of a detection on the Baymax drop with Warp 1.20.0. A traversal is a
+long chain of dependent reads, and the threads of a warp wait for each other.
+A launch is therefore bound by its slowest rows and by how far the threads of
+a warp stay in step, not by the number of rows: vertex rows and edge rows in
+one launch cost the slower kind, not the sum of both. Three things follow.
+The traversal loop only keeps the boxes it meets, and the filter and distance
+tests run in a loop of their own after it: with a distance test in a branch of
+the traversal loop, even one that no row takes, the threads of a warp run one
+after the other, and a detection takes 0.89 instead of 0.27 ms uncut and 4.6
+instead of 1.1 ms after three cuts. A row keeps up to 256 boxes; the rows of
+the uncut drop meet up to 61 at a query radius of 10 mm, those of the Baymax
+cut three times up to 207. A row that meets more traverses a second time and
+tests every box where it meets it; its hits are the same set and the sorted
+row is the same row. Such a row costs two traversals: after three cuts 1,300
+rows meet more than 64 boxes and none more than 256, and with 64 kept the
+detection takes 1.9 ms. The boxes are kept in device memory, 1 KiB for every
+row, and not in a vector of the thread, which is cleared for every row: 0.46
+instead of 0.24 ms uncut with vectors of 256 ids. And the Morton order puts
+rows that are neighbours in space, and so traverse alike, into one warp:
+another 5 to 15 % less.
+
 The same launch appends every row to one list of pairs, `pairs`, from an
 atomic counter: $(v,f)$ for a vertex and a triangle, $(-1-i,j)$ for two edges
 $i<j$. The planes of the truncation and the penalty read this list, on CUDA
 with one thread per pair, where a launch over the rows lasts as long as its
-longest row. The order of the list is that of the thread schedule; neither
-the fractions nor the penalty gradient depend on it. The list has
-`pair_capacity` entries, by default the sum of the row capacities and at most
-1,048,576. `pair_count` counts every pair of the rows whether the list had
+longest row. Such a launch has at most 262,144 threads, which share a longer
+list: a CUDA launch whose threads find no entry costs the same up to this
+number, 4 to 5 us, and more beyond it, 16 us for 1,048,576 threads and 85 us
+for 4,194,304 (measured on one device). The order of the list is that of the
+thread schedule; neither the fractions nor the penalty gradient depend on it.
+The list has `pair_capacity` entries, by default the sum of the row capacities
+and at most 1,048,576, which are 8 MB: the detections of the uncut Baymax drop
+record up to 9,195 pairs, those of a Baymax squashed flat under noise 303,024.
+`pair_count` counts every pair of the rows whether the list had
 room for it or not, and a count above the capacity makes both readers take
 the rows instead, on CUDA with one thread per row: no pair is dropped and the
 fractions and the gradient keep their bits, but the launches are slower. On a
@@ -1070,10 +1109,14 @@ in an order that changes between runs. The gradient does not depend on it:
 $kr_c/2^b$ and adds the 64-bit integers, which is exact in any order, and
 `_add_gradient` turns the sum of a vertex into FP32 and adds it to the
 gradient once. The rounding moves a push by at most half a unit, $2^{-b-1}$
-of the largest load. $b=40$, or less where the rows could hold $2^{21}$ pairs
+of the largest load, $5\cdot10^{-13}$ of it at $b=40$. $b=40$, or less where
+the rows could hold $2^{21}$ pairs
 or more, so that not even full rows at the largest load on one vertex
 overflow 64 bits: $b=39$, half a unit $9\cdot10^{-13}$ of the largest load,
-for Baymax with the default row capacities.
+for Baymax with the default row capacities. The number of units in 1 N is
+divided in FP32: a double-precision division in the launch over the pairs
+cost it 15 us on the GPU it was measured on, against 5 us for all the rest of
+it.
 
 Only recorded pairs contribute, and the rows are frozen between detections.
 An unrecorded pair was at least $r_q$ apart at the last detection. By the
@@ -1169,6 +1212,15 @@ of about $2^{-20}$ of the extent of the pair plus one unit in the last place
 of its coordinates, and rounds every output coordinate once; for primitives up
 to decimetres at coordinates up to metres that stays below $\varepsilon/2$.
 A pair for which no axis certifies a positive gap is left unconstrained.
+A needle triangle is certified like any other, in every order of its corners
+and down to corners that are collinear or coincide. This is measured, not
+proven: of 25 million pairs at $4\varepsilon$ or more from needles with edges
+of 1 mm, 30 mm and 1 m, heights from a tenth of the edge to zero and
+coordinates up to 11 m, every one was certified. Not promised are a pair
+closer than $4\varepsilon$, and the width of the certified gap: the
+closest-point axis is taken as soon as it certifies $2\varepsilon$, which
+against a needle or a triangle of metre size can be a small part of the
+distance. The plane is then nearer to one side than it had to be.
 [test_dat_separators.py](../tests/test_dat_separators.py),
 [test_dat_truncation.py](../tests/test_dat_truncation.py) and
 [test_dat_integration.py](../tests/test_dat_integration.py) check the planes,
@@ -1199,6 +1251,57 @@ opposite edges, and $L$ its longest edge. In exact arithmetic the planes of
 such a tetrahedron truncate nothing. The FP32 terms are a measured bound with
 a margin, not a proof: over 13.5 million flattened and stretched tetrahedra
 the fractions with and without the early-out never differed.
+
+In detail, the rule is
+$2m<c\,(D-k\varepsilon-KL(\varepsilon+\operatorname{ulp}(L))/D)$ with
+$c=0.9$, $k=32$ and $K=32$ (`_SKIP_FRACTION`, `_SKIP_EPS`, `_SKIP_ROUNDING`)
+and $\operatorname{ulp}(L)=2^{-23}L$.
+
+*Exact arithmetic.* Let $\Delta$ be the certified gap of one pair and
+$\lambda_{\min}=0.05$ the smallest share of it (`MIN_PLANE_SHARE`). The plane
+leaves a side the room $\rho=\mu\Delta-\varepsilon$, where the share $\mu$,
+$\lambda$ behind the plane and $1-\lambda$ in front of it, is that side's part
+$\delta/(\delta_++\delta_-)$ of the two approaches, limited to
+$[\lambda_{\min},1-\lambda_{\min}]$, and `plane_truncation_t` returns 1 unless
+a vertex approaches by more than its room. Approaches obey $\delta\le m$ and
+$\delta_++\delta_-\le2m$. If $2m\le c\,(\Delta-k\varepsilon)$ with $c\le1$ and
+$ck\ge1/\lambda_{\min}$, then $\Delta\ge\varepsilon/\lambda_{\min}$, so
+$\lambda_{\min}$ is not raised to $\varepsilon/\Delta$, and
+
+- share not limited:
+  $\rho-\delta=\mu\,(\Delta-\delta_+-\delta_-)-\varepsilon\ge\lambda_{\min}(\Delta-2m)-\varepsilon$;
+- share raised to $\lambda_{\min}$:
+  $\rho-\delta>\lambda_{\min}\Delta-\varepsilon-\lambda_{\min}(\delta_++\delta_-)\ge\lambda_{\min}(\Delta-2m)-\varepsilon$;
+- share cut to $1-\lambda_{\min}$:
+  $\rho-\delta\ge(1-\lambda_{\min})\Delta-\varepsilon-m\ge(1/2-\lambda_{\min})\Delta$;
+
+where
+$\lambda_{\min}(\Delta-2m)-\varepsilon\ge\lambda_{\min}(1-c)\Delta+(\lambda_{\min}ck-1)\varepsilon\ge0$.
+No vertex of the pair is truncated. Every $\Delta$ is at least $D$, because
+the closest-point axis certifies the distance of two primitives, which is no
+smaller than the distance of the plane or lines they lie in. So in exact
+arithmetic the rule with $K=0$ leaves out only planes that truncate nothing,
+and $c=1$, $k=1/\lambda_{\min}=20$ would do.
+
+*FP32.* $c=0.9$ and $k=1.6/\lambda_{\min}=32$ keep
+$0.005\Delta+0.44\varepsilon$ of the binding inequality in hand. Placing and
+evaluating a plane costs at most about $2^{-20}L$ (projections of vectors up
+to $L$) plus $\varepsilon/4$ (the stored plane point), and the $K$ term keeps
+$D$ above $1.9\cdot10^{-3}L$, so that reserve is ten times the rounding. The
+$K$ term itself covers what rounding takes from $\Delta$ and adds to $D$: the
+rounded closest points tilt the axis, which costs the certified gap the tilt
+times $L$, and the cancellation in the volume overestimates $D$ by up to
+$3\operatorname{ulp}(L)L/D$. Over 2.4 million flattened and stretched
+tetrahedra at offsets of 0, 1 and 10 m the largest loss of $\Delta$ was
+$4L(\varepsilon+\operatorname{ulp}(L))/D$, and over the 13.5 million the
+fractions with and without the early-out differed for $K=0$ (1519 tetrahedra)
+and never for $K\ge1$. $K=32$ is therefore a measured bound with a margin, not
+a proof.
+
+Independently of the planes, a tetrahedron that is left out cannot invert: its
+vertices move less than $D/2$ each, so no vertex reaches its opposite face and
+no edge its opposite edge, and four points become coplanar only by one of
+those seven contacts.
 
 The planes are fixed in space during a projection, only the common
 translation moves with the body, and every vertex is truncated by itself. A

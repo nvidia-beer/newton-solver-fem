@@ -5,44 +5,31 @@
 
 import math
 import operator
-from typing import TYPE_CHECKING
 
 import numpy as np
 import warp as wp
 
-if TYPE_CHECKING:
-    from .surface import ContactSurface
+from .separators import _FP32_EPS
 
 # An edge whose squared length [m²] is at most this value is a point for wp.closest_point_edge_edge.
 _EDGE_DEGENERACY = wp.constant(1.0e-18)
 
-# Spacing of FP32 numbers near one.
-_FLOAT_EPSILON = wp.constant(1.1920929e-7)
-
-# Longest pair list that is allocated when the caller names no capacity, 8 MB. The detections of the uncut Baymax
-# drop record up to 9,195 pairs, those of a Baymax squashed flat under noise 303,024.
+# Longest pair list that is allocated when the caller names no capacity, 8 MB.
 _PAIR_CAPACITY = 1048576
 
-# Most threads of a launch over the pair list; see pair_threads. A CUDA launch whose threads find no entry costs
-# the same up to this number, 4 to 5 us, and more beyond it: 16 us for 1,048,576 threads and 85 us for 4,194,304
-# (measured on one device).
+# Most threads of a launch over the pair list, see pair_threads: beyond it a CUDA launch that finds no entry costs more.
 _PAIR_THREADS = 262144
 
 # The row arrays and the pair counter are indexed with int32.
 _INT32_MAX = 2**31 - 1
 
-# Constructors of the two hierarchies that a detector accepts, and the one it takes when the caller names none.
-# A hierarchy is built once and refitted ever after. On CUDA the surface-area heuristic builds both hierarchies of
-# the uncut Baymax in 8 ms, on the host, and "lbvh" in 0.5 ms on the device; a detection is then 8 to 11 % shorter
-# with "sah" along the whole drop of 600 frames, the body toppled and at rest included, which pays for the build
-# after some 300 detections. On the CPU, where Warp has no "lbvh", both names build with the heuristic, in 12 ms.
-# "median" builds in 6 ms on CUDA and detected no faster than "sah".
+# Constructors of the two hierarchies that a detector accepts, and the one it takes when the caller names none: a
+# hierarchy is built once and refitted ever after, and none gave shorter detections than "sah" (docs/method.md).
 _BVH_CONSTRUCTORS = ("sah", "median", "lbvh")
 _BVH_CONSTRUCTOR = "sah"
 
-# Boxes that a row keeps from its traversal before it tests them; see _detect. The rows of the uncut Baymax drop
-# meet up to 61 at a query radius of 10 mm, those of the Baymax cut three times up to 207. The detector holds
-# this many box ids, 1 KiB, for every row.
+# Boxes that a row keeps from its traversal before it tests them; see _detect. The detector holds this many box
+# ids, 1 KiB, for every row.
 _BOX_BUFFER = 256
 
 
@@ -163,7 +150,7 @@ def edge_edge_separation(a0: wp.vec3, a1: wp.vec3, b0: wp.vec3, b1: wp.vec3):
 def _box_reach(radius: float, lower: wp.vec3, upper: wp.vec3) -> float:
     """Return the half-width [m] that keeps a rounded query box at least ``radius`` beyond its source box."""
     extent = wp.max(wp.max(wp.abs(lower)), wp.max(wp.abs(upper))) + radius
-    return radius + 4.0 * _FLOAT_EPSILON * extent
+    return radius + 4.0 * _FP32_EPS * extent
 
 
 @wp.func
@@ -233,12 +220,7 @@ def _list_row(
 
 
 @wp.kernel(enable_backward=False)
-def _face_bounds(
-    x: wp.array[wp.vec3],
-    faces: wp.array[wp.vec3i],
-    lower: wp.array[wp.vec3],
-    upper: wp.array[wp.vec3],
-):
+def _face_bounds(x: wp.array[wp.vec3], faces: wp.array[wp.vec3i], lower: wp.array[wp.vec3], upper: wp.array[wp.vec3]):
     face = wp.tid()
     corners = faces[face]
     a = x[corners[0]]
@@ -249,12 +231,7 @@ def _face_bounds(
 
 
 @wp.kernel(enable_backward=False)
-def _edge_bounds(
-    x: wp.array[wp.vec3],
-    edges: wp.array[wp.vec2i],
-    lower: wp.array[wp.vec3],
-    upper: wp.array[wp.vec3],
-):
+def _edge_bounds(x: wp.array[wp.vec3], edges: wp.array[wp.vec2i], lower: wp.array[wp.vec3], upper: wp.array[wp.vec3]):
     edge = wp.tid()
     ends = edges[edge]
     a = x[ends[0]]
@@ -447,20 +424,11 @@ def _detect(
     pair_count: wp.array[wp.int32],
     list_overflow: wp.array[wp.int32],
 ):
-    # A traversal is a long chain of dependent reads, and the threads of a warp wait for each other. A launch is
-    # therefore bound by its slowest rows and by how far the threads of a warp stay in step, not by the number
-    # of rows: vertex rows and edge rows in one launch cost the slower kind, not the sum of both. Three things
-    # follow; the times are those of a detection on the Baymax drop with Warp 1.20.0. The traversal loop only
-    # keeps the boxes it meets, in the row's part of ``vt_boxes`` or ``ee_boxes``, and the filter and distance
-    # tests run in a loop of their own after it. The traversal loop must hold nothing else: with a distance test
-    # in a branch of it, even one that no row takes, the threads of a warp run one after the other, and a
-    # detection takes 0.89 instead of 0.27 ms uncut and 4.6 instead of 1.1 ms after three cuts. So a row that
-    # meets more than ``box_limit`` boxes traverses a second time and tests every box where it meets it; its hits
-    # are the same set and the sorted row is the same row. Such a row costs two traversals: after three cuts
-    # 1,300 rows meet more than 64 boxes and none more than 256, and with 64 kept the detection takes 1.9 ms.
-    # The boxes are kept in device memory and not in a vector of the thread, which is cleared for every row:
-    # 0.46 instead of 0.24 ms uncut with vectors of 256 ids. And thread k takes the row ``row_order[k]``, which
-    # puts rows that are neighbours in space, and so traverse alike, into one warp: another 5 to 15 % less.
+    # The threads of a warp wait for each other, so a launch is bound by its slowest rows and by how far a warp
+    # stays in step; docs/method.md has the times. The traversal loop only keeps the boxes it meets, in the row's
+    # part of ``vt_boxes`` or ``ee_boxes``, and must hold nothing else: the filter and distance tests run in a loop
+    # of their own. A row that meets more than ``box_limit`` boxes traverses again and tests every box where it
+    # meets it, which gives the same sorted row. Thread k takes the row ``row_order[k]``: rows of a warp traverse alike.
     row = row_order[wp.tid()]
     vertex_rows = vertices.shape[0]
     if row < vertex_rows:
@@ -514,17 +482,10 @@ class SurfaceContactDetector:
     most its capacity; of a longer row the lowest ids are kept and the others
     are counted in ``overflow``, which no detection resets.
 
-    The recorded pairs are also kept as one list, ``pairs``: (v, f) for the
-    mesh vertex v and the triangle f of a vertex-triangle pair, (-1 - i, j)
-    for the edges i < j of an edge-edge pair. A launch over the list runs one
-    short thread per pair, where a launch over the rows waits for its longest
-    row. The list has a capacity and the rows do not depend on it:
-    ``pair_count`` is the number of pairs in the rows after the last detection,
-    whether the list had room for them or not. While it is at most
-    ``pair_capacity`` the first ``pair_count`` entries of the list are exactly
-    those pairs, in an order that the thread schedule decides. Above it the
-    list is incomplete and must not be read; the rows still hold every
-    recorded pair. ``list_overflow`` counts the detections that ended so.
+    The recorded pairs are also kept as one list, ``pairs``: (v, f) for the mesh vertex v and the triangle f of a
+    vertex-triangle pair, (-1 - i, j) for the edges i < j of an edge-edge pair. While ``pair_count`` is at most
+    ``pair_capacity``, the first ``pair_count`` entries of the list are exactly the pairs of the rows, in an order
+    that the thread schedule decides. Above it the list is incomplete and must not be read; the rows hold every pair.
 
     Two ``wp.Bvh`` hold the triangle and edge boxes. Their topology is built
     once at ``surface.rest_positions`` and every detection refits the boxes:
@@ -556,8 +517,7 @@ class SurfaceContactDetector:
         vt_count: Valid entries of each ``vt_pairs`` row, shape (S,).
         ee_pairs: Edge ids j > i of edge row i, shape (E, ee_capacity), ascending in a row.
         ee_count: Valid entries of each ``ee_pairs`` row, shape (E,).
-        overflow: Vertex-triangle and edge-edge pairs dropped from full rows since the last
-            ``clear_overflow``, shape (2,).
+        overflow: Vertex-triangle and edge-edge pairs dropped from full rows since it was last zeroed, shape (2,).
         pair_capacity: Length of the pair list.
         pairs: The recorded pairs as (v, f) or (-1 - i, j), shape (pair_capacity,); valid as described above.
         pair_count: Number of pairs in the rows after the last detection, shape (1,).
@@ -567,7 +527,7 @@ class SurfaceContactDetector:
 
     def __init__(
         self,
-        surface: "ContactSurface",
+        surface,
         query_radius: float,
         *,
         vt_capacity: int = 32,
@@ -638,19 +598,9 @@ class SurfaceContactDetector:
         self._box_limit = _BOX_BUFFER
 
     def _update_bounds(self, x):
-        surface = self.surface
-        wp.launch(
-            _face_bounds,
-            surface.faces.shape[0],
-            [x, surface.faces, self._face_lower, self._face_upper],
-            device=self.device,
-        )
-        wp.launch(
-            _edge_bounds,
-            surface.edges.shape[0],
-            [x, surface.edges, self._edge_lower, self._edge_upper],
-            device=self.device,
-        )
+        surface, on = self.surface, {"device": self.device}
+        wp.launch(_face_bounds, surface.faces.shape[0], [x, surface.faces], [self._face_lower, self._face_upper], **on)
+        wp.launch(_edge_bounds, surface.edges.shape[0], [x, surface.edges], [self._edge_lower, self._edge_upper], **on)
 
     def detect(self, x: wp.array[wp.vec3]) -> None:
         """Record the pairs closer than ``query_radius`` at positions ``x`` [m], shape (V,), on ``device``.
@@ -670,38 +620,10 @@ class SurfaceContactDetector:
         self._face_bvh.refit()
         self._edge_bvh.refit()
         self.pair_count.zero_()
-        wp.launch(
-            _detect,
-            surface.vertices.shape[0] + surface.edges.shape[0],
-            [
-                x,
-                surface.vertices,
-                surface.faces,
-                surface.edges,
-                surface.vt_filter_offsets,
-                surface.vt_filter,
-                surface.ee_filter_offsets,
-                surface.ee_filter,
-                self._face_bvh.id,
-                self._edge_bvh.id,
-                self.query_radius,
-                self._row_order,
-                # A row keeps no more boxes than its part of the scratch holds.
-                min(self._box_limit, _BOX_BUFFER),
-                self._vt_boxes,
-                self._ee_boxes,
-                self.vt_pairs,
-                self.vt_count,
-                self.ee_pairs,
-                self.ee_count,
-                self.overflow,
-                self.pairs,
-                self.pair_count,
-                self.list_overflow,
-            ],
-            device=self.device,
-        )
-
-    def clear_overflow(self) -> None:
-        """Reset the dropped-pair counters."""
-        self.overflow.zero_()
+        inputs = [x, surface.vertices, surface.faces, surface.edges, surface.vt_filter_offsets, surface.vt_filter]
+        inputs += [surface.ee_filter_offsets, surface.ee_filter, self._face_bvh.id, self._edge_bvh.id]
+        # A row keeps no more boxes than its part of the scratch holds.
+        inputs += [self.query_radius, self._row_order, min(self._box_limit, _BOX_BUFFER)]
+        outputs = [self._vt_boxes, self._ee_boxes, self.vt_pairs, self.vt_count, self.ee_pairs, self.ee_count]
+        outputs += [self.overflow, self.pairs, self.pair_count, self.list_overflow]
+        wp.launch(_detect, surface.vertices.shape[0] + surface.edges.shape[0], inputs, outputs, device=self.device)

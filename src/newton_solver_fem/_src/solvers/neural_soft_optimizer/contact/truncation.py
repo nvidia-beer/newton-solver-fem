@@ -10,13 +10,7 @@ import numpy as np
 import warp as wp
 
 from .detection import pair_threads
-from .separators import (
-    MIN_PLANE_SHARE,
-    ee_division_plane,
-    pair_separation_eps,
-    plane_truncation_t,
-    vt_division_plane,
-)
+from .separators import MIN_PLANE_SHARE, ee_division_plane, pair_separation_eps, plane_truncation_t, vt_division_plane
 
 _FP32_EPS = wp.constant(1.1920929e-7)
 
@@ -30,44 +24,14 @@ _REFRESH_FRACTION = 1.0 - 1.0e-6
 #     2 m < c (D - k eps - K L (eps + ulp(L)) / D),
 # with m the largest |r| of its four vertices, D the smallest of its four heights 3 V / A_i and of the three
 # distances 6 V / |e x e'| between the lines of opposite edges, L its longest edge and eps its separation distance.
-#
-# Exact arithmetic. Let g be the certified gap of one pair and lo = MIN_PLANE_SHARE. The plane leaves a side the
-# room share * g - eps, where share is that side's part a / (a+ + a-) of the two approaches, limited to
-# [lo, 1 - lo], and plane_truncation_t returns 1 unless a vertex approaches by more than its room. Approaches obey
-# a <= m and a+ + a- <= 2 m. If 2 m <= c (g - k eps) with c <= 1 and c k >= 1 / lo, then g >= eps / lo, so lo is
-# not raised to eps / g, and
-#     share not limited:    room - a  = share (g - a+ - a-) - eps  >= lo (g - 2 m) - eps,
-#     share raised to lo:   room - a  > lo g - eps - lo (a+ + a-)  >= lo (g - 2 m) - eps,
-#     share cut to 1 - lo:  room - a >= (1 - lo) g - eps - m       >= (1 / 2 - lo) g,
-# where lo (g - 2 m) - eps >= lo (1 - c) g + (lo c k - 1) eps >= 0. No vertex of the pair is truncated. Every g is
-# at least D, because the closest-point axis certifies the distance of two primitives, which is no smaller than
-# the distance of the plane or lines they lie in. So in exact arithmetic the rule above with K = 0 leaves out only
-# planes that truncate nothing, and c = 1, k = 1 / lo = 20 would do.
-#
-# FP32. c = 0.9 and k = 1.6 / lo = 32 keep 0.005 g + 0.44 eps of the binding inequality in hand. Placing and
-# evaluating a plane costs at most about 2^-20 L (projections of vectors up to L) plus eps / 4 (the stored plane
-# point), and the K term keeps D above 1.9e-3 L, so that reserve is ten times the rounding. The K term itself
-# covers what rounding takes from g and adds to D: the rounded closest points tilt the axis, which costs the
-# certified gap the tilt times L, and the cancellation in V overestimates D by up to 3 ulp(L) L / D. Over 2.4
-# million flattened and stretched tetrahedra at offsets of 0, 1 and 10 m the largest loss of g was
-# 4 L (eps + ulp(L)) / D, and over 13.5 million the fractions with and without the early-out differed for K = 0
-# (1519 tetrahedra) and never for K >= 1. K = 32 is therefore a measured bound with a margin, not a proof.
-#
-# Independently of the planes, a tetrahedron that is left out cannot invert: its vertices move less than D / 2
-# each, so no vertex reaches its opposite face and no edge its opposite edge, and four points become coplanar
-# only by one of those seven contacts.
+# c and k follow from a proof in exact arithmetic, K is a measured bound: docs/method.md, "Inversion guard".
 _SKIP_FRACTION = wp.constant(0.9)
 _SKIP_EPS = wp.constant(1.6 / MIN_PLANE_SHARE)
 _SKIP_ROUNDING = wp.constant(32.0)
 
 
 @wp.kernel(enable_backward=False)
-def _sum_blocks(
-    current: wp.array[wp.vec3],
-    proposed: wp.array[wp.vec3],
-    block_size: int,
-    sums: wp.array[wp.vec3d],
-):
+def _sum_blocks(current: wp.array[wp.vec3], proposed: wp.array[wp.vec3], block_size: int, sums: wp.array[wp.vec3d]):
     block = wp.tid()
     first = block * block_size
     last = wp.min(first + block_size, current.shape[0])
@@ -520,37 +484,15 @@ class DivideAndTruncate:
             for terms, totals in itertools.pairwise(sums):
                 wp.launch(_sum_sums, totals.shape[0], [terms, _MEAN_FAN_IN, totals], device=device)
             wp.launch(_mean_displacement, 1, [sums[-1], self._vertex_count, self.mean], device=device)
-        wp.launch(
-            _relative_displacement,
-            self._vertex_count,
-            [current, proposed, self._fixed, self.mean, self._relative, self._fraction],
-            device=device,
-        )
+        inputs = [current, proposed, self._fixed, self.mean]
+        wp.launch(_relative_displacement, self._vertex_count, inputs, [self._relative, self._fraction], device=device)
         self._truncate_surface_pairs(current)
         if self.prevent_inversion:
-            wp.launch(
-                _truncate_tetrahedra,
-                self._tets.shape[0],
-                [current, self._relative, self._tets, self.gamma, self._tet_early_out, self._fraction],
-                device=device,
-            )
-        wp.launch(
-            _apply,
-            self._vertex_count,
-            [
-                current,
-                self._relative,
-                self._fraction,
-                self._fixed,
-                self._surface.is_surface,
-                self.mean,
-                self.travel_radius,
-                self._travel,
-                out,
-                self.refresh,
-            ],
-            device=device,
-        )
+            inputs = [current, self._relative, self._tets, self.gamma, self._tet_early_out]
+            wp.launch(_truncate_tetrahedra, self._tets.shape[0], inputs, [self._fraction], device=device)
+        inputs = [current, self._relative, self._fraction, self._fixed, self._surface.is_surface, self.mean]
+        inputs += [self.travel_radius]
+        wp.launch(_apply, self._vertex_count, inputs, [self._travel, out, self.refresh], device=device)
 
     def _truncate_surface_pairs(self, current: wp.array[wp.vec3]) -> None:
         """Lower ``_fraction`` by the planes of the detector's pairs at ``current``, for the relative displacements.
@@ -559,24 +501,7 @@ class DivideAndTruncate:
         not the vertices of ``project`` replaces it; a fraction is only ever lowered.
         """
         surface, detector = self._surface, self._detector
-        wp.launch(
-            _truncate_pairs,
-            self._pair_threads,
-            [
-                current,
-                self._relative,
-                surface.vertices,
-                surface.faces,
-                surface.edges,
-                detector.vt_pairs,
-                detector.vt_count,
-                detector.ee_pairs,
-                detector.ee_count,
-                self._pairs,
-                self._pair_count,
-                self._pair_threads,
-                self.gamma,
-                self._fraction,
-            ],
-            device=self.device,
-        )
+        inputs = [current, self._relative, surface.vertices, surface.faces, surface.edges, detector.vt_pairs]
+        inputs += [detector.vt_count, detector.ee_pairs, detector.ee_count, self._pairs, self._pair_count]
+        inputs += [self._pair_threads, self.gamma]
+        wp.launch(_truncate_pairs, self._pair_threads, inputs, [self._fraction], device=self.device)
