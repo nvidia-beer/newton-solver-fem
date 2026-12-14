@@ -29,25 +29,12 @@ the largest number sets its size. The bundled family fits at widths 32 to 256 in
 The scale head takes up to ``MAX_BLOCK`` units. :func:`check_support` gives the reason for a declaration that
 does not fit, and the float32 kernels of ``network.py`` evaluate it.
 
-Sums. A sum over the threads of a block is a Warp tile: ``wp.tile_sum(wp.tile(x))[0]`` is the sum of ``x`` over
-the block, the same in every thread and added in the same order in every run. Nothing of this module is added
-atomically or has to be cleared; the stage with the ``"pool"`` adds its rows atomically, to sums that the step
-``"clear_pool"`` of the first stage has set to zero. The forms below were measured per evaluation on an NVIDIA GB10:
-
-* one thread per term and a tile, not a loop over the terms in one thread: a loop costs 40 to 50 ns per term, 4 to 5 us
-  for a layer of the scale head;
-* in ``_gradient_rms``, ``tensor_cores.warp_max`` and ``warp_sum`` over the lanes of a warp, not tiles: the launch
-  of a stage is whole warps, and a tile of its last block, which need not be a whole one, would miss terms;
-* the scale head in two launches: its last layer needs every unit of the first, and a block of one launch cannot
-  read what the other blocks of that launch add.
-
-Two more forms are avoided because each was measured to cost about 1 us per evaluation: a local vector indexed
-by a variable, which the compiler keeps in memory (so ``_encode`` takes the vertex arrays as (N, 3) floats), and
-a branch that the lanes of one warp take differently (so ``_feature`` selects its source).
-
-Every sum is over all vertices. Sums per connected piece of a cut body are not built: they need the vertices
-visited piece by piece, through an index array that puts every block inside one piece, one launch that reduces
-the blocks of a piece and the last layer of the scale head in a launch over the pieces.
+Sums. ``wp.tile_sum(wp.tile(x))[0]`` is the sum of ``x`` over the threads of a block, one term per thread, the
+same in every thread and added in the same order in every run; a tile needs a launch of whole blocks. The
+launch of a stage is whole warps, so ``_gradient_rms`` reduces over the lanes of a warp with
+``tensor_cores.warp_max`` and ``warp_sum``. A block cannot read what the other blocks of its launch add, so the
+scale head is two launches. Only the stage with the ``"pool"`` adds atomically, to sums that the step
+``"clear_pool"`` of the first stage has set to zero. Every sum is over all vertices.
 """
 
 import numpy as np

@@ -45,7 +45,7 @@ def box_mesh(cells, spacing, origin=(0.0, 0.0, 0.0)):
     return vertices, tets
 
 
-def build_model(vertices, tets, materials, *, density=200.0, up_axis=newton.Axis.Z, massless=(), inactive=()):
+def build_model(vertices, tets, materials, *, density=200.0, up_axis=newton.Axis.Z, massless=()):
     """Build a stock tetrahedral model with lumped masses [kg] from ``density`` [kg/m^3]."""
     volume = np.linalg.det(vertices[tets[:, 1:]] - vertices[tets[:, :1]]) / 6.0
     mass = np.zeros(len(vertices))
@@ -57,7 +57,6 @@ def build_model(vertices, tets, materials, *, density=200.0, up_axis=newton.Axis
             vel=(0.0, 0.0, 0.0),
             mass=0.0 if index in massless else float(mass[index]),
             radius=0.0,
-            flags=0 if index in inactive else int(newton.ParticleFlags.ACTIVE),
         )
     for tet, (mu, lam, damping) in zip(tets, materials, strict=True):
         builder.add_tetrahedron(*map(int, tet), k_mu=float(mu), k_lambda=float(lam), k_damp=float(damping))
@@ -456,12 +455,12 @@ class TestNeuralSoftEnergy(unittest.TestCase):
 
     def test_fixed_rows_have_zero_gradient_and_zero_velocity(self):
         vertices, tets = box_mesh((2, 2, 2), 0.05, origin=(0.1, 0.1, 0.1))
-        massless, inactive = (0, 7, 13, 20), ()
-        model = build_model(vertices, tets, uniform_materials(len(tets)), massless=massless, inactive=inactive)
+        massless = (0, 7, 13, 20)
+        model = build_model(vertices, tets, uniform_materials(len(tets)), massless=massless)
         stiffness = area_lumped_stiffness(vertices, boundary_faces(tets)[0], 2.0e6)
         potential = IncrementalPotential(model, DT, mass_damping=2.0, floor_stiffness=stiffness, floor_height=0.12)
         fixed = np.zeros(len(vertices), dtype=bool)
-        fixed[list(massless + inactive)] = True
+        fixed[list(massless)] = True
         np.testing.assert_array_equal(potential.fixed.numpy(), fixed.astype(np.int32))
         rng = np.random.default_rng(7)
         q = deformed(vertices, 0.05, seed=8)

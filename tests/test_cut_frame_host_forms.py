@@ -514,7 +514,7 @@ class HostFormChecks(unittest.TestCase):
             self.assertTrue(same(lists.degree, degree), "the degrees differ")
         for (tets, vertex_count), piece in calls["pieces"]:
             self.assertTrue(same(piece, old_pieces(tets, vertex_count)), "the pieces differ")
-        for (keys, _), order in calls["order"]:
+        for (keys,), order in calls["order"]:
             self.assertTrue(same(order, np.argsort(keys, kind="stable")), "the stable order differs")
         for (nodes, _), (distinct, index) in calls["distinct"]:
             values, inverse = np.unique(nodes, return_inverse=True)
@@ -636,7 +636,7 @@ class TestHostFormsOnRandomInputs(HostFormChecks):
         sizes += ((70000, 70000), (100000, 400000), (3, 70000), (2000000, 3))
         for key_count, count in sizes:
             keys = rng.integers(0, key_count, size=count).astype(np.int32)
-            self.assertTrue(same(energy._stable_order(keys, key_count), np.argsort(keys, kind="stable")))
+            self.assertTrue(same(energy._stable_order(keys), np.argsort(keys, kind="stable")))
             distinct, index = energy._distinct_nodes(keys, key_count)
             values, inverse = np.unique(keys, return_inverse=True)
             self.assertTrue(same(distinct, values) and same(index, inverse), (key_count, count))
@@ -651,35 +651,6 @@ class TestHostFormsOnRandomInputs(HostFormChecks):
         chain = (3 * np.arange(200)[:, None] + np.arange(4)[None, :]).astype(np.int32)
         for tets in (chain, chain[::-1], chain[rng.permutation(len(chain))], np.concatenate((chain[:90], chain[110:]))):
             self.assertTrue(same(solver_module._pieces(tets, 640), old_pieces(tets, 640)))
-
-    def test_stable_order_of_keys_that_leave_no_room_for_positions(self):
-        # A key count that fills 64 bits with the positions: the order is then that of the stable sort itself.
-        keys = np.random.default_rng(15).integers(0, 1 << 62, size=300)
-        self.assertTrue(same(energy._stable_order(keys, 1 << 62), np.argsort(keys, kind="stable")))
-        keys = np.asarray([5, 0, 5, 3, 0], dtype=np.int64) + ((1 << 54) - 6)
-        for key_count in ((1 << 54) - 1, 1 << 54, 1 << 60):
-            self.assertTrue(same(energy._stable_order(keys, key_count), np.argsort(keys, kind="stable")), key_count)
-
-    def test_the_packed_order_takes_the_last_key_that_fits_and_none_beyond_it(self):
-        # Positions of n entries take ``bits`` bits, and a key up to 2^(63 - bits) - 1 fits above them in 63
-        # bits. The key 2^(63 - bits) does not: shifted it is the sign bit, and its entries would sort first.
-        # Both sides of that limit, for positions of 2, 3, 10 and 17 bits: with the highest key that fits the
-        # order comes from the one packed sort, with the next one from the stable sort.
-        rng = np.random.default_rng(17)
-        for count in (3, 5, 1000, 70000):
-            bits = int(count - 1).bit_length()
-            limit = 1 << (63 - bits)
-            for highest, packed in ((limit - 1, True), (limit, False)):
-                # Low keys, keys just below the highest, and the highest in the first, a middle and the last place.
-                keys = rng.integers(0, 7, size=count).astype(np.int64)
-                keys[rng.random(count) < 0.3] = highest - 1
-                keys[[0, count // 2, count - 1]] = highest
-                keys[1] = 0
-                expected = np.argsort(keys, kind="stable")
-                with patch.object(np, "argsort", wraps=np.argsort) as stable_sort:
-                    order = energy._stable_order(keys, highest + 1)
-                self.assertTrue(same(order, expected), (count, highest))
-                self.assertEqual(stable_sort.call_count, 0 if packed else 1, (count, highest))
 
     def test_packed_keys_at_the_node_counts_of_the_next_body(self):
         # A box of 74,333 nodes and 414,720 tetrahedra, about the phantom pad (97,489 and 413,405), with a
@@ -701,12 +672,12 @@ class TestHostFormsOnRandomInputs(HostFormChecks):
         self.assertGreater(int(edges.min(axis=1).max()) * vertex_count, 1 << 32)
         corners = tets.T.reshape(-1)
         self.assertGreater(vertex_count * len(corners), 1 << 32)
-        self.assertTrue(same(energy._stable_order(corners, vertex_count), np.argsort(corners, kind="stable")))
+        self.assertTrue(same(energy._stable_order(corners), np.argsort(corners, kind="stable")))
         chosen = tets[np.random.default_rng(16).random(len(tets)) < 0.02].T.reshape(-1)
         distinct, index = energy._distinct_nodes(chosen, vertex_count)
         values, inverse = np.unique(chosen, return_inverse=True)
         self.assertTrue(same(distinct, values) and same(index, inverse))
-        self.assertTrue(same(energy._stable_order(index, len(distinct)), np.argsort(index, kind="stable")))
+        self.assertTrue(same(energy._stable_order(index), np.argsort(index, kind="stable")))
         piece = solver_module._pieces(tets, vertex_count)
         self.assertTrue(same(piece, old_pieces(tets, vertex_count)), "the pieces differ")
         # The box, the tetrahedra on the copies and the seven lone vertices at the end.

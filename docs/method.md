@@ -437,7 +437,9 @@ per element. It forms $F$, takes the volume term from the current edges alone
 ($\mathrm{cof}(F)D_m^{-T}=\mathrm{cof}(D_s)/(6V)$ and $J=\det D_s/(6V)$) and
 writes the four corner gradients, the columns of $VPD_m^{-T}$ and their
 negative sum, to slots of its own: corner $c$ of element $e$ of $T$ lies at
-$cT+e$. `_nodal_gradient` runs per node and adds the inertia term, the floor
+$cT+e$, so that neighbouring threads write neighbouring memory: with the four
+corners of an element side by side the kernel took three times as long on the
+GB10. `_nodal_gradient` runs per node and adds the inertia term, the floor
 term and the corner slots of the node in a stored order. One thread thus sums
 each row in a fixed order, and the gradient is bitwise repeatable on a device,
 which an atomic scatter is not. `energy` sums $G$ in float64 from the FP32
@@ -823,6 +825,11 @@ costs 39 to 53 ns per term (from the times of loops of 0, 96, 192 and 384
 terms in a layer of 96 units, by the smallest sample of 3,000 alternating
 rounds of graphs of 16 launches, in two runs while other jobs held the GPU
 at 94 %).
+Two more forms cost about 1 µs per evaluation each and are avoided: a local
+vector indexed by a variable, which the compiler keeps in memory, so the
+kernel of the first stage takes the vertex arrays as (N, 3) floats, and a
+branch that the lanes of one warp take differently, so `_feature` selects its
+source.
 
 Warp compiles for one architecture per device. Where it emits PTX, that is
 the lowest architecture among the CUDA devices of the machine that is sm_75
@@ -1612,7 +1619,8 @@ other jobs held the device at 96 %. In four runs of the cutting benchmark all
 that `Example.cut` does after the geometry of the cutter, this rebuild
 included, took 35 to 51 ms in 11 of 12 cuts and 77 ms in one, while one or
 two other processes used the device: the time of a frame with a cut follows
-the load of the machine.
+the load of the machine. The potential orders the corners of its nodes by one
+sort of packed integers in 2.4 ms, where NumPy's stable sort takes 6.3 ms.
 
 Where a solver that is built anew so often has self-contact, its detector is
 built each time as well: for the surface of the uncut Baymax in 2.3 ms on CUDA
@@ -1790,6 +1798,20 @@ $\varepsilon/2$.
   proxy is bound to one fragment, so a neighbour can pass it without a
   tetrahedron losing its volume. A lip pair that the filters of the surface
   exclude is not kept apart either.
+- *What the proxies leave open.* What the class lists as not guaranteed was
+  seen in the measured cuts, each time at a small size: one proxy 0.039 mm in
+  front of the plane of a boundary face of its vertex, in one of 46 cuts of
+  the test block; on Baymax cut while pulled up by 30 mm, two faces of one
+  lip kinked against each other by up to 43 degrees at a crack-front vertex,
+  one vertex enclosed at rest between turned-over proxy triangles 0.03 mm
+  wide and once, with one lip pushed 12 mm into the other, two edges of 0.08
+  and 0.09 mm that ended through a triangle of the other lip; two filter
+  rings excluded no vertex-triangle pair of opposite lips and 2 of the 693
+  edge-edge lip pairs of the flat incision of the test block. The two
+  thresholds of the construction stand between what was measured: coincident
+  lips lay up to $10^{-7}$ m apart, against $10^{-6}$ m, and proxies folded
+  over each other in one plane at most $3.4\cdot10^{-9}$ m, the closest pair
+  that is no fold $6.5\cdot10^{-7}$ m, against $2\cdot10^{-7}$ m.
 - *Close pairs lock.* A plane stands where its pair is at the start of a
   projection, so a pair that travels as one relative to $\bar u$ advances
   along its normal by less than its gap per projection: the primitive in
@@ -2381,7 +2403,13 @@ is finer than 8 mm in the 18 seeds that were looked at (the smallest median
 edge is 8.14 mm), so the default pool is trained with the three lengths as
 they are set. `Trainer`
 refuses a slot whose rows are full at a detection at rest, with the counts;
-`contact_capacity` sets the rows.
+`contact_capacity` sets the rows. Detection takes the same time at any
+capacity, and the default of 256 was sized on Baymax at half size (median
+edge 9 mm): its fullest rows, with 35 and 59 pairs at rest against 13 and 24
+at full size, held 121 and 126 in the first 3,000 steps of a run on the
+default pool, and crushed bodies still overflow them in bursts, 425,038 pairs
+in a run of 6,000 steps, all in that slot during five consecutive time steps
+of one episode.
 
 Training and the solver differ in these known ways:
 

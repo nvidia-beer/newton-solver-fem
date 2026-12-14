@@ -16,6 +16,7 @@ Everything is built on the host with array code; the detections of touching prim
 state of the proxies for crossings run on the device.
 """
 
+import copy
 import dataclasses
 import math
 import types
@@ -82,13 +83,12 @@ _FRACTION_SLACK = 1.0e-6
 
 # Rest distance [m] below which two primitives touch; rest positions in FP32 are 6e-8 m apart near 1 m. Two cut
 # faces at one vertex with opposed normals are the lips of one zero-width cut when every corner of each lies
-# within this distance of the plane of the other: coincident lips measured up to 1e-7 m, the two faces of a wedge
-# of material leave it where they reach 1e-6 m / sin(angle) from the vertex (19 micrometres at 3 degrees).
+# within this distance of the plane of the other: coincident lips differ by their rounding, the two faces of a
+# wedge of material leave it where they reach 1e-6 m / sin(angle) from the vertex (19 micrometres at 3 degrees).
 _TOUCHING = 1.0e-6
 
 # Rest distance [m] below which the proxies of two primitives coincide: twice what the FP32 rounding of two equal
-# points gives near 1 m. Proxies folded over each other in one plane measured 3.4e-9 m at most on a 0.2 m block;
-# the closest pair that is no fold, at the rim of a cylinder cut of Baymax, 6.5e-7 m.
+# points gives near 1 m.
 _COINCIDING = 2.0e-7
 
 # A carried proxy must keep this share of the depth it had when it was created.
@@ -99,8 +99,8 @@ _ROW_CAPACITY = 32
 
 # Distance [m] that the ends of an edge must keep from the plane of a triangle, and the point where the edge meets
 # that plane from the three sides of the triangle, for the pair to count as a crossing in an audit. Proxy positions
-# in FP32 differ by 1.5e-8 m between the rest state and an embedding of it (measured on a 0.2 m block), so an edge
-# that meets a triangle exactly on a side is no crossing in either. The construction tests its rest state with
+# in FP32 differ by 1.5e-8 m between the rest state and an embedding of it on a body of 0.2 m, so an edge that
+# meets a triangle exactly on a side is no crossing in either. The construction tests its rest state with
 # _REST_CROSSING_DISTANCE, half of it: what an audit of the rest state counts, the construction has seen.
 _CROSSING_DISTANCE = 5.0e-7
 _REST_CROSSING_DISTANCE = 0.5 * _CROSSING_DISTANCE
@@ -150,14 +150,6 @@ def _merged(keys, more):
     return np.insert(keys, np.searchsorted(keys, more), more)
 
 
-def _among(keys, members):
-    """Return whether each key is one of the ascending distinct ``members``."""
-    if len(members) == 0:
-        return np.zeros(len(keys), dtype=bool)
-    slot = np.minimum(np.searchsorted(members, keys), len(members) - 1)
-    return members[slot] == keys
-
-
 def _relation(sources, targets, width, row_count):
     """Return the distinct (source, target) pairs as compressed rows: offsets (row_count + 1,) and targets.
 
@@ -195,6 +187,27 @@ def _recorded_pairs(pairs, count):
     pairs = pairs.numpy()
     valid = np.arange(pairs.shape[1]) < count[:, None]
     return np.nonzero(valid)[0], pairs[valid]
+
+
+def _detect(surface, positions, radius, detector=None):
+    """Return a detector of ``surface`` that holds every unfiltered pair closer than ``radius`` [m] at ``positions``.
+
+    ``detector`` is the one an earlier call returned for the surface: it reads the filters that the surface has
+    now and takes the new radius, so one detector serves several detections; a new one with rows twice as long
+    takes its place when a row was full. The hierarchies are built by "lbvh", the fastest to build; the recorded
+    rows do not depend on the constructor.
+    """
+    capacity = _ROW_CAPACITY
+    while True:
+        if detector is None:
+            detector = SurfaceContactDetector(
+                surface, radius, vt_capacity=capacity, ee_capacity=capacity, bvh_constructor="lbvh"
+            )
+        detector.query_radius = float(radius)
+        detector.detect(positions)
+        if not detector.overflow.numpy().any():
+            return detector
+        detector, capacity = None, 2 * detector.vt_capacity
 
 
 def canonical_bindings(nodes, weights):
@@ -603,10 +616,9 @@ class SurfaceAudit:
         lip_vt_filtered: Vertex-triangle pairs that touch on the published surface at rest without a common
             vertex or material point and that a filter excludes: opposite lips that Divide and Truncate does
             not keep apart, and neighbours within the rings at a place where the cutter left vertices within two
-            micrometres of each other (measured on Baymax: 20 at one such place on the rim of a cylinder cut, 4
-            at one where two cuts meet under 8 degrees). It does not depend on the configuration and is not
-            among the lip pairs above.
-        lip_ee_filtered: Such edge-edge pairs (59 and 10 at those places).
+            micrometres of each other. It does not depend on the configuration and is not among the lip pairs
+            above.
+        lip_ee_filtered: Such edge-edge pairs.
     """
 
     crossings: int
@@ -652,8 +664,7 @@ class EmbeddedContactSurface:
       rim under a sharp angle a slide along the boundary, on the line where two cuts meet a step behind both.
       A fourth plane is not kept. A cut face at the vertex may then be short of its depth, which
       ``proxy_depths`` reports, and the point may lie in front of the plane of an original boundary face at the
-      vertex (measured in one of 46 cuts: one proxy of the test block cut while pulled up, by 0.039 mm); the
-      next rule still keeps it in material.
+      vertex; the next rule still keeps it in material.
       ``u`` is at most ``4 proxy_depth`` long; a longer one is shortened and the depth is lost.
     - ``t = min(1, T / 3)``: ``T`` is how far the ray ``x + t u`` stays inside the material of the fragments that
       share a node with the vertex. A proxy therefore lies inside the clipped material of a fragment of its own
@@ -690,13 +701,11 @@ class EmbeddedContactSurface:
     depths, beyond the third of the thickness above; that a proxy triangle keeps its orientation
     (``flipped_faces`` counts those that do not: a rim vertex slides along the boundary past a neighbour that
     lies closer to the cut than the slide is long, and a vertex on the line of two cuts moves sideways past its
-    neighbours on one lip; a vertex behind such a triangle of its own neighbourhood is enclosed for an audit,
-    measured for one vertex at rest on Baymax cut while pulled up by 30 mm, between triangles 0.03 mm wide one
-    hop from the crack front); that an edge does not meet a triangle exactly on its side where a filter excludes
-    the pair of the edge and that side (a vertex that lies on an edge of the next fragment and carries a face
-    of a second cut is recessed sideways along the triangles of that fragment; measured on the block: one such
-    place after a slice and a sphere, one after two strokes of a sphere); anything for faces without a usable
-    normal, and for the rest state of proxies that stayed at their vertices, which is the published surface.
+    neighbours on one lip; a vertex behind such a triangle of its own neighbourhood is enclosed for an audit);
+    that an edge does not meet a triangle exactly on its side where a filter excludes the pair of the edge and
+    that side (a vertex that lies on an edge of the next fragment and carries a face of a second cut is recessed
+    sideways along the triangles of that fragment); anything for faces without a usable normal, and for the rest
+    state of proxies that stayed at their vertices, which is the published surface.
 
     **Proxies across cuts.** With ``previous``, a vertex whose binding existed on the previous surface keeps its
     proxy as a material point: the rest position of the old proxy is located again in the fragments of the
@@ -718,30 +727,24 @@ class EmbeddedContactSurface:
     clipped fragments: between two nodes that lie in the material of one fragment, and between a surface vertex
     bound to several nodes and those of them that lie in the material of the fragment of one of its triangles.
     A node lies in the material of a clipped fragment when its rest position is behind the plane of every usable
-    cut face of the fragment; a clipped fragment without such a face counts its four nodes. In the measured cuts
-    these are the pieces, beyond the end of an incision, of a tetrahedron whose pieces all keep its four nodes,
-    so the cut cannot open inside it. At a ``VERTEX_FRONT`` vertex the triangles are split by the side of the
-    cut they lie on, and a hop along a triangle reaches that vertex only for triangles of the same side; a hop
-    along a tetrahedron edge does not reach it. A lip of the cut at the vertex, a face that has a coincident
-    opposed face there, lies on the side its rest normal points away from; the normal is compared by its sign
-    along that of the largest lip at the vertex. Any other triangle at the vertex belongs to the side its
-    centroid lies on. The sign is right while two faces of one lip at the vertex are kinked against each other
-    by less than a right angle at rest; a cut made in a deformed state is kinked there, by up to 43 degrees in
-    the measured cuts (Baymax, cut while pulled up by 30 mm). Next to a crack front the opposite lips are then
-    pairs, while neighbours on one lip are not: measured on incisions cut flat, bent and pulled, on the test
-    block and on Baymax, the filters of two rings exclude no vertex-triangle pair of opposite lips. The hops
-    through a tetrahedron in which the cut ends exclude the pair of opposite lip edges that start at two of
-    its nodes: 2 of 693 edge-edge lip pairs of the flat incision of the test block, which ends twice, and 1
-    where a blade ends once. With three rings the lips within two hops of a crack-front vertex are excluded as
-    well; :attr:`SurfaceAudit.lip_vt_filtered` and ``lip_ee_filtered`` count what a surface excludes. An edge
-    between two crack-front vertices belongs to both lips, and the rings exclude its pairs with the edges of
-    either lip around it. An edge of one lip, one hop from the front, can therefore pass that front edge and cut
-    the triangle of the other lip that hangs on it, while the vertex-triangle pairs between the two are kept:
-    measured once, with one lip pushed 12 mm into the other under Divide and Truncate on Baymax cut while pulled
-    up by 30 mm, where two edges of 0.08 and 0.09 mm ended through one such triangle, 0.02 mm inside its front
-    edge; not on the test block cut flat, bent or pulled. Pairs that share a material point are found among the
-    pairs closer than 1e-6 m on the published surface at rest. On a body without cut faces the filters are those
-    of ``ContactSurface`` for the same rings and rest exclusion.
+    cut face of the fragment; a clipped fragment without such a face counts its four nodes: where it is a piece
+    of a tetrahedron beyond the end of an incision, all pieces keep its four nodes, so the cut cannot open
+    inside it. At a ``VERTEX_FRONT`` vertex the triangles are split by the side of the cut they lie on, and a
+    hop along a triangle reaches that vertex only for triangles of the same side; a hop along a tetrahedron edge
+    does not reach it. A lip of the cut at the vertex, a face that has a coincident opposed face there, lies on
+    the side its rest normal points away from; the normal is compared by its sign along that of the largest lip
+    at the vertex. Any other triangle at the vertex belongs to the side its centroid lies on. The sign is right
+    while two faces of one lip at the vertex are kinked against each other by less than a right angle at rest; a
+    cut made in a deformed state is kinked there. Next to a crack front the opposite lips are then pairs, while
+    neighbours on one lip are not. The hops through a tetrahedron in which the cut ends exclude the pair of
+    opposite lip edges that start at two of its nodes. With three rings the lips within two hops of a
+    crack-front vertex are excluded as well; :attr:`SurfaceAudit.lip_vt_filtered` and ``lip_ee_filtered`` count
+    what a surface excludes. An edge between two crack-front vertices belongs to both lips, and the rings exclude
+    its pairs with the edges of either lip around it. An edge of one lip, one hop from the front, can therefore
+    pass that front edge and cut the triangle of the other lip that hangs on it, while the vertex-triangle pairs
+    between the two are kept. Pairs that share a material point are found among the pairs closer than 1e-6 m on
+    the published surface at rest. On a body without cut faces the filters are those of ``ContactSurface`` for
+    the same rings and rest exclusion.
 
     The rest exclusion is one detection at the rest positions of the proxies; without cut faces these are the
     vertices, and the excluded pairs are those of ``ContactSurface``. With cut faces the radius must stay below
@@ -889,7 +892,8 @@ class EmbeddedContactSurface:
         if len(faces) == 0:
             raise ValueError("The published surface has no triangle with three different vertices.")
         sides = faces[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
-        edge_keys = _sorted_unique(sides.min(axis=1) * count + sides.max(axis=1))
+        side_keys = sides.min(axis=1) * count + sides.max(axis=1)
+        edge_keys = _sorted_unique(side_keys)
         edges = np.stack((edge_keys // count, edge_keys % count), axis=1)
         face_kinds, face_fragments = kinds[triangles], owners[triangles]
         cut_face = face_kinds == _CUT_KIND
@@ -901,8 +905,11 @@ class EmbeddedContactSurface:
         self.face_kinds = face_kinds
         self.face_fragments = face_fragments.astype(np.int32)
         self._key_nodes, self._key_weights = key_nodes, key_weights
-        self._faces, self._edges, self._edge_keys = faces, edges, edge_keys
-        self._rest, self._tets = rest, tets
+        # The nodes of a vertex that is its own proxy: an unused entry repeats a used node.
+        self._own_nodes = np.where(key_nodes >= 0, key_nodes, key_nodes[:, 3:])
+        self._faces, self._edges, self._rest, self._tets = faces, edges, rest, tets
+        # The edge of each of the three sides of every face, shape (3 F,).
+        self._side_edges = np.searchsorted(edge_keys, side_keys)
 
         # Rest geometry of the published surface.
         true_rest = np.einsum("nk,nki->ni", key_weights, rest[np.maximum(key_nodes, 0)])
@@ -912,14 +919,10 @@ class EmbeddedContactSurface:
         longest = np.linalg.norm(triangle - np.roll(triangle, 1, axis=1), axis=2).max(axis=1)
         usable = twice_area > _NEEDLE_HEIGHT * longest
         unit = np.where(usable[:, None], normals / np.where(usable, twice_area, 1.0)[:, None], 0.0)
-        self._true_rest, self._unit, self._usable, self._twice_area, self._cut_face = (
-            true_rest,
-            unit,
-            usable,
-            twice_area,
-            cut_face,
-        )
+        self._true_rest, self._unit, self._usable = true_rest, unit, usable
+        self._twice_area, self._cut_face = twice_area, cut_face
         self._recess(previous, clone_sources)
+        self._proxy_rest = np.einsum("nk,nki->ni", self._proxy_weights, self._rest[self._proxy_nodes])
 
         vt_keys, ee_keys = self._ring_filter(fractions)
 
@@ -931,11 +934,11 @@ class EmbeddedContactSurface:
         self.vertices = wp.array(np.arange(count), dtype=wp.int32, **on)
         self.proxy_nodes = wp.array(self._proxy_nodes, dtype=wp.int32, **on)
         self.proxy_weights = wp.array(self._proxy_weights, dtype=wp.vec4, **on)
-        used = np.where(key_nodes >= 0, key_nodes, key_nodes[:, 3:])
-        self.surface_nodes = wp.array(used, dtype=wp.int32, **on)
+        self.surface_nodes = wp.array(self._own_nodes, dtype=wp.int32, **on)
         self.surface_weights = wp.array(key_weights, dtype=wp.vec4, **on)
         self.surface_rest_positions = wp.array(true_rest, dtype=wp.vec3, **on)
 
+        self._detector = None
         self._set_filters(vt_keys, ee_keys)
         vt_touching, ee_touching = self._close_pairs(self.surface_rest_positions, _TOUCHING)
         vt_same, ee_same = self._same_material_vt(vt_touching), self._same_material_ee(ee_touching)
@@ -954,6 +957,8 @@ class EmbeddedContactSurface:
             vt_close, ee_close = self._close_pairs(self.rest_positions, rest_exclusion_radius)
             self.rest_excluded = (len(vt_close), len(ee_close))
             self._set_filters(_merged(vt_keys, vt_close), _merged(ee_keys, ee_close))
+        # The detector of the construction is let go: it holds 1 KiB of scratch for every vertex and edge.
+        self._detector = None
 
     def _constraints(self):
         """Collect the planes at every cut-face vertex and find the vertices that carry both lips of a cut.
@@ -1278,9 +1283,8 @@ class EmbeddedContactSurface:
     def _recess(self, previous, clone_sources):
         """Bind every vertex to its proxy: carried from ``previous`` where it still holds, else created."""
         count = self.vertex_count
-        key_nodes, key_weights = self._key_nodes, self._key_weights
-        self._proxy_nodes = np.where(key_nodes >= 0, key_nodes, key_nodes[:, 3:])
-        self._proxy_weights = key_weights.copy()
+        self._proxy_nodes = self._own_nodes.copy()
+        self._proxy_weights = self._key_weights.copy()
         self.proxy_depths = np.zeros(count)
         self.carried = np.zeros(count, dtype=bool)
         # By how much [m] a proxy missed the rows of the walls near its vertex when it was created.
@@ -1288,7 +1292,6 @@ class EmbeddedContactSurface:
         self._constraints()
         rows = self._rows
         if rows is None:
-            self._proxy_rest = np.einsum("nk,nki->ni", self._proxy_weights, self._rest[self._proxy_nodes])
             return
         fresh = np.ones(len(rows.vertices), dtype=bool)
         if previous is not None:
@@ -1333,7 +1336,6 @@ class EmbeddedContactSurface:
         taken = np.zeros_like(steps)
         taken[create] = fraction[:, None] * steps[create]
         self._wall_shortfalls[vertices] = self._wall_shortfall(taken)[create[held]]
-        self._proxy_rest = np.einsum("nk,nki->ni", self._proxy_weights, self._rest[self._proxy_nodes])
 
     def _rest_tangles(self, vt_lips, ee_lips):
         """Return for every vertex whether it takes part in a tangle of the proxy at rest, shape (S,).
@@ -1345,8 +1347,8 @@ class EmbeddedContactSurface:
         """
         tangled = self._crossings(self.rest_positions, _REST_CROSSING_DISTANCE)[1].numpy().astype(bool)
         vt_close, ee_close = self._close_pairs(self.rest_positions, _COINCIDING)
-        vt_close = vt_close[~_among(vt_close, vt_lips)]
-        ee_close = ee_close[~_among(ee_close, ee_lips)]
+        vt_close = np.setdiff1d(vt_close, vt_lips, assume_unique=True)
+        ee_close = np.setdiff1d(ee_close, ee_lips, assume_unique=True)
         face_count, edge_count = len(self._faces), len(self._edges)
         tangled[vt_close // face_count] = True
         tangled[self._faces[vt_close % face_count]] = True
@@ -1370,8 +1372,7 @@ class EmbeddedContactSurface:
             self._proxy_nodes[kept] = nodes[held]
             self._proxy_weights[kept] = weights[held]
             self.proxy_depths[kept] *= factor * fraction[held]
-        key_nodes = self._key_nodes[dropped]
-        self._proxy_nodes[dropped] = np.where(key_nodes >= 0, key_nodes, key_nodes[:, 3:])
+        self._proxy_nodes[dropped] = self._own_nodes[dropped]
         self._proxy_weights[dropped] = self._key_weights[dropped]
         self.proxy_depths[dropped] = 0.0
         self.carried[vertices] = False
@@ -1395,8 +1396,7 @@ class EmbeddedContactSurface:
             return
         halvings = 0
         while True:
-            moved = self.proxy_depths > 0.0
-            tangled = np.flatnonzero(self._rest_tangles(vt_lips, ee_lips) & moved)
+            tangled = np.flatnonzero(self._rest_tangles(vt_lips, ee_lips) & (self.proxy_depths > 0.0))
             if len(tangled) == 0:
                 return
             self._shorten(tangled, 0.5 if halvings < _UNTANGLE_ROUNDS else 0.0)
@@ -1486,14 +1486,9 @@ class EmbeddedContactSurface:
         single = np.flatnonzero((self._key_nodes[:, 2] < 0) & ~front)
         node_hops = count + sides + np.arange(len(self._rest))
         node_hops[self._key_nodes[single, 3]] = single
-        whole = self._tets[fractions >= 1.0]
-        links = np.concatenate(
-            (
-                node_hops[whole[:, _TET_EDGES].reshape(-1, 2)],
-                face_hops[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2),
-                self._material_links(fractions, face_hops, node_hops),
-            )
-        )
+        whole = node_hops[self._tets[fractions >= 1.0][:, _TET_EDGES].reshape(-1, 2)]
+        ends = face_hops[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
+        links = np.concatenate((whole, ends, self._material_links(fractions, face_hops, node_hops)))
         # Only a hop that ends on the surface counts in the last ring, and with two rings it starts there too.
         surface_hops = count + sides
         if self.filter_rings > 2:
@@ -1527,10 +1522,7 @@ class EmbeddedContactSurface:
 
         # Edge-edge pairs: the edges that hold a hop id near one of the edge. An edge at a crack-front vertex has
         # the hop ids of the triangles it bounds.
-        ends = face_hops[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
-        side = faces[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
-        edge = np.searchsorted(self._edge_keys, side.min(axis=1) * count + side.max(axis=1))
-        edge_hops = _sorted_unique(np.concatenate((edge, edge)) * hops + np.concatenate((ends[:, 0], ends[:, 1])))
+        edge_hops = _sorted_unique(np.tile(self._side_edges, 2) * hops + np.concatenate((ends[:, 0], ends[:, 1])))
         rows = edge_hops // hops
         ids = edge_hops - rows * hops
         hop_edges = _relation(ids, rows, edge_count, hops)
@@ -1551,28 +1543,18 @@ class EmbeddedContactSurface:
             ee_keys = np.concatenate((ee_keys, first[above] * edge_count + second[above]))
         return vt_keys, _sorted_unique(ee_keys)
 
-    def _filter_rows(self, vt_keys, ee_keys):
-        """Return ascending pair keys as compressed filter rows on the device.
-
-        The result holds the vertex-triangle offsets and entries, then the edge-edge offsets and entries.
-        """
+    def _set_filters(self, vt_keys, ee_keys):
+        """Store ascending pair keys as the compressed filter rows on the device."""
         face_count, edge_count = len(self._faces), len(self._edges)
         vt_offsets = np.searchsorted(vt_keys, np.arange(self.vertex_count + 1) * face_count)
         vt_rows = np.repeat(np.arange(self.vertex_count), np.diff(vt_offsets))
         ee_offsets = np.searchsorted(ee_keys, np.arange(edge_count + 1) * edge_count)
         ee_rows = np.repeat(np.arange(edge_count), np.diff(ee_offsets))
-        return (
-            wp.array(vt_offsets, dtype=wp.int32, device=self.device),
-            wp.array(vt_keys - vt_rows * face_count, dtype=wp.int32, device=self.device),
-            wp.array(ee_offsets, dtype=wp.int32, device=self.device),
-            wp.array(ee_keys - ee_rows * edge_count, dtype=wp.int32, device=self.device),
-        )
-
-    def _set_filters(self, vt_keys, ee_keys):
-        """Store ascending pair keys as the compressed filter rows on the device."""
-        self.vt_filter_offsets, self.vt_filter, self.ee_filter_offsets, self.ee_filter = self._filter_rows(
-            vt_keys, ee_keys
-        )
+        on = {"dtype": wp.int32, "device": self.device}
+        self.vt_filter_offsets = wp.array(vt_offsets, **on)
+        self.vt_filter = wp.array(vt_keys - vt_rows * face_count, **on)
+        self.ee_filter_offsets = wp.array(ee_offsets, **on)
+        self.ee_filter = wp.array(ee_keys - ee_rows * edge_count, **on)
 
     def _filter_keys(self):
         """Return the ascending keys of the pairs that the filters exclude, vertex-triangle and edge-edge."""
@@ -1584,42 +1566,12 @@ class EmbeddedContactSurface:
             ee_rows * len(self._edges) + self.ee_filter.numpy(),
         )
 
-    def _detector(self, positions, radius, filters=None):
-        """Return a detector that holds every unfiltered pair closer than ``radius`` [m] at ``positions`` (S,).
-
-        ``filters`` are the rows of :meth:`_filter_rows` to use in place of the filters of the surface. The
-        detector serves this one detection, so its hierarchies are built by "lbvh", the fastest to build; the
-        recorded rows do not depend on the constructor.
-        """
-        capacity = _ROW_CAPACITY
-        if filters is None:
-            filters = (self.vt_filter_offsets, self.vt_filter, self.ee_filter_offsets, self.ee_filter)
-        surface = types.SimpleNamespace(
-            vertex_count=self.vertex_count,
-            rest_positions=positions,
-            faces=self.faces,
-            edges=self.edges,
-            vertices=self.vertices,
-            vt_filter_offsets=filters[0],
-            vt_filter=filters[1],
-            ee_filter_offsets=filters[2],
-            ee_filter=filters[3],
-        )
-        while True:
-            detector = SurfaceContactDetector(
-                surface, radius, vt_capacity=capacity, ee_capacity=capacity, bvh_constructor="lbvh"
-            )
-            detector.detect(positions)
-            if not detector.overflow.numpy().any():
-                return detector
-            capacity *= 2
-
-    def _close_pairs(self, positions, radius, filters=None):
+    def _close_pairs(self, positions, radius):
         """Return the keys of the unfiltered pairs closer than ``radius`` [m] at ``positions`` (S,), ascending.
 
-        ``filters`` are the rows of :meth:`_filter_rows` to use in place of the filters of the surface.
+        The detector stays in ``_detector`` and serves the next call, see :func:`_detect`.
         """
-        detector = self._detector(positions, radius, filters)
+        self._detector = detector = _detect(self, positions, radius, self._detector)
         vt_rows, vt_faces = _recorded_pairs(detector.vt_pairs, detector.vt_count)
         ee_rows, ee_edges = _recorded_pairs(detector.ee_pairs, detector.ee_count)
         return vt_rows * len(self._faces) + vt_faces, ee_rows * len(self._edges) + ee_edges
@@ -1639,21 +1591,8 @@ class EmbeddedContactSurface:
         bvh = wp.Bvh(lower, upper)
         counts = wp.zeros(2, dtype=wp.int32, **on)
         crossed = wp.zeros(self.vertex_count, dtype=wp.int32, **on)
-        wp.launch(
-            _audit_crossings,
-            self.edges.shape[0],
-            [
-                x,
-                self.faces,
-                self.edges,
-                self.vt_filter_offsets,
-                self.vt_filter,
-                bvh.id,
-                wp.float64(distance),
-            ],
-            [counts, crossed],
-            **on,
-        )
+        inputs = [x, self.faces, self.edges, self.vt_filter_offsets, self.vt_filter, bvh.id, wp.float64(distance)]
+        wp.launch(_audit_crossings, self.edges.shape[0], inputs, [counts, crossed], **on)
         return counts, crossed
 
     def _filtered_lip_pairs(self):
@@ -1669,12 +1608,16 @@ class EmbeddedContactSurface:
         first, second = _follow(of_edge, edges.ravel(), *_relation(edges.ravel(), of_edge, edge_count, count))
         above = second > first
         ee_incident = _sorted_unique(first[above] * edge_count + second[above])
-        incident = self._filter_rows(vt_incident, ee_incident)
-        vt_touching, ee_touching = self._close_pairs(self.surface_rest_positions, _TOUCHING, incident)
+        # A copy that shares every array and has filters of its own: the pairs with a common vertex. Its detector
+        # holds the copy and is let go at once, so that neither waits for the collector.
+        incident = copy.copy(self)
+        incident._set_filters(vt_incident, ee_incident)
+        vt_touching, ee_touching = incident._close_pairs(self.surface_rest_positions, _TOUCHING)
+        incident._detector = None
         vt_lips = vt_touching[~self._same_material_vt(vt_touching)]
         ee_lips = ee_touching[~self._same_material_ee(ee_touching)]
         vt_keys, ee_keys = self._filter_keys()
-        return int(_among(vt_lips, vt_keys).sum()), int(_among(ee_lips, ee_keys).sum())
+        return int(np.isin(vt_lips, vt_keys).sum()), int(np.isin(ee_lips, ee_keys).sum())
 
     def _same_material_vt(self, keys):
         """Return whether the vertex of each vertex-triangle key is a material point of the triangle."""
@@ -1735,27 +1678,12 @@ class EmbeddedContactSurface:
         self.embed(q, x)
         published = wp.zeros(self.vertex_count, dtype=wp.vec3, **on)
         wp.launch(_embed, self.vertex_count, [q, self.surface_nodes, self.surface_weights], [published], **on)
-        detector = self._detector(x, radius)
+        detector = _detect(self, x, radius)
         counts = wp.zeros(9, dtype=wp.int32, **on)
         distances = wp.array([np.inf, np.inf], dtype=float, **on)
-        wp.launch(
-            _audit_pairs,
-            self.vertex_count + self.edges.shape[0],
-            [
-                x,
-                published,
-                self.surface_rest_positions,
-                self.faces,
-                self.edges,
-                detector.vt_pairs,
-                detector.vt_count,
-                detector.ee_pairs,
-                detector.ee_count,
-                _TOUCHING,
-            ],
-            [counts, distances],
-            **on,
-        )
+        pairs = [detector.vt_pairs, detector.vt_count, detector.ee_pairs, detector.ee_count]
+        inputs = [x, published, self.surface_rest_positions, self.faces, self.edges, *pairs, _TOUCHING]
+        wp.launch(_audit_pairs, self.vertex_count + self.edges.shape[0], inputs, [counts, distances], **on)
         crossings = self._crossings(x, _CROSSING_DISTANCE)[0].numpy()
         winding = wp.zeros(self.vertex_count, dtype=wp.float64, **on)
         wp.launch(_audit_winding, self.vertex_count, [x, self.faces, wp.float64(_TOUCHING)], [winding], **on)

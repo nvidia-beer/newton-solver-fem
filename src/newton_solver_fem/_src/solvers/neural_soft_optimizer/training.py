@@ -41,7 +41,7 @@ from .declaration import NetworkDeclaration
 from .detection import SurfaceContactDetector
 from .energy import IncrementalPotential, area_lumped_stiffness
 from .self_contact import SelfContactPenalty
-from .surface import ContactSurface
+from .surface import _TET_EDGES, ContactSurface
 from .weights import INITIAL_LOG_SCALE, UNREADABLE_ARCHIVE, NetworkWeights
 
 CHECKPOINT_VERSION = 4
@@ -57,8 +57,6 @@ in a sound state with residuals that have a logarithm; see :meth:`Trainer.step`.
 
 # Draws of a pre-deformed start shape before the rest shape is used instead.
 _PREDEFORMATION_ATTEMPTS = 8
-
-_TET_EDGES = np.array(((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -112,10 +110,7 @@ class TrainingConfig:
     region: float = 4.0
     """An episode is replaced once a coordinate of a vertex exceeds this distance from the origin [m]."""
     seed: int = 20261210
-    """Seed of the initial weights and of every random draw of the run, a nonnegative integer.
-
-    The default is this package's own; NeDO's released configuration has the seed 317.
-    """
+    """Seed of the initial weights and of every random draw of the run, a nonnegative integer."""
 
     def __post_init__(self):
         def positive_integers(values) -> bool:
@@ -251,11 +246,8 @@ def tetrahedral_block(
     for count, length, ratio in zip(cells, size, grading, strict=True):
         steps = ratio ** (np.arange(count) / max(count - 1, 1))
         nodes = np.concatenate(([0.0], np.cumsum(steps))) * (length / steps.sum())
-        if jitter > 0.0:
-            steps = np.diff(nodes)
-            reach = np.minimum(np.concatenate((steps[:1], steps)), np.concatenate((steps, steps[-1:])))
-        else:
-            reach = np.zeros(count + 1)
+        steps = np.diff(nodes)
+        reach = np.minimum(np.concatenate((steps[:1], steps)), np.concatenate((steps, steps[-1:])))
         axes.append((nodes - 0.5 * length, reach))
     points = np.stack(np.meshgrid(*(nodes for nodes, _ in axes), indexing="ij"), axis=-1).reshape(-1, 3)
     if jitter > 0.0:
@@ -294,14 +286,15 @@ class Body:
         points: Rest positions [m] moved so that their bounding box is centred at the origin, float64, shape (V, 3).
         tets: Tetrahedra, int32, shape (T, 4).
         edges: The distinct edges of all tetrahedra, lower vertex id first, shape (M, 2).
-        faces: Outward boundary triangles, shape (F, 3).
         surface: True for boundary vertices, shape (V,).
         centroids: Rest centroids of the tetrahedra [m], shape (T, 3).
         lumped_volume: Rest volume lumped to the vertices [m^3], a quarter of each tetrahedron per corner, shape (V,).
         lumped_area: Boundary area lumped to the vertices [m^2], a third of each triangle per corner, shape (V,).
         extent: Longest side of the bounding box [m].
-        median_edge: Median rest length of ``edges`` [m], the size of the elements that the self-contact lengths
-            of :meth:`SceneDistribution.contact_lengths` follow.
+        edge_lengths: Rest lengths of ``edges`` [m], shape (M,).
+        median_edge: Median of ``edge_lengths`` [m], the size of the elements that the self-contact lengths of
+            :meth:`SceneDistribution.contact_lengths` follow.
+        builder: Newton builder of the mesh, from which every slot finalizes its own model.
     """
 
     def __init__(self, points, tets):
@@ -320,16 +313,20 @@ class Body:
         self.points = points - 0.5 * (points.min(axis=0) + points.max(axis=0))
         self.tets = tets.astype(np.int32)
         self.edges = np.unique(np.sort(self.tets[:, _TET_EDGES].reshape(-1, 2), axis=1), axis=0)
-        self.faces = boundary_faces(self.tets)[0]
+        faces = boundary_faces(self.tets)[0]
         self.surface = np.zeros(len(points), dtype=bool)
-        self.surface[self.faces] = True
+        self.surface[faces] = True
         self.centroids = self.points[self.tets].mean(axis=1)
-        self.lumped_volume = np.zeros(len(points))
-        np.add.at(self.lumped_volume, self.tets.reshape(-1), np.repeat(volumes / 4.0, 4))
-        self.lumped_area = area_lumped_stiffness(self.points, self.faces, 1.0)
+        self.lumped_volume = np.bincount(self.tets.reshape(-1), np.repeat(volumes / 4.0, 4))
+        self.lumped_area = area_lumped_stiffness(self.points, faces, 1.0)
         self.extent = float(np.ptp(self.points, axis=0).max())
-        lengths = np.linalg.norm(self.points[self.edges[:, 1]] - self.points[self.edges[:, 0]], axis=1)
-        self.median_edge = float(np.median(lengths))
+        self.edge_lengths = np.linalg.norm(self.points[self.edges[:, 1]] - self.points[self.edges[:, 0]], axis=1)
+        self.median_edge = float(np.median(self.edge_lengths))
+        self.builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+        for point, volume in zip(self.points, self.lumped_volume, strict=True):
+            self.builder.add_particle(pos=tuple(map(float, point)), vel=(0.0, 0.0, 0.0), mass=float(volume), radius=0.0)
+        for tet in self.tets:
+            self.builder.add_tetrahedron(*map(int, tet), k_mu=1.0, k_lambda=1.0, k_damp=0.0)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -469,14 +466,9 @@ class SceneDistribution:
     contact_capacity: int = 256
     """Self-contact pairs recorded per boundary vertex and per boundary edge, a positive integer.
 
-    Detection takes the same time at any capacity. Baymax at half size, with a median edge of 9 mm, sets the
-    default: at rest its fullest rows hold 35 vertex-triangle and 59 edge-edge pairs, against 13 and 24 at full
-    size, and in the first 3,000 steps of a run on the default meshes they held 121 and 126. A full row keeps
-    its lowest ids, not its nearest pairs, and a dropped pair is missing from the potential of that time step,
-    which stays a potential. A mesh whose rows are full at rest is therefore refused when the trainer is built.
-    Crushed bodies still overflow their rows in bursts: a run of 6,000 steps on the default meshes dropped
-    425,038 pairs, all of them in the half-size Baymax slot during five consecutive time steps of one episode.
-    :meth:`Trainer.step` reports the count.
+    A full row keeps its lowest ids, not its nearest pairs, and a dropped pair is missing from the potential of
+    that time step, which stays a potential. A mesh whose rows are full at rest is therefore refused when the
+    trainer is built; :meth:`Trainer.step` reports the pairs that are dropped later.
     """
 
     def __post_init__(self):
@@ -521,12 +513,8 @@ class SceneDistribution:
         A mesh whose median edge ``median_edge`` [m] is at least ``contact_reference_edge`` takes
         ``contact_query_radius``, ``contact_radius`` and ``contact_rest_exclusion`` as they are. On a finer mesh
         each of the three is multiplied by ``median_edge / contact_reference_edge``, so that the query radius
-        stays at ``contact_query_radius / contact_reference_edge`` median edges, 1.25 with the defaults. Lengths
-        that do not shrink with the mesh fill its rows at rest: with a query radius of 10 mm a row of a mesh
-        with edges of 1.25 mm lists more than a thousand pairs, nearly all of them far outside the contact
-        radius, and the pairs in contact find no room. The default reference keeps the lengths of every mesh
-        down to Baymax at half size, for which ``contact_capacity`` was sized and whose query radius is 1.12
-        median edges.
+        stays at ``contact_query_radius / contact_reference_edge`` median edges, 1.25 with the defaults: lengths
+        that do not shrink with the mesh fill its rows at rest.
         """
         if median_edge >= self.contact_reference_edge:
             return self.contact_query_radius, self.contact_radius, self.contact_rest_exclusion
@@ -781,18 +769,10 @@ class PoolArrays(NamedTuple):
         )
 
 
-# Fields of a scene and buffers of an episode as a checkpoint stores them.
-_SCENE_SCALARS = (
-    "dt",
-    "poisson_ratio",
-    "density",
-    "mass_damping",
-    "floor_stiffness",
-    "spring_stiffness",
-    "spring_release",
-)
-_SCENE_ARRAYS = ("young_modulus", "gravity", "positions", "velocities", "fixed", "spring_weights", "spring_velocity")
-_EPISODE_BUFFERS = ("q", "qd", "x", "gradient", "last_gradient", "last_update", "log_scale", "end_state")
+# The numbers and the arrays of a scene and the buffers of an episode, in the order in which a checkpoint stores them.
+_SCENE_SCALARS = tuple(field.name for field in dataclasses.fields(Scene) if field.type is float)
+_SCENE_ARRAYS = tuple(field.name for field in dataclasses.fields(Scene) if field.type is np.ndarray)
+_EPISODE_BUFFERS = ("qd_previous", "q", "qd", "x", "gradient", "last_gradient", "last_update", "log_scale", "end_state")
 
 
 class Episode:
@@ -833,26 +813,22 @@ class Episode:
         body: Mesh of the slot.
         device: Warp device of the model and of every buffer.
         model: Stock Newton model of the mesh; :meth:`reset` writes masses, materials and gravity into it.
-        potential: Incremental potential of the current scene.
         contact: Self-contact penalty of the slot, or None.
+        potential: Incremental potential of the scene; like the six below it exists once the episode was reset.
         scene: Scene the episode runs.
         stiffness_scale: Factor on the floor stiffness and on the self-contact stiffness of the scene.
         budget: Network iterations per time step.
-        horizon: Time steps after which the episode is replaced; 0 before the first reset.
+        horizon: Time steps after which the episode is replaced.
         time_step: Number of completed time steps.
         iteration: Number of accepted iterations of the current time step.
         q: Positions at the start of the time step [m], ``wp.vec3`` array of shape (V,).
         qd: Velocities at the start of the time step [m/s], shape (V,).
-        x: Current iterate [m]; like the six entries below the rows of the slot in the array of the pool.
-        trial: Proposed iterate [m].
-        gradient: Gradient of the potential at ``x`` [N]; fixed rows are zero.
-        trial_gradient: Gradient of the potential at ``trial`` [N]; fixed rows are zero.
-        last_gradient: Gradient at the iterate before ``x`` [N]; zero in a new episode.
-        last_update: Update that led to ``x`` [m]; zero in a new episode.
-        fixed: Nonzero where a vertex is held, ``wp.int32`` of shape (V,).
-        log_scale: Logarithm of the step scale [m] per axis, ``wp.vec3`` of shape (1,).
-        end_state: Six ``wp.float64`` numbers: the sum of squares of the gradient [N^2] at the start iterate of
-            the time step, written by :meth:`begin_time_step`, and what :meth:`finish_time_step` writes.
+        qd_previous: Velocities at the start of the time step before [m/s], shape (V,); ``qd`` in the first one.
+        x, trial, gradient, trial_gradient, last_gradient, last_update, fixed: The rows of the slot, shape (V,), in
+            the arrays of those names of the pool; :class:`PoolArrays` says what each holds.
+        log_scale: The entry of the slot in ``pool.log_scale``, shape (1,).
+        end_state: The row of the slot in ``pool.end_state``: the sum of squares of the gradient [N^2] at the start
+            iterate of the time step, written by :meth:`begin_time_step`, and what :meth:`finish_time_step` writes.
     """
 
     def __init__(
@@ -888,17 +864,11 @@ class Episode:
             self._dropped = detector.overflow
         self._contact_stiffness = distribution.contact_stiffness
 
-        builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
-        for point, volume in zip(body.points, body.lumped_volume, strict=True):
-            builder.add_particle(pos=tuple(map(float, point)), vel=(0.0, 0.0, 0.0), mass=float(volume), radius=0.0)
-        for tet in body.tets:
-            builder.add_tetrahedron(*map(int, tet), k_mu=1.0, k_lambda=1.0, k_damp=0.0)
-        self.model = builder.finalize(device=device)
-        self.potential = None
+        self.model = body.builder.finalize(device=device)
 
         self.q = wp.zeros(count, dtype=wp.vec3, device=device)
         self.qd = wp.zeros(count, dtype=wp.vec3, device=device)
-        self._qd_previous = wp.zeros(count, dtype=wp.vec3, device=device)
+        self.qd_previous = wp.zeros(count, dtype=wp.vec3, device=device)
         self._anchor = wp.zeros(count, dtype=wp.vec3, device=device)
         self._spring_weight = wp.zeros(count, dtype=float, device=device)
         self.x = pool.x[rows]
@@ -912,22 +882,11 @@ class Episode:
         self.end_state = pool.end_state[slot]
 
         self._edges = wp.array(body.edges, dtype=wp.vec2i, device=device)
-        rest_length = np.linalg.norm(body.points[body.edges[:, 1]] - body.points[body.edges[:, 0]], axis=1)
-        self._rest_length = wp.array(rest_length, dtype=float, device=device)
+        self._rest_length = wp.array(body.edge_lengths, dtype=float, device=device)
         self._tets = wp.array(body.tets, dtype=wp.vec4i, device=device)
         self._squares = wp.zeros((count + GROUP - 1) // GROUP, dtype=wp.float64, device=device)
         self._counts = wp.zeros(2, dtype=wp.int32, device=device)
         self._reach = wp.zeros(1, dtype=float, device=device)
-
-        self.scene = None
-        self.stiffness_scale = 0.0
-        self.budget = 0
-        self.horizon = 0
-        self.time_step = 0
-        self.iteration = 0
-        self._spring_stiffness = 0.0
-        self._spring_offset = wp.vec3(0.0)
-        self._mask_fixed = False
 
     def _build(self, scene: Scene, stiffness_scale: float) -> None:
         """Set what follows from the scene alone: masses, materials, the potential, the stiffness of the contact,
@@ -964,7 +923,7 @@ class Episode:
         self._build(scene, stiffness_scale)
         self.q.assign(scene.positions)
         self.qd.assign(scene.velocities)
-        self._qd_previous.assign(scene.velocities)
+        self.qd_previous.assign(scene.velocities)
         self.last_gradient.zero_()
         self.last_update.zero_()
         self.log_scale.fill_(wp.vec3(INITIAL_LOG_SCALE))
@@ -977,13 +936,8 @@ class Episode:
         """Write the start iterate of the time step that begins at ``q`` and ``qd`` to ``out`` [m]."""
         scene, potential = self.scene, self.potential
         damped_dt = scene.dt * math.exp(-scene.mass_damping * scene.dt)
-        wp.launch(
-            _predict,
-            potential.particle_count,
-            [self.q, self.qd, self._qd_previous, potential.fixed, self.model.gravity, scene.dt, damped_dt],
-            [out],
-            device=self.device,
-        )
+        inputs = [self.q, self.qd, self.qd_previous, potential.fixed, self.model.gravity, scene.dt, damped_dt]
+        wp.launch(_predict, potential.particle_count, inputs, [out], device=self.device)
 
     def _begin(self, start: wp.array[wp.vec3]) -> None:
         """Set what a time step keeps beside its iterate: the inertia terms of the potential, the contact pairs
@@ -1011,20 +965,9 @@ class Episode:
         if self.contact is not None:
             self.contact.add_gradient(x, out)
         if self._spring_stiffness > 0.0 or self._mask_fixed:
-            wp.launch(
-                _add_spring_gradient,
-                self.potential.particle_count,
-                [
-                    x,
-                    self._anchor,
-                    self._spring_weight,
-                    self.potential.fixed,
-                    self._spring_stiffness,
-                    self._spring_offset,
-                ],
-                [out],
-                device=self.device,
-            )
+            fixed = self.potential.fixed
+            inputs = [x, self._anchor, self._spring_weight, fixed, self._spring_stiffness, self._spring_offset]
+            wp.launch(_add_spring_gradient, fixed.shape[0], inputs, [out], device=self.device)
 
     def _sum_squares(self, entry: int) -> None:
         """Write the sum of the squares of ``gradient`` [N^2] to ``end_state[entry]``."""
@@ -1041,7 +984,7 @@ class Episode:
         finite, and the number of self-contact pairs the detection of this time step could not record.
         """
         device, counts, reach = self.device, self._counts, self._reach
-        wp.copy(self._qd_previous, self.qd)
+        wp.copy(self.qd_previous, self.qd)
         self.potential.finish_step(self.x, self.qd)
         wp.copy(self.q, self.x)
         self.time_step += 1
@@ -1049,30 +992,20 @@ class Episode:
         counts.zero_()
         reach.zero_()
         edges, tets = self._edges, self._tets
-        wp.launch(
-            _count_degenerate_edges,
-            edges.shape[0],
-            [self.x, edges, self._rest_length, max_edge_ratio],
-            [counts],
-            device=device,
-        )
+        inputs = [self.x, edges, self._rest_length, max_edge_ratio]
+        wp.launch(_count_degenerate_edges, edges.shape[0], inputs, [counts], device=device)
         wp.launch(_count_inverted_tets, tets.shape[0], [self.x, tets], [counts], device=device)
         wp.launch(_largest_coordinate, self.x.shape[0], [self.x], [reach], device=device)
-        wp.launch(
-            _collect_end_state,
-            1,
-            [counts, edges.shape[0], tets.shape[0], reach, self._dropped],
-            [self.end_state],
-            device=device,
-        )
+        inputs = [counts, edges.shape[0], tets.shape[0], reach, self._dropped]
+        wp.launch(_collect_end_state, 1, inputs, [self.end_state], device=device)
 
     def state(self) -> dict[str, np.ndarray]:
         """Return what :meth:`load_state` needs to continue the episode, as host arrays by name.
 
         These are the fields of the scene, its seven numbers as ``scalars`` in float64, the stiffness scale, the
-        ``schedule`` of budget, horizon, time step and iteration, the velocities before those of ``qd`` as
-        ``qd_previous`` and the buffers ``q``, ``qd``, ``x``, ``gradient``, ``last_gradient``, ``last_update``,
-        ``log_scale`` and ``end_state``. The contact pairs are not among them: they follow from the others.
+        ``schedule`` of budget, horizon, time step and iteration and the buffers ``qd_previous``, ``q``, ``qd``,
+        ``x``, ``gradient``, ``last_gradient``, ``last_update``, ``log_scale`` and ``end_state``. The contact pairs
+        are not among them: they follow from the others.
         The arrays of the buffers are copies, which later steps leave as they are.
         """
         scene = self.scene
@@ -1081,7 +1014,6 @@ class Episode:
         state["stiffness_scale"] = np.float64(self.stiffness_scale)
         state["schedule"] = np.array([self.budget, self.horizon, self.time_step, self.iteration], dtype=np.int64)
         # On the CPU numpy() returns a view of the buffer.
-        state["qd_previous"] = self._qd_previous.numpy().copy()
         for name in _EPISODE_BUFFERS:
             state[name] = getattr(self, name).numpy().copy()
         return state
@@ -1097,7 +1029,6 @@ class Episode:
         scalars = dict(zip(_SCENE_SCALARS, map(float, state["scalars"]), strict=True))
         self._build(Scene(**scalars, **{name: state[name] for name in _SCENE_ARRAYS}), float(state["stiffness_scale"]))
         self.budget, self.horizon, self.time_step, iteration = map(int, state["schedule"])
-        self._qd_previous.assign(state["qd_previous"])
         for name in _EPISODE_BUFFERS:
             getattr(self, name).assign(state[name])
         # The contact pairs of the time step were detected at its start iterate, which follows from the start
@@ -1201,37 +1132,34 @@ class Trainer:
             mesh = (id(points), id(tets))
             if mesh not in bodies:
                 bodies[mesh] = Body(points, tets)
-            slots.append(mesh)
+            slots.append(bodies[mesh])
         clearance = distribution.floor_clearance[1]
-        for slot, mesh in enumerate(slots):
-            extent = bodies[mesh].extent
-            if extent + clearance > config.region:
+        for slot, body in enumerate(slots):
+            if body.extent + clearance > config.region:
                 raise ValueError(
                     f"The mesh of slot {slot} does not fit the region of {config.region:g} m around the origin, "
-                    f"beyond which an episode is replaced: its longest side is {extent:g} m and its lowest vertex "
-                    f"starts up to {clearance:g} m above the floor. Time steps of such a body end beyond the "
-                    "region and are not sampled. Give the mesh in metres, or the configuration a larger region."
+                    f"beyond which an episode is replaced: its longest side is {body.extent:g} m and its lowest "
+                    f"vertex starts up to {clearance:g} m above the floor. Time steps of such a body end beyond "
+                    "the region and are not sampled. Give the mesh in metres, or the configuration a larger region."
                 )
         self.declaration = declaration or NetworkDeclaration.bundled()
-        sizes = [len(bodies[mesh].points) for mesh in slots]
+        sizes = [len(body.points) for body in slots]
         first = np.concatenate(([0], np.cumsum(sizes)[:-1])).astype(np.int32)
         self.pool = pool = PoolArrays.allocate(first, sum(sizes), device)
-        self._torch = PoolNetwork(
-            self.declaration, pool, [bodies[mesh].edges for mesh in slots], weight_decay=config.weight_decay
-        )
+        edges = [body.edges for body in slots]
+        self._torch = PoolNetwork(self.declaration, pool, edges, weight_decay=config.weight_decay)
         self.network, self.optimizers = self._torch.network, self._torch.optimizers
         self.set_weights(initial_weights(self.declaration, np.random.default_rng((config.seed, 1))))
 
         surfaces = {}
         self.episodes = []
-        for slot, (mesh, contact) in enumerate(zip(slots, self_contact, strict=True)):
-            body = bodies[mesh]
-            if contact and mesh not in surfaces:
+        for slot, (body, contact) in enumerate(zip(slots, self_contact, strict=True)):
+            if contact and body not in surfaces:
                 rest_exclusion = distribution.contact_lengths(body.median_edge)[2]
-                surfaces[mesh] = ContactSurface(
+                surfaces[body] = ContactSurface(
                     body.tets, body.points, rest_exclusion_radius=rest_exclusion, device=device
                 )
-            self.episodes.append(Episode(body, surfaces[mesh] if contact else None, distribution, pool, slot))
+            self.episodes.append(Episode(body, surfaces[body] if contact else None, distribution, pool, slot))
 
         self.reset_pool()
 

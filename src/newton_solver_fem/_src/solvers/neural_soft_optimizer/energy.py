@@ -14,21 +14,16 @@ import numpy as np
 import warp as wp
 from newton import Model, ParticleFlags
 
-# One atomic target serialises the double-precision adds of all elements,
-# which took longer than the elastic energy itself on the GB10 (0.035 ms of
-# 0.065 ms at 38,730 elements). Spreading them over this many partial sums
-# removes the wait; more targets gained nothing.
+from ...cutting.volume_guard import _longest_edge
+
+# The energy adds in double precision to this many partial sums, so that the threads do not wait for one target.
 _ENERGY_PARTIAL_SUMS = 64
 
-# A free node of a cut model is soft when its fragments keep less than this
-# share of the rest stiffness of their whole tetrahedra. The network gives
-# every node an update of one size, which is a few percent of the way of such
-# a node to the minimiser of its own problem; docs/method.md has the measured
-# shares and the runs that chose a tenth over a hundredth.
+# A free node of a cut model is soft when its fragments keep less than this share of the rest stiffness of their
+# whole tetrahedra; docs/method.md, "Soft nodes and collapsing fragments", gives the reason and the measurements.
 _SOFT_NODE_SHARE = 0.1
 
-# The det F that ``raise_volumes`` asks of a cut fragment: the default minimum
-# of ``CutVolumeGuard``, the only value that was run.
+# The det F that ``raise_volumes`` asks of a cut fragment, the default minimum of ``CutVolumeGuard``.
 _VOLUME_FLOOR = 0.05
 
 
@@ -96,9 +91,7 @@ def _corner_gradients(
     g1 = wp.vec3(H[0, 0], H[1, 0], H[2, 0]) + pressure * c1
     g2 = wp.vec3(H[0, 1], H[1, 1], H[2, 1]) + pressure * c2
     g3 = wp.vec3(H[0, 2], H[1, 2], H[2, 2]) + pressure * c3
-    # Corner c of element e is stored at c T + e. Neighbouring threads then
-    # write neighbouring memory; with the four corners of an element side by
-    # side this kernel took three times as long on the GB10.
+    # Corner c of element e is stored at c T + e, so that neighbouring threads write neighbouring memory.
     count = tet_indices.shape[0]
     corner_gradient[e] = -(g1 + g2 + g3)
     corner_gradient[count + e] = g1
@@ -225,27 +218,22 @@ def _soft_node_steps(
         inverse_rest = tet_poses[e]
         constants = tet_constants[e]
         F = wp.matrix_from_cols(d1, d2, d3) * inverse_rest
+        cofactors = wp.matrix_from_rows(wp.cross(d2, d3), wp.cross(d3, d1), wp.cross(d1, d2))
         # b [1/m]: the gradient of the shape function of the corner, a row of Dm^-1 or minus their sum.
         # n [m^2]: cof(F) b / det(Dm^-1), a column of cof(Ds) or minus their sum.
-        row1 = wp.vec3(inverse_rest[0, 0], inverse_rest[0, 1], inverse_rest[0, 2])
-        row2 = wp.vec3(inverse_rest[1, 0], inverse_rest[1, 1], inverse_rest[1, 2])
-        row3 = wp.vec3(inverse_rest[2, 0], inverse_rest[2, 1], inverse_rest[2, 2])
-        c1 = wp.cross(d2, d3)
-        c2 = wp.cross(d3, d1)
-        c3 = wp.cross(d1, d2)
-        b = -(row1 + row2 + row3)
-        n = -(c1 + c2 + c3)
+        b = -(inverse_rest[0] + inverse_rest[1] + inverse_rest[2])
+        n = -(cofactors[0] + cofactors[1] + cofactors[2])
         if corner == 1:
-            b = row1
-            n = c1
+            b = inverse_rest[0]
+            n = cofactors[0]
         elif corner == 2:
-            b = row2
-            n = c2
+            b = inverse_rest[1]
+            n = cofactors[1]
         elif corner == 3:
-            b = row3
-            n = c3
+            b = inverse_rest[2]
+            n = cofactors[2]
         invariant = wp.ddot(F, F)
-        J = constants[3] * wp.dot(d1, c1)
+        J = constants[3] * wp.dot(d1, cofactors[0])
         shear = constants[0] * (1.0 - 1.0 / (invariant + 1.0))
         stretch = F * b
         volume = constants[3] * n
@@ -259,14 +247,6 @@ def _soft_node_steps(
     update[i] = -relaxation[k] * (wp.inverse(scale * hessian) * (scale * gradient))
 
 
-@wp.func
-def _longest_edge(a: wp.vec3, b: wp.vec3, c: wp.vec3):
-    """Longest of the six edges [m] of a tetrahedron with the edge vectors ``a``, ``b``, ``c`` from one corner."""
-    squared = wp.max(wp.max(wp.dot(a, a), wp.dot(b, b)), wp.dot(c, c))
-    squared = wp.max(squared, wp.max(wp.dot(a - b, a - b), wp.max(wp.dot(a - c, a - c), wp.dot(b - c, b - c))))
-    return wp.sqrt(squared)
-
-
 @wp.kernel(enable_backward=False)
 def _volume_requests(
     x: wp.array[wp.vec3],
@@ -274,7 +254,6 @@ def _volume_requests(
     tet_indices: wp.array2d[wp.int32],
     tet_poses: wp.array[wp.mat33],
     inverse_mass: wp.array[float],
-    floor: float,
     request: wp.array[wp.vec3],
     asks: wp.array[wp.int32],
 ):
@@ -295,19 +274,16 @@ def _volume_requests(
     denominator = w0 * wp.dot(g0, g0) + w1 * wp.dot(g1, g1) + w2 * wp.dot(g2, g2) + w3 * wp.dot(g3, g3)
     multiplier = float(0.0)
     asking = int(0)
-    if J < floor and denominator > 0.0:
+    if J < _VOLUME_FLOOR and denominator > 0.0:
         # Near a collapse dJ/dX is small and the step to the floor long: no corner moves further than a quarter
         # of the longest edge, now or at rest, as in CutVolumeGuard. One factor for the four corners keeps
-        # sum_i m_i dX_i = 0.
-        rest = wp.inverse(tet_poses[e])
-        ra = wp.vec3(rest[0, 0], rest[1, 0], rest[2, 0])
-        rb = wp.vec3(rest[0, 1], rest[1, 1], rest[2, 1])
-        rc = wp.vec3(rest[0, 2], rest[1, 2], rest[2, 2])
-        radius = 0.25 * wp.min(_longest_edge(a, b, c), _longest_edge(ra, rb, rc))
+        # sum_i m_i dX_i = 0. The rest edges are the columns of Dm, here the rows of its transpose.
+        rest = wp.transpose(wp.inverse(tet_poses[e]))
+        radius = 0.25 * wp.min(_longest_edge(a, b, c), _longest_edge(rest[0], rest[1], rest[2]))
         furthest = wp.max(
             wp.max(w0 * wp.length(g0), w1 * wp.length(g1)), wp.max(w2 * wp.length(g2), w3 * wp.length(g3))
         )
-        multiplier = wp.min((floor - J) / denominator, radius / furthest)
+        multiplier = wp.min((_VOLUME_FLOOR - J) / denominator, radius / furthest)
         asking = 1
     # Corner c of fragment k is stored at c K + k, as the corner gradients are.
     count = fragments.shape[0]
@@ -357,19 +333,16 @@ def _host(values, dtype):
     return np.asarray(values.numpy() if isinstance(values, wp.array) else values, dtype=dtype)
 
 
-def _stable_order(keys: np.ndarray, key_count: int) -> np.ndarray:
+def _stable_order(keys: np.ndarray) -> np.ndarray:
     """Return the indices that sort ``keys`` and keep equal keys in their order, shape (len(keys),), int64.
 
-    ``keys`` are integers in ``[0, key_count)``. The result is that of ``np.argsort(keys, kind="stable")``,
-    which merges runs and takes more than twice as long as the one sort here: each key is written above its
-    position in one integer of 64 bits, ``key << bits | position``; these numbers are distinct, and sorted
-    they hold the positions in the order asked for.
+    The result is that of ``np.argsort(keys, kind="stable")``, from one sort of integers: each key is written
+    above its position, ``key << bits | position``; these numbers are distinct, and sorted they hold the
+    positions in the order asked for. ``keys`` are rows of a Warp array, int32 and not negative, so that a key
+    and a position fit one integer of 64 bits.
     """
     count = len(keys)
-    bits = max(int(count - 1).bit_length(), 1)
-    if (max(int(key_count), 1) - 1) >> (63 - bits):
-        # A key and a position do not fit one integer of 64 bits together.
-        return np.argsort(keys, kind="stable")
+    bits = int(count - 1).bit_length()
     order = keys.astype(np.int64)
     order <<= bits
     order |= np.arange(count, dtype=np.int64)
@@ -394,16 +367,11 @@ def _distinct_nodes(nodes: np.ndarray, node_count: int) -> tuple[np.ndarray, np.
 def area_lumped_stiffness(rest_positions, surface_triangles, stiffness: float) -> np.ndarray:
     """Return the nodal floor stiffness [N/m] of a surface penalty [N/m^3], shape (N,), float64.
 
-    Each boundary triangle gives one third of its rest area to each of its
-    vertices; interior nodes receive zero. The arithmetic is that of
-    ``PlaneContact``: from the same single-precision positions, such as
-    ``model.particle_q``, both give identical nodal values. The positions are
-    used in the precision they are given in, as ``newton.ModelBuilder`` uses
-    them for the rest shapes of the elements. Double-precision vertices that
-    single precision does not hold exactly therefore give values that differ
-    from those of ``PlaneContact`` by the rounding of the positions: of order
-    ``eps |x| / L`` of the value for coordinates of size ``|x|`` and edges of
-    length ``L``, which is 1e-6 on the Baymax mesh.
+    Each boundary triangle gives one third of its rest area to each of its vertices; interior nodes receive
+    zero. The arithmetic is that of ``PlaneContact`` in the precision of the positions given: from the same
+    single-precision positions, such as ``model.particle_q``, both give identical nodal values, and vertices in
+    double precision that single precision does not hold exactly give values that differ by their rounding, of
+    order ``eps |x| / L`` of the value for coordinates of size ``|x|`` and edges of length ``L``.
 
     Args:
         rest_positions: Rest positions [m], NumPy or Warp array of shape (N, 3).
@@ -543,10 +511,9 @@ class IncrementalPotential:
         if not active.any():
             raise ValueError("The incremental potential needs an active particle.")
         # The rows of the potential: every particle of the model, or its active ones.
-        rows = slice(None) if active.all() else np.flatnonzero(active).astype(np.int32)
-        compact = not isinstance(rows, slice)
-        self.particle_count = len(rows) if compact else int(model.particle_count)
-        count = self.particle_count
+        compact = not active.all()
+        rows = np.flatnonzero(active).astype(np.int32) if compact else slice(None)
+        count = self.particle_count = int(np.count_nonzero(active))
 
         mass = model.particle_mass.numpy().astype(np.float64)[rows]
         fixed = model.particle_inv_mass.numpy()[rows] == 0.0
@@ -595,10 +562,9 @@ class IncrementalPotential:
         corners = indices.T.reshape(-1)
         offsets = np.zeros(count + 1, dtype=np.int32)
         offsets[1:] = np.cumsum(np.bincount(corners, minlength=count))
-        # What the solver that owns this potential needs of the model once more, as the host arrays read
-        # here: the model index of each row (None where the rows are the particles), the fixed rows, the
-        # masses [kg] of the rows and the rows of the corners of the tetrahedra with material. Not kept in
-        # step with the device arrays; to be read only.
+        # Host arrays for the solver that owns this potential: the model index of each row (None where the rows
+        # are the particles), the fixed rows, their masses [kg] and the rows of the corners of the tetrahedra
+        # with material. Not kept in step with the device arrays; to be read only.
         self._host_particles = rows if compact else None
         self._host_fixed = fixed
         self._host_mass = mass
@@ -618,14 +584,13 @@ class IncrementalPotential:
         self._floor_stiffness = array(floor, wp.float32)
         self._floor_axis = int(model.up_axis)
         self._floor_height = float(floor_height)
-        self._tet_count = len(indices)
         self._tet_indices = array(indices, wp.int32)
         self._tet_poses = array(poses, wp.mat33)
         self._tet_constants = array(constants, wp.vec4)
         self._tet_constants_double = array(constants, wp.vec4d)
         self._corner_offsets = array(offsets, wp.int32)
-        self._corner_ids = array(_stable_order(corners, count), wp.int32)
-        self._corner_gradient = wp.zeros(4 * self._tet_count, dtype=wp.vec3, device=self.device)
+        self._corner_ids = array(_stable_order(corners), wp.int32)
+        self._corner_gradient = wp.zeros(4 * len(indices), dtype=wp.vec3, device=self.device)
         self._energy_partial = wp.zeros(_ENERGY_PARTIAL_SUMS, dtype=wp.float64, device=self.device)
 
         self.soft_nodes = None
@@ -645,7 +610,7 @@ class IncrementalPotential:
             self._cut_fragments = array(cut, wp.int32)
             self._cut_nodes = array(cut_nodes, wp.int32)
             self._cut_corner_offsets = array(cut_offsets, wp.int32)
-            self._cut_corner_ids = array(_stable_order(node_of_corner, len(cut_nodes)), wp.int32)
+            self._cut_corner_ids = array(_stable_order(node_of_corner), wp.int32)
             inverse_mass = np.zeros(count)
             inverse_mass[~fixed] = 1.0 / mass[~fixed]
             self._inverse_mass = array(inverse_mass, wp.float32)
@@ -689,13 +654,9 @@ class IncrementalPotential:
 
         Both have the shape (R,) of the rows.
         """
-        wp.launch(
-            _begin_step,
-            self.particle_count,
-            [q, qd, self.fixed, self._particle_world, self._gravity, self._damped_dt, self.dt * self.dt],
-            [self.start, self.inertial_displacement],
-            device=self.device,
-        )
+        inputs = [q, qd, self.fixed, self._particle_world, self._gravity, self._damped_dt, self.dt * self.dt]
+        outputs = [self.start, self.inertial_displacement]
+        wp.launch(_begin_step, self.particle_count, inputs, outputs, device=self.device)
 
     def gradient(self, x: wp.array[wp.vec3], out: wp.array[wp.vec3]) -> None:
         """Write ``out_i = dG/dX_i`` [N] at the positions ``x`` [m], shape (R,); fixed rows are exactly zero.
@@ -703,32 +664,11 @@ class IncrementalPotential:
         The result is bitwise repeatable: elements write their four corner
         gradients to their own slots and each node sums its slots in a fixed order.
         """
-        wp.launch(
-            _corner_gradients,
-            self._tet_count,
-            [x, self._tet_indices, self._tet_poses, self._tet_constants],
-            [self._corner_gradient],
-            device=self.device,
-        )
-        wp.launch(
-            _nodal_gradient,
-            self.particle_count,
-            [
-                x,
-                self.start,
-                self.inertial_displacement,
-                self.fixed,
-                self._inertia_stiffness,
-                self._floor_stiffness,
-                self._floor_axis,
-                self._floor_height,
-                self._corner_offsets,
-                self._corner_ids,
-                self._corner_gradient,
-            ],
-            [out],
-            device=self.device,
-        )
+        inputs = [x, self._tet_indices, self._tet_poses, self._tet_constants]
+        wp.launch(_corner_gradients, self._tet_indices.shape[0], inputs, [self._corner_gradient], device=self.device)
+        inputs = [x, self.start, self.inertial_displacement, self.fixed, self._inertia_stiffness, self._floor_stiffness]
+        inputs += [self._floor_axis, self._floor_height, self._corner_offsets, self._corner_ids, self._corner_gradient]
+        wp.launch(_nodal_gradient, self.particle_count, inputs, [out], device=self.device)
 
     def energy(self, x: wp.array[wp.vec3], out: wp.array[wp.float64]) -> None:
         """Add ``G(x)`` [J] at the positions ``x`` [m], shape (R,), to ``out[0]`` (float64, shape (1,)).
@@ -738,33 +678,15 @@ class IncrementalPotential:
         The sum is formed in double precision from the stored single-precision
         positions, so differences between nearby states are resolved. On a
         CUDA device its terms are added in the order the threads arrive, so
-        repeated calls agree to the rounding of that sum only, 4e-16 of the
-        value at 38,730 elements, and not bit for bit as ``gradient`` does. A
-        step that branches on a comparison of energies is therefore not
-        bitwise repeatable.
+        repeated calls agree to the rounding of that sum only, and not bit
+        for bit as ``gradient`` does. A step that branches on a comparison of
+        energies is therefore not bitwise repeatable.
         """
-        wp.launch(
-            _elastic_energy,
-            self._tet_count,
-            [x, self._tet_indices, self._tet_poses, self._tet_constants_double],
-            [self._energy_partial],
-            device=self.device,
-        )
-        wp.launch(
-            _nodal_energy,
-            self.particle_count,
-            [
-                x,
-                self.start,
-                self.inertial_displacement,
-                self._inertia_stiffness,
-                self._floor_stiffness,
-                self._floor_axis,
-                self._floor_height,
-            ],
-            [self._energy_partial],
-            device=self.device,
-        )
+        inputs = [x, self._tet_indices, self._tet_poses, self._tet_constants_double]
+        wp.launch(_elastic_energy, self._tet_indices.shape[0], inputs, [self._energy_partial], device=self.device)
+        inputs = [x, self.start, self.inertial_displacement, self._inertia_stiffness, self._floor_stiffness]
+        inputs += [self._floor_axis, self._floor_height]
+        wp.launch(_nodal_energy, self.particle_count, inputs, [self._energy_partial], device=self.device)
         # The partial sums are zero on entry and are cleared as they are collected.
         wp.launch(_collect_energy, _ENERGY_PARTIAL_SUMS, [self._energy_partial], [out], device=self.device)
 
@@ -788,28 +710,10 @@ class IncrementalPotential:
         """
         if self.soft_nodes is None:
             return
-        wp.launch(
-            _soft_node_steps,
-            self.soft_nodes.shape[0],
-            [
-                x,
-                self.start,
-                self.inertial_displacement,
-                self._inertia_stiffness,
-                self._floor_stiffness,
-                self._floor_axis,
-                self._floor_height,
-                self._tet_indices,
-                self._tet_poses,
-                self._tet_constants,
-                self._corner_offsets,
-                self._corner_ids,
-                self.soft_nodes,
-                self._soft_relaxation,
-            ],
-            [update],
-            device=self.device,
-        )
+        inputs = [x, self.start, self.inertial_displacement, self._inertia_stiffness, self._floor_stiffness]
+        inputs += [self._floor_axis, self._floor_height, self._tet_indices, self._tet_poses, self._tet_constants]
+        inputs += [self._corner_offsets, self._corner_ids, self.soft_nodes, self._soft_relaxation]
+        wp.launch(_soft_node_steps, self.soft_nodes.shape[0], inputs, [update], device=self.device)
 
     def raise_volumes(self, x: wp.array[wp.vec3]) -> None:
         """Move the corners of the cut fragments whose ``det F`` at ``x`` [m] is below 0.05 towards 0.05, in place.
@@ -821,15 +725,14 @@ class IncrementalPotential:
         further than a quarter of the longest edge of the fragment, now or at rest. The requests are added per
         node and divided by the largest number of requests at one node, so one call covers a part of the way: a
         third of it where the six fragments at one node ask alike. This is one sweep of the projection of
-        ``CutVolumeGuard``, which sweeps up to 16 times over every tetrahedron of the model and corrects the
-        velocities as well; here the whole tetrahedra are left alone, the velocities follow from
-        ``finish_step``, and each node adds its requests in a fixed order, so the result repeats bit for bit.
-        ``x`` has the shape (R,); fixed rows do not move. A numerical safeguard and no part of ``G``. Without
-        cut fragments nothing is launched.
+        ``CutVolumeGuard`` over the cut fragments alone; the velocities follow from ``finish_step``, and each
+        node adds its requests in a fixed order, so the result repeats bit for bit. ``x`` has the shape (R,);
+        fixed rows do not move. A numerical safeguard and no part of ``G``. Without cut fragments nothing is
+        launched.
         """
         if self._cut_fragments is None:
             return
-        inputs = [x, self._cut_fragments, self._tet_indices, self._tet_poses, self._inverse_mass, _VOLUME_FLOOR]
+        inputs = [x, self._cut_fragments, self._tet_indices, self._tet_poses, self._inverse_mass]
         outputs = [self._volume_request, self._volume_asks]
         wp.launch(_volume_requests, self._cut_fragments.shape[0], inputs, outputs, device=self.device)
         self._volume_most_asks.zero_()
@@ -842,10 +745,5 @@ class IncrementalPotential:
 
     def finish_step(self, x: wp.array[wp.vec3], qd: wp.array[wp.vec3]) -> None:
         """Write the end velocities ``qd_i = (x_i - start_i) / h`` [m/s], shape (R,); fixed rows are zero."""
-        wp.launch(
-            _finish_step,
-            self.particle_count,
-            [x, self.start, self.fixed, 1.0 / self.dt],
-            [qd],
-            device=self.device,
-        )
+        inputs = [x, self.start, self.fixed, 1.0 / self.dt]
+        wp.launch(_finish_step, self.particle_count, inputs, [qd], device=self.device)
