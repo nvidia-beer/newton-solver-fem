@@ -569,7 +569,7 @@ class RefitTests(unittest.TestCase):
         points = wp.array(q, dtype=wp.vec3, device=device)
         indices = wp.array(triangles.reshape(-1), dtype=int, device=device)
         mesh = wp.Mesh(points, indices, support_winding_number=True)
-        # Warp 1.20.0 states in public what the helper reads from the native solid-angle pointer.
+        # Warp states in public what the helper reads from the native solid-angle pointer.
         self.assertTrue(mesh.support_winding_number)
         probes = wp.array([[0.1, 0.2, 0.3], [1.5, 0.0, 0.0]], dtype=wp.vec3, device=device)
         nodes = 2 * len(triangles) - 1
@@ -593,10 +593,10 @@ class RefitTests(unittest.TestCase):
             wp.array(triangles.reshape(-1), dtype=int, device=self.device),
         )
         # One version is supported, the installed one; the pin before it is refused like any other.
-        self.assertEqual(mesh_refit.SUPPORTED_WARP, "1.20.0")
-        for version in ("future", "1.17.0", "1.20.1", "1.20.0.dev0"):
+        self.assertEqual(mesh_refit.SUPPORTED_WARP, "1.20.1")
+        for version in ("future", "1.17.0", "1.20.0", "1.20.1.dev0"):
             with self.subTest(version=version), patch.object(wp, "__version__", version):
-                with self.assertRaisesRegex(ValueError, rf"validated Warp 1\.20\.0 native .* got Warp {version}$"):
+                with self.assertRaisesRegex(ValueError, rf"validated Warp 1\.20\.1 native .* got Warp {version}$"):
                     GraphMeshRefit(mesh)
         refit = GraphMeshRefit(mesh)
         mesh.points = wp.clone(mesh.points)
@@ -663,7 +663,7 @@ class NativeSourceTests(unittest.TestCase):
     """The native structs and refit steps of the installed Warp are the ones the helper was compared with.
 
     Results equal to ``Mesh.refit`` do not show a member that a newer refit would also refresh; these do. A
-    failure means: compare the named source of the installed Warp with that of Warp 1.20.0 before changing
+    failure means: compare the named source of the installed Warp with that of Warp 1.20.1 before changing
     the expectation.
     """
 

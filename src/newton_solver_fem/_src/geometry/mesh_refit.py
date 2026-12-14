@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Allocation-free CUDA mesh refit for the native Mesh/BVH layout of Warp 1.20.0.
+"""Allocation-free CUDA mesh refit for the native Mesh/BVH layout of Warp 1.20.1.
 
 ``Mesh.refit`` allocates scratch for a prefix scan, which a conditional CUDA graph
 body refuses. This helper repeats its steps (``wp_mesh_refit_device`` in Warp's
@@ -9,7 +9,7 @@ edge lengths and the bounds, the mean edge length, the cleared child counters an
 the bottom-up refit of ``native/bvh.cu``, whose loop is repeated here unchanged.
 ``refit`` only launches kernels and allocates nothing.
 
-Against ``Mesh.refit`` of Warp 1.20.0, on LBVH, SAH, median and cuBQL trees:
+Against ``Mesh.refit`` of Warp 1.20.1, on LBVH, SAH, median and cuBQL trees:
 
 * Equal bit for bit, by construction (minima and maxima round nothing): the
   lower and upper bound of every triangle, which are the BVH's item bounds, the
@@ -27,12 +27,12 @@ Against ``Mesh.refit`` of Warp 1.20.0, on LBVH, SAH, median and cuBQL trees:
   this sum stays within one step of the exact mean of the float32 edge sums.
   Warp's scan itself varies between refits of the same points on large meshes
   (3 values, up to 3 units apart, in 300 refits of 110592 and of 307200
-  triangles); this sum does not.
+  triangles); this sum does not. The figures are those of Warp 1.20.0.
   ``mesh_query_point_sign_normal`` reads this mean as its welding tolerance.
 
 No stale bounds or average edge length are retained. Winding-number meshes are
 refused because their refit also updates solid-angle data. The native structs
-and the refit steps were compared with Warp 1.20.0 alone, and the constructor
+and the refit steps were compared with Warp 1.20.1 alone, and the constructor
 refuses every other version. This helper does not replace ``Mesh.refit`` or
 alter installed Warp.
 """
@@ -101,7 +101,7 @@ def set_mean(id: wp.uint64, partial: wp.array[wp.float64]):
     _set_mean(id, total)
 
 
-# The loop below is bvh_refit_kernel of Warp 1.20.0's native/bvh.cu; tests compare the two texts.
+# The loop below is bvh_refit_kernel of Warp 1.20.1's native/bvh.cu; tests compare the two texts.
 # Retain its threadfence and last-child atomic handoff exactly.
 @wp.func_native("""
 #if defined(__CUDA_ARCH__)
@@ -219,7 +219,7 @@ def refit_leaves(id: wp.uint64):
     _refit_leaf(id, wp.tid())
 
 
-SUPPORTED_WARP = "1.20.0"
+SUPPORTED_WARP = "1.20.1"
 """The one Warp version whose native Mesh and BVH this module was compared with."""
 
 

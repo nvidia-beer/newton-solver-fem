@@ -21,7 +21,7 @@ class LinearFEMData:
 
 
 class FEMBuilder(newton.ModelBuilder):
-    """Newton 1.8 builder with Q1 Hex8 quadrature.
+    """Newton builder with Q1 Hex8 quadrature.
 
     Add particles with public Newton methods, then add connectivity with global
     indices. Mass remains the caller's responsibility.
@@ -36,12 +36,6 @@ class FEMBuilder(newton.ModelBuilder):
     def add_builder(self, builder, xform=None, label_prefix=None):
         """Copy public Newton entities and remap package-owned Hex8 indices."""
         indices = getattr(builder, "fem_hex_indices", [])
-        if indices and xform is not None:
-            rotation = np.asarray(wp.transform_get_rotation(xform))
-            if not np.allclose(rotation[:3], 0.0, atol=1e-7) or not np.isclose(abs(rotation[3]), 1.0):
-                raise ValueError(
-                    "Newton 1.8 particle replication supports translation only; rotate Hex8 rest vertices before adding them"
-                )
         offset = self.particle_count
         super().add_builder(builder, xform=xform, label_prefix=label_prefix)
         if indices:

@@ -7,19 +7,19 @@ from collections.abc import Callable
 
 import numpy as np
 
-from ._screen_pick import ScreenTool, screen_ray
+from ._screen_pick import ScreenTool
 
 
-def _project_sphere_in_view(center, radius, projection, framebuffer):
-    """Return the circle enclosing a perspective sphere silhouette in pixels."""
+def _project_sphere_in_view(center, radius, projection, size):
+    """Return the circle enclosing a perspective sphere silhouette in pixels of a picture of ``size``."""
     depth = -center[2]
     if depth <= radius:
         return None
     denominator = depth * depth - radius * radius
-    scale = np.diag(projection)[:2] * framebuffer / 2.0
+    scale = np.diag(projection)[:2] * size / 2.0
     # A sphere projects to an ellipse away from the optical axis. Its largest
     # semiaxis gives a round preview that still encloses the actual tool.
-    pixel = framebuffer / 2.0 + scale * center[:2] * depth / denominator
+    pixel = size / 2.0 + scale * center[:2] * depth / denominator
     scaled_center = scale * center[:2]
     shape = (
         radius * radius / denominator * (np.diag(scale * scale) + np.outer(scaled_center, scaled_center) / denominator)
@@ -27,15 +27,15 @@ def _project_sphere_in_view(center, radius, projection, framebuffer):
     return pixel, float(np.sqrt(np.linalg.eigvalsh(shape)[-1]))
 
 
-def project_sphere_marker(camera, center, radius, framebuffer_size):
-    """Project the current sphere [m] to a round, depth-scaled pixel outline."""
+def project_sphere_marker(camera, center, radius, scene_size):
+    """Project the current sphere [m] to a round, depth-scaled outline in pixels of the scene's picture."""
     view = camera.get_view_matrix().reshape((4, 4), order="F")
     projection = camera.get_projection_matrix().reshape((4, 4), order="F")
     point = view @ np.append(center, 1.0)
     clip = projection @ point
     if clip[3] <= 0.0 or abs(clip[2]) > clip[3]:
         return None
-    return _project_sphere_in_view(point[:3], radius, projection, np.asarray(framebuffer_size))
+    return _project_sphere_in_view(point[:3], radius, projection, np.asarray(scene_size))
 
 
 class ScreenSphereCutTool(ScreenTool):
@@ -131,13 +131,13 @@ class ScreenSphereCutTool(ScreenTool):
         depth, rate = -hit_view[2], -direction_view[2]
         if depth <= 0.0 or rate <= 0.0:
             return
-        framebuffer = np.asarray(self.window.get_framebuffer_size())
+        _, size = self._scene()
         # Solve the screen size once. Off-axis perspective and backing away
         # from the hit by one radius both affect the initial apparent diameter.
         lower, upper = 0.0, 0.999 * depth / (1.0 + rate)
         for _ in range(32):
             radius = 0.5 * (lower + upper)
-            _, pixels = _project_sphere_in_view(hit_view - radius * direction_view, radius, projection, framebuffer)
+            _, pixels = _project_sphere_in_view(hit_view - radius * direction_view, radius, projection, size)
             if 2.0 * pixels < 8.0:
                 lower = radius
             else:
@@ -160,9 +160,7 @@ class ScreenSphereCutTool(ScreenTool):
         if not self._can_start():
             return self._handled
         try:
-            origin, direction = screen_ray(
-                self.viewer.camera, (x, y), self.window.get_size(), self.window.get_framebuffer_size()
-            )
+            origin, direction = self._ray(x, y)
         except ValueError:
             return self._handled
         hit = self._begin(origin, direction)
@@ -233,13 +231,14 @@ class ScreenSphereCutTool(ScreenTool):
             return
         if not self.active:
             return
-        size = np.asarray(self.window.get_framebuffer_size())
+        origin, size = self._scene()
         projected = project_sphere_marker(self.viewer.camera, self.center, self.radius, size)
         if projected is None:
             return
         pixel, radius = projected
         viewport = imgui.get_main_viewport()
-        pixel[1] = size[1] - pixel[1]
+        pixel += origin
+        pixel[1] = self.window.get_framebuffer_size()[1] - pixel[1]
         pixel += (viewport.pos.x, viewport.pos.y)
         center = imgui.ImVec2(*pixel)
         draw = imgui.get_foreground_draw_list()

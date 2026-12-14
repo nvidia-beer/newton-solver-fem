@@ -8,8 +8,12 @@ from collections.abc import Callable
 import numpy as np
 
 
-def screen_ray(camera, pixel, window_size, framebuffer_size):
-    """Return the world ray through a bottom-left window pixel, including DPI scaling."""
+def screen_ray(camera, pixel, window_size, framebuffer_size, scene_origin):
+    """Return the world ray through a bottom-left window pixel, including DPI scaling.
+
+    The camera counts its pixels from ``scene_origin``, the bottom-left corner [framebuffer px] of the
+    rectangle that shows the scene.
+    """
     window = np.asarray(window_size, dtype=np.float64)
     framebuffer = np.asarray(framebuffer_size, dtype=np.float64)
     point = np.asarray(pixel, dtype=np.float64)
@@ -22,7 +26,7 @@ def screen_ray(camera, pixel, window_size, framebuffer_size):
         or np.any(framebuffer <= 0)
     ):
         raise ValueError("A finite pixel and positive viewport dimensions are required")
-    x, y = point * framebuffer / window
+    x, y = point * framebuffer / window - scene_origin
     origin, direction = camera.get_world_ray(float(x), float(y))
     origin, direction = np.asarray(origin, dtype=np.float64), np.asarray(direction, dtype=np.float64)
     if (
@@ -59,6 +63,20 @@ class ScreenTool:
     def _gui_capturing(self):
         gui = getattr(self.viewer, "gui", None)
         return gui is not None and gui.is_mouse_capturing()
+
+    def _scene(self):
+        """Return the bottom-left corner and the size [framebuffer px] of the rectangle that shows the scene.
+
+        The viewer docks the scene between its panels and gives the camera the size of that rectangle.
+        """
+        left, bottom, width, height = self.viewer.renderer._get_scene_viewport()
+        return np.array((left, bottom), dtype=np.float64), np.array((width, height), dtype=np.float64)
+
+    def _ray(self, x, y):
+        """Return the world ray through the window pixel ``(x, y)``."""
+        return screen_ray(
+            self.viewer.camera, (x, y), self.window.get_size(), self.window.get_framebuffer_size(), self._scene()[0]
+        )
 
     def _pointer(self, x, y):
         gui = getattr(self.viewer, "gui", None)
@@ -135,9 +153,6 @@ class ScreenPickTool(ScreenTool):
     @property
     def active(self):
         return self.target is not None
-
-    def _ray(self, x, y):
-        return screen_ray(self.viewer.camera, (x, y), self.window.get_size(), self.window.get_framebuffer_size())
 
     def _clear_drag(self):
         self.target = self._plane_point = self._plane_normal = self._offset = None
@@ -280,7 +295,9 @@ class ScreenPickTool(ScreenTool):
         if not len(indices):
             return None
         clip = clip[indices]
-        pixels = (clip[:, :2] / clip[:, 3, None] + 1.0) * np.asarray(self.window.get_size()) / 2.0
+        origin, size = self._scene()
+        window_scale = np.asarray(self.window.get_size()) / self.window.get_framebuffer_size()
+        pixels = (origin + (clip[:, :2] / clip[:, 3, None] + 1.0) * size / 2.0) * window_scale
         distances = np.linalg.norm(pixels - (x, y), axis=1)
         nearest = int(np.argmin(distances))
         return int(indices[nearest]) if distances[nearest] <= 12.0 else None
@@ -291,7 +308,8 @@ class ScreenPickTool(ScreenTool):
         points = self.pins + ([self.target] if self.active else [])
         clip = self._clip_coordinates(points)
         viewport = imgui.get_main_viewport()
-        size = np.asarray(self.window.get_framebuffer_size())
+        origin, size = self._scene()
+        height = self.window.get_framebuffer_size()[1]
         draw = imgui.get_foreground_draw_list()
         outline = imgui.color_convert_float4_to_u32(imgui.ImVec4(0.05, 0.05, 0.05, 0.95))
         fixed = imgui.color_convert_float4_to_u32(imgui.ImVec4(0.2, 1.0, 0.45, 1.0))
@@ -299,8 +317,8 @@ class ScreenPickTool(ScreenTool):
         for index, point in enumerate(clip):
             if point[3] <= 0.0 or np.any(np.abs(point[:3]) > point[3]):
                 continue
-            pixel = (point[:2] / point[3] + 1.0) * size / 2.0
-            pixel[1] = size[1] - pixel[1]
+            pixel = origin + (point[:2] / point[3] + 1.0) * size / 2.0
+            pixel[1] = height - pixel[1]
             pixel += (viewport.pos.x, viewport.pos.y)
             center = imgui.ImVec2(*pixel)
             color = active if self.active and index == len(points) - 1 else fixed

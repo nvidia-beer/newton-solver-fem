@@ -316,6 +316,24 @@ class TestFEM(unittest.TestCase):
             np.testing.assert_allclose(output.particle_qd.numpy()[:, 2], -DT * 9.81, atol=2e-5)
             self.assertTrue(np.isfinite(output.particle_q.numpy()).all())
 
+    def test_gravity_and_the_friction_limit_are_those_of_the_world_of_the_particle(self):
+        # Newton keeps a gravity for every world and, last, one for the particles of no world, as these are.
+        model = cube(gravity=(0, 0, -9.81))
+        model.set_gravity((0, 0, -3.0), world=-1)
+        solver = make_solver(
+            model, ground_plane=(0, 0, 1, 0), ground_ke=1.0e4, ground_kd=0.0, ground_kf=1.0e3, ground_mu=0.5
+        )
+        mass = model.particle_mass.numpy()
+        np.testing.assert_allclose(solver.eval_gravity_forces(model).numpy(), np.outer(mass, (0, 0, -3.0)), rtol=1e-6)
+        # Deep in the floor and sliding fast, a particle is held back by mu times its weight.
+        state = model.state()
+        q = model.particle_q.numpy()
+        q[:, 2] = -0.01
+        state.particle_q.assign(q)
+        state.particle_qd.assign(np.tile((1.0, 0.0, 0.0), (len(q), 1)).astype(np.float32))
+        force = solver.eval_particle_ground_contact_forces(model, model.control(), state).numpy()
+        np.testing.assert_allclose(force[:, 0], -0.5 * 3.0 * mass, rtol=1e-6)
+
     def test_zero_rhs_has_nonzero_force_derivative(self):
         builder = newton.ModelBuilder(gravity=(0, 0, 0))
         builder.add_particle((0, 0, 1), (0, 0, 0), mass=2.0)

@@ -191,7 +191,8 @@ class SoftBaymax:
     def _install_physics(self, model, state, surface):
         self.model, self.state_0, self.state_1 = model, state, model.state()
         self.state_1.assign(state)
-        self.control = model.control()
+        # Not named control: newton.examples.run hands that attribute to the viewer, which shows another model.
+        self._control = model.control()
         self.surface = surface
         self._surface_count = int(surface.count.numpy()[0])
         # GL uploads indices once. Reserved triangles stay in the draw list;
@@ -278,7 +279,7 @@ class SoftBaymax:
             "skin",
             "surface",
             "_render_indices",
-            "control",
+            "_control",
             "model",
             "state_0",
             "state_1",

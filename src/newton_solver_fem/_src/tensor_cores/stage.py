@@ -645,7 +645,7 @@ def kernels(source: str, kernel=None, label: str = "stage"):
     ``kernel`` is the body of a Warp kernel that ends with :func:`run_lanes`; without one the kernel is
     :func:`run_stage`, which takes a :class:`StageArrays`. The Warp module is named by ``label`` and a digest of the
     source: Warp puts the name into the file names of its kernel cache, and a name that spelled out the steps
-    would be too long for a file name. As found in Warp 1.17.0 and 1.20.0: a module made by name with
+    would be too long for a file name. As found in Warp 1.20.1: a module made by name with
     ``wp.get_module`` takes ``wp.set_module_options`` and kernels like the module of a Python file; the same Python
     function registers as a kernel in any number of modules; modules of two stages load side by side, and a graph
     recorded with one stays valid when another is built. A second ``wp.kernel`` on a module would mark it changed

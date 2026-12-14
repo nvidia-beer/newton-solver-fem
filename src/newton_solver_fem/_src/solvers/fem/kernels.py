@@ -1154,7 +1154,7 @@ def eval_particle_forces(
 # Three flavours, picked per-solver-config:
 #
 # * Analytic ground plane n·x + d = 0 — penalty + Coulomb.
-# * Force-based soft-rigid contact from ``model.collide(state)`` output.
+# * Force-based soft-rigid contact from ``CollisionPipeline.collide`` output.
 # * Constraint-based PBD-style post-integration position projection (relaxed
 #   Gauss–Seidel; no XPBD compliance term or running Lagrange multiplier)
 #   with per-particle / per-body delta accumulation; the
@@ -1174,7 +1174,8 @@ def eval_particle_ground_contacts(
     kf: float,
     mu: float,
     ground: wp.array[float],
-    gravity_world0: wp.array[wp.vec3],
+    gravity: wp.array[wp.vec3],
+    particle_world: wp.array[wp.int32],
     f: wp.array[wp.vec3],
 ):
     """Analytic ground-plane contact: penalty + Coulomb friction ``[N]``.
@@ -1184,9 +1185,9 @@ def eval_particle_ground_contacts(
     ``|f_t| ≤ μ · N`` with ``N = min(|f_n|, m·‖g‖)`` — capping by weight so
     a stiff penalty doesn't make a particle infinitely sticky.
 
-    ``gravity_world0`` is a length-≥1 ``vec3`` array so ``‖g‖`` is read on
-    the device (avoids ``model.gravity.numpy()`` host-sync that breaks CUDA-
-    graph capture, cuda 906).
+    ``g`` is the entry of ``gravity`` of the particle's world, the last entry
+    for a particle of no world (index -1), read on the device (avoids
+    ``model.gravity.numpy()`` host-sync that breaks CUDA-graph capture, cuda 906).
     """
     tid = wp.tid()
     if (particle_flags[tid] & PARTICLE_FLAG_ACTIVE) == 0:
@@ -1213,10 +1214,7 @@ def eval_particle_ground_contacts(
     if vs > 0.0:
         vt = vt / vs
 
-    # ‖g‖ for world 0, read on-device.
-    gravity_magnitude = float(9.81)
-    if gravity_world0.shape[0] > 0:
-        gravity_magnitude = wp.length(gravity_world0[0])
+    gravity_magnitude = wp.length(gravity[particle_world[tid]])
 
     # Coulomb with weight-supported normal cap: N_eff = min(|f_n|, m·g).
     inv_m_safe = wp.max(inv_m, 1e-9)  # avoid div0 in either wp.where branch
@@ -1298,14 +1296,16 @@ def eval_soft_contacts(
 # 9. Gravity
 # =====================================================================
 #
-# Reads gravity from a length-1 device array so there's no host sync inside
-# CUDA-graph capture (``model.gravity.numpy()`` would break capture).
+# Reads the gravity of the particle's world from ``model.gravity`` on the device,
+# the last entry for a particle of no world (index -1), so there's no host sync
+# inside CUDA-graph capture (``model.gravity.numpy()`` would break capture).
 # =====================================================================
 
 
 @wp.kernel
 def eval_gravity_from_array(
     gravity: wp.array[wp.vec3],
+    particle_world: wp.array[wp.int32],
     particle_mass: wp.array[wp.float32],
     particle_flags: wp.array[wp.int32],
     forces: wp.array[wp.vec3],
@@ -1314,7 +1314,7 @@ def eval_gravity_from_array(
     tid = wp.tid()
     if (particle_flags[tid] & PARTICLE_FLAG_ACTIVE) == 0:
         return
-    g = gravity[0]
+    g = gravity[particle_world[tid]]
     m = particle_mass[tid]
     forces[tid] = wp.vec3(g[0] * m, g[1] * m, g[2] * m)
 

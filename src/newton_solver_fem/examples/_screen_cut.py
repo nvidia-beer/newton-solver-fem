@@ -11,10 +11,12 @@ import numpy as np
 from ._screen_pick import ScreenTool
 
 
-def project_screen_segment(camera, start, end, window_size, framebuffer_size):
+def project_screen_segment(camera, start, end, window_size, framebuffer_size, scene_origin):
     """Project a window-pixel segment through the camera's visible depth [m].
 
-    Window and ray coordinates both have a bottom-left origin. Intersecting the
+    Window and ray coordinates both have a bottom-left origin; the camera counts
+    its pixels from ``scene_origin``, the bottom-left corner [framebuffer px] of
+    the rectangle that shows the scene. Intersecting the
     endpoint rays with common depth planes preserves the finite screen segment
     at every depth, including under perspective and high-DPI scaling.
     """
@@ -33,7 +35,7 @@ def project_screen_segment(camera, start, end, window_size, framebuffer_size):
     ):
         raise ValueError("Valid viewport dimensions, endpoints and camera clipping depths are required")
     # Pyglet's vector arithmetic requires Python scalars, not NumPy scalars.
-    rays = [camera.get_world_ray(float(x), float(y)) for x, y in pixels * (framebuffer / window)]
+    rays = [camera.get_world_ray(float(x), float(y)) for x, y in pixels * (framebuffer / window) - scene_origin]
     origins = np.asarray([ray[0] for ray in rays], dtype=np.float64)
     directions = np.asarray([ray[1] for ray in rays], dtype=np.float64)
     front = np.asarray(camera.get_front(), dtype=np.float64)
@@ -123,7 +125,9 @@ class ScreenCutTool(ScreenTool):
         # A drag shorter than six pixels is a click and cuts nothing.
         if 0 <= x <= size[0] and 0 <= y <= size[1] and np.linalg.norm(end - start) >= 6.0:
             self._pending.append(
-                project_screen_segment(self.viewer.camera, start, end, size, self.window.get_framebuffer_size())
+                project_screen_segment(
+                    self.viewer.camera, start, end, size, self.window.get_framebuffer_size(), self._scene()[0]
+                )
             )
         return self._handled
 

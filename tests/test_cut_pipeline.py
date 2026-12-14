@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from itertools import permutations
 from unittest.mock import patch
 
+import newton.examples
 import numpy as np
 import warp as wp
 from newton.viewer import ViewerNull
@@ -72,7 +73,7 @@ def _blade(ymax=0.2):
 
 
 def _persistent_objects(example):
-    names = ("model", "state_0", "state_1", "control", "solver", "contact", "surface", "graph")
+    names = ("model", "state_0", "state_1", "_control", "solver", "contact", "surface", "graph")
     objects = {name: getattr(example, name) for name in names}
     objects["linear_solver"] = example.solver._lin_solver
     objects["geometry"] = example.cutter.geometry
@@ -111,6 +112,15 @@ def _surface_faces(example):
 
 
 class TestCutPipeline(unittest.TestCase):
+    def test_newton_runs_the_example_whose_viewer_shows_another_model_than_its_solver_steps(self):
+        # newton.examples.run gives the viewer what the example names control and solver; the viewer refuses a
+        # Control of another model than the one it shows. Headless, it raises what a step or a render raises.
+        with _example() as example:
+            example.viewer.num_frames = 2
+            example.args.headless = True
+            newton.examples.run(example, example.args)
+            self.assertEqual(example.viewer.frame_count, 2)
+
     def test_debug_view_rebuilds_and_renders_after_cut(self):
         with _example() as example:
             view = example.connection_debug

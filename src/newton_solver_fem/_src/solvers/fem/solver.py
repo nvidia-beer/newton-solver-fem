@@ -369,7 +369,6 @@ class SolverFEM(SolverBase):
             "surface",
         ):
             self._forces(key)
-        self._gravity_arr: wp.array | None = None
         self._lin_solver = None
         self._lin_solver_key = None
         self._linear_workspace_storage = None
@@ -433,7 +432,7 @@ class SolverFEM(SolverBase):
     # ==================================================================
 
     def notify_model_changed(self, flags):
-        """Refresh global gravity; explicit topology edits use refresh_topology.
+        """Explicit topology edits use refresh_topology; gravity is read from the model in every step.
 
         Particle/tet capacity or storage changes require a new solver. Updating
         resident masses/connectivity/materials uses ``refresh_topology`` between
@@ -442,8 +441,6 @@ class SolverFEM(SolverBase):
         self._invalidate_differentiation()
         from newton import ModelFlags
 
-        if flags & ModelFlags.MODEL_PROPERTIES:
-            self._gravity_arr = None
         if flags & ModelFlags.CONSTRAINT_PROPERTIES:
             self.refresh_topology(self.model.particle_q)
 
@@ -1842,7 +1839,8 @@ class SolverFEM(SolverBase):
                 self._ground_kf,
                 self._ground_mu,
                 self._ground_plane,
-                self._get_gravity_array(model),
+                model.gravity,
+                model.particle_world,
             ],
             outputs=[forces],
             device=model.device,
@@ -1850,7 +1848,7 @@ class SolverFEM(SolverBase):
         return forces
 
     def eval_soft_contact_forces(self, model: Model, state: State, contacts: Contacts):
-        """Force-based soft-rigid contact from ``model.collide(state)`` [N]."""
+        """Force-based soft-rigid contact from ``CollisionPipeline.collide(state, contacts)`` [N]."""
         forces = self._forces("soft_contact")
         if contacts is None or not hasattr(contacts, "soft_contact_count"):
             return forces
@@ -1883,7 +1881,7 @@ class SolverFEM(SolverBase):
             wp.launch(
                 kernel=eval_gravity_from_array,
                 dim=model.particle_count,
-                inputs=[self._get_gravity_array(model), model.particle_mass, model.particle_flags],
+                inputs=[model.gravity, model.particle_world, model.particle_mass, model.particle_flags],
                 outputs=[forces],
                 device=model.device,
             )
@@ -1914,15 +1912,6 @@ class SolverFEM(SolverBase):
     # ==================================================================
     # 5. Helpers
     # ==================================================================
-
-    def _get_gravity_array(self, model: Model) -> wp.array:
-        """Return ``model.gravity`` as a ``wp.array[wp.vec3]``."""
-        g = model.gravity
-        if isinstance(g, wp.array):
-            return g
-        if self._gravity_arr is None:
-            self._gravity_arr = wp.array([g], dtype=wp.vec3, device=model.device)
-        return self._gravity_arr
 
     def _forces(self, key: str) -> wp.array:
         """Return the zeroed persistent force scratch buffer for ``key``."""

@@ -425,7 +425,7 @@ class TestLoading(unittest.TestCase):
         rng = np.random.default_rng(1)
         layers = random_layers(rng, (6, 64, 3))
         relies = (
-            "This code relies on experimental and internal features of Warp as found in 1.17.0 and 1.20.0, this is "
+            "This code relies on experimental and internal features of Warp as found in 1.20.1, this is "
             f"{wp.__version__}; see the docstring of newton_solver_fem._src.tensor_cores.native."
         )
         message = f"did not compile or load on {DEVICE}: NVRTC refused the preamble {re.escape(relies)}$"

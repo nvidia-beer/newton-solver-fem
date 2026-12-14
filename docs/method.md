@@ -759,7 +759,7 @@ connected piece of a cut body are not built. They need the
 vertices visited piece by piece: an index array that puts every block inside
 one piece, one launch that reduces the blocks of a piece and the last layer
 of the scale head in a launch over the pieces. The kernels of the two stages
-rely on features of Warp, as found in 1.17.0 and 1.20.0, that Warp marks
+rely on features of Warp, as found in 1.20.1, that Warp marks
 experimental or keeps for its own use, listed in the docstring of
 [native.py](../src/newton_solver_fem/_src/tensor_cores/native.py) of that
 package. The Warp kernels of the module take their sums as Warp tiles
@@ -767,7 +767,7 @@ package. The Warp kernels of the module take their sums as Warp tiles
 Warp asks that every thread of a block reach a tile: a thread past the last
 vertex adds zero in `_gradient_statistics` and writes no update in `_step`;
 they, `warp_max`, `warp_sum` and the step `"clear_pool"` were run with Warp
-1.20.0 only. Every kernel was run on one
+1.20.0 and 1.20.1 only. Every kernel was run on one
 device, an NVIDIA GB10 (sm_121). There one evaluation on the Baymax mesh
 takes 0.056 to 0.057 ms with the tensor-core kernels and 0.79 to 0.87 ms with
 the FP32 kernels (minima of two runs of 3,000 alternating rounds with Warp
@@ -836,7 +836,7 @@ the lowest architecture among the CUDA devices of the machine that is sm_75
 or newer, unless `wp.config.ptx_target_arch` names another. Beside an sm_75
 card a newer one therefore runs the FP32 kernels until that setting is 80 or
 more before the first kernel is compiled. This is read from the source of
-Warp 1.20.0; no machine with two such cards ran it.
+Warp 1.20.1; no machine with two such cards ran it.
 
 Both classes pass a fault in their inputs on instead of ending it as a step at
 the floor of the scale. With a free vertex, a NaN in $r$, $r^-$ or $u^-$ of a
@@ -2833,7 +2833,7 @@ on which the two orders differ, and the bits of the two stages of the bundled
 optimizer network
 are pinned in this order ([Predictor and network](#predictor-and-network)).
 
-**What it relies on in Warp.** As found in Warp 1.17.0 and 1.20.0, and listed in the
+**What it relies on in Warp.** As found in Warp 1.20.1, and listed in the
 docstring of native.py: the module option `extra_build_options` with
 `wp.ModuleBuildOptions(extra_cuda_preamble=...)`, which Warp marks
 experimental, places the native source behind Warp's own headers in the CUDA
@@ -2845,7 +2845,7 @@ defines `__CUDA_ARCH__`; the thread index of a one-dimensional launch is
 `threadIdx.x` modulo the block size; the macro `WP_TILE_BLOCK_DIM` of the
 code Warp writes for a kernel names the block size of its launch, with which
 `warp_sum` and `warp_max` refuse one that is no multiple of 32 (these two
-and the step `"clear_pool"` were run with Warp 1.20.0 only); and
+and the step `"clear_pool"` were run with Warp 1.20.0 and 1.20.1 only); and
 `Device.get_cuda_compile_arch()`,
 which Warp documents for its own use, names the architecture Warp compiles
 for, which can lie below the one of the device; Warp sets it from
@@ -2991,6 +2991,6 @@ the two runs drift apart without limit
   three digits of the outputs hold.
 - **Gradients.** None pass through an evaluation.
 - **Warp.** The native code depends on the points listed above as they are
-  in Warp 1.17.0 and 1.20.0, one of them marked experimental there. Constructing a
+  in Warp 1.20.1, one of them marked experimental there. Constructing a
   `TensorCoreMLP` compiles, places weights on the device and reads back what
   was compiled, so it belongs before the recording of a graph.

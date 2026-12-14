@@ -219,7 +219,7 @@ attribute `network` names the kernels in use. On a machine with several CUDA dev
 emits PTX, compiles for the oldest of them that is sm_75 or newer, so beside
 an sm_75 card a newer one runs the FP32 kernels unless
 `wp.config.ptx_target_arch` is set to 80 or more before the first kernel is
-compiled; this is read from Warp 1.20.0 and was not run. The tensor-core
+compiled; this is read from Warp 1.20.1 and was not run. The tensor-core
 kernels were run on one device, an NVIDIA GB10 (sm_121).
 
 On CUDA one frame of physics is one CUDA graph. With `--device cpu` the
@@ -799,7 +799,7 @@ three digits: the inputs have to be scaled to order one, as the example
 scales them, and a row with an input of 65,520 or more in size gets NaN
 outputs. There are no gradients through an evaluation. The kernels are
 native CUDA code that Warp compiles through a build option it marks
-experimental, as found in Warp 1.17.0 and 1.20.0.
+experimental, as found in Warp 1.20.1.
 
 Another network. A perceptron is the one network with a public name. A
 network with a LayerNorm, a residual, a mean over the neighbours of a row or

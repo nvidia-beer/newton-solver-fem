@@ -203,7 +203,7 @@ class Example(SoftBaymax):
             current, following = (self.state_0, self.state_1) if substep % 2 == 0 else (self.state_1, self.state_0)
             forces = self.contact.evaluate(current.particle_q, current.particle_qd, self.sim_dt, piece_contact=True)
             self.holds.add_forces(current.particle_q, current.particle_qd, forces, self.sim_dt)
-            self.solver.step(current, following, self.control, None, self.sim_dt, external_forces=forces)
+            self.solver.step(current, following, self._control, None, self.sim_dt, external_forces=forces)
             self.contact.project(current.particle_q, following.particle_q, following.particle_qd, self.sim_dt)
             self.volume_guard.apply(
                 following.particle_q, following.particle_qd, self.sim_dt, previous_q=current.particle_q

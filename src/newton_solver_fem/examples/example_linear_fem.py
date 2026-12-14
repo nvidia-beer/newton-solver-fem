@@ -628,7 +628,6 @@ class _HexExample(_SoftBodyExample, Example):
     def render(self) -> None:
         self.viewer.begin_frame(self.sim_time)
         self.viewer.log_state(self.state_0)
-        self.viewer.log_contacts(self.model.contacts(), self.state_0)
         self.viewer.end_frame()
 
     def test_final(self) -> None:

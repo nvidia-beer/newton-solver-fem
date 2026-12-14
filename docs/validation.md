@@ -401,7 +401,7 @@ Limits of this result:
   [Self-contact of a cut body](method.md#self-contact-of-a-cut-body).
 - `SolverFEM` with its own self-collision was not part of these runs.
 - The rows are of the package of that date with Warp 1.17.0 and Newton 1.7.0.
-  The package requires Warp 1.20.0 and Newton 1.8.0, and its neural solver
+  The package requires Warp 1.20.1 and Newton 1.9.0, and its neural solver
   takes less time for a frame and for a cut than these rows show; the times
   in [Cutting example](method.md#cutting-example) are of the present package
   and were taken on a GPU that other jobs shared, so they are not set in
@@ -548,3 +548,66 @@ and native USD loading in an isolated container with no network or host mounts.
 The Docker launcher also passed a two-frame CPU headless example with `--test`.
 These checks validate the cleanup and retained behavior; they do not establish
 a real-time guarantee.
+
+## Newton 1.9.0 and Warp 1.20.1 (2026-12-14)
+
+The package requires Newton 1.9.0 and Warp 1.20.1; the lock also holds ruff
+0.17.7 and, beside torch 2.15.0, cuda-bindings 13.5.1. Every measurement
+above this section was made with the versions that its section names, none
+of them with these, and none was taken again. What follows ran with the new
+versions on an NVIDIA GB10 beside other jobs; "before" is the same tree with
+Warp 1.20.0 and Newton 1.8.0, in a process each.
+
+- What changed in the package. Newton 1.9.0 hands the attribute `control` of
+  an example to its viewer, which refuses a `Control` of another model than
+  the one it shows: `soft_baymax_neural` and `soft_baymax_cg` ended there
+  under `python -m newton_solver_fem.examples` and keep theirs under another
+  name now. `Model.contacts` is gone, and the hex mode of `linear_fem` no
+  longer calls it. `model.gravity` holds an entry per world and one for the
+  particles of no world; `SolverFEM` reads the entry of the world of each
+  particle, as the neural solver does. The viewer shows the scene in a
+  rectangle of its window, between its panels, and gives the camera the size
+  of that rectangle: the mouse tools of the Baymax examples count the pixels
+  of their rays and of their markers from the corner of that rectangle.
+  `ModelBuilder.add_builder` turns the particles of a rotated copy, and
+  `FEMBuilder` no longer refuses such a copy of a Hex8 body. The native
+  sources of Warp that `GraphMeshRefit` repeats are the same files in 1.20.0
+  and 1.20.1, and its gate admits 1.20.1.
+- The suite, 963 tests without the 20 that start `run.sh` or Docker: on
+  `cuda:0` with torch (479 s, 2 skipped), on `cuda:0` without torch (437 s,
+  53 skipped) and on the CPU with torch (551 s, 173 skipped), with the skips
+  of before. Each run had the failure of the test named under
+  [Open points of the Baymax examples](#open-points-of-the-baymax-examples-2026-12-13).
+  An earlier run of the first (653 s) also had the comparison of two
+  wall-clock times in `tests/test_dat_detection.py`, which then passed alone
+  three times of three with either set of versions.
+  The run without torch had the test of `tests/test_standalone.py` that
+  imports every module of the installed package, in its form before commit
+  `91395f1`; with the test of that commit it passed.
+- Bits. `soft_baymax_neural` without a cut on `cuda:0` over 200 frames, with
+  and without self-contact; on the CPU ten frames of both Baymax examples
+  across two cuts and the strokes of the README videos over 270 frames (six
+  strokes, 11 pieces with `SolverFEM` and 10 with the neural solver): the
+  positions and velocities of every compared frame had the bits of before.
+  300 steps of `--train-steps` gave the same bytes of the weights with
+  cuda-bindings 13.0.3 and 13.5.1.
+- Times. `tests/benchmark_cut.py` and
+  `tests/benchmark_neural_soft_optimizer.py` as in the sections above, the
+  two sets of versions alternating, 5 or 15 processes each. Beside the other
+  jobs the runs of one set differed by a factor of 2 to 3. By the fastest
+  run of each frame the two sets agreed within 3 % in every configuration:
+  1.87 against 1.90 ms for a frame of the uncut body with self-contact and
+  4.82 against 4.82 ms with `SolverFEM`. The counts of deep vertices after
+  the cuts stayed in the ranges of before. No table above was measured again.
+- The mouse tools in the viewer, on a surface of 1280 x 720 pixels without a
+  display, where the scene took a rectangle of 650 x 602 pixels at (280, 62):
+  the rays of the hold, of the line and of the cylinder passed 0.1 pixel
+  beside the pointer, against 248 pixels before the change named above; the
+  marker of a hold was drawn 0.2 pixel from the pointer, and the sphere was
+  7.9 pixels wide for the 8 asked. With the panels hidden the rays passed 0.1
+  pixel beside the pointer before and after. In `soft_baymax_neural` at
+  1920 x 1080 a hold took the point under the pointer, and a line drawn
+  across the body cut it there.
+- Not run with the new versions: a window on a screen, a framebuffer of
+  another size than its window, the Docker image, CI and the recording of
+  the videos.

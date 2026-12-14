@@ -24,6 +24,7 @@ from unittest import mock
 import newton
 import numpy as np
 import warp as wp
+from newton._src.viewer.gl.opengl import RendererGL
 from newton.viewer import ViewerNull
 
 from newton_solver_fem import load_weights, save_weights, tetrahedral_block
@@ -61,6 +62,9 @@ HANG_FRAMES = 150
 # 107 with SolverFEM, and the body lies 0.3105 m and 0.3180 m high (0.6325 m when upright).
 REST_SPEED = 0.1
 LYING_HEIGHT = (0.295, 0.326)
+# The rectangle of the window that shows the scene, as the viewer docks it between its panels: left, bottom,
+# width and height [px]. The camera counts its pixels from the bottom left of this rectangle.
+SCENE = (100, 50, 800, 900)
 
 
 class Window:
@@ -91,7 +95,7 @@ class Camera:
     near, far = 0.01, 100.0
 
     def get_world_ray(self, x, y):
-        return np.array((1.0e-3 * x - 0.5, -2.0, 1.0e-3 * y)), np.array((0.0, 1.0, 0.0))
+        return np.array((1.0e-3 * (x + SCENE[0]) - 0.5, -2.0, 1.0e-3 * (y + SCENE[1]))), np.array((0.0, 1.0, 0.0))
 
     def get_front(self):
         return (0.0, 1.0, 0.0)
@@ -101,7 +105,11 @@ class Camera:
         return np.array(((1.0, 0, 0, 0), (0, 0, 1.0, 0), (0, -1.0, 0, -2.0), (0, 0, 0, 1.0))).flatten(order="F")
 
     def get_projection_matrix(self):
-        return np.array(((2.0, 0, 0, 0), (0, 2.0, 0, -1.0), (0, 0, 0, 0), (0, 0, 0, 1.0))).flatten(order="F")
+        # The pixel (x, y) of the scene's rectangle is the clip point (2 x / width - 1, 2 y / height - 1).
+        left, bottom, width, height = SCENE
+        x, y = (1000.0 - 2.0 * left) / width - 1.0, -2.0 * bottom / height - 1.0
+        rows = ((2000.0 / width, 0, 0, x), (0, 2000.0 / height, 0, y), (0, 0, 0, 0), (0, 0, 0, 1.0))
+        return np.array(rows).flatten(order="F")
 
 
 class Viewer(ViewerNull):
@@ -109,7 +117,9 @@ class Viewer(ViewerNull):
 
     def __init__(self):
         super().__init__()
-        self.renderer = types.SimpleNamespace(window=Window())
+        # Made after Newton's renderer: a name that the tools read and Newton no longer has fails here.
+        self.renderer = mock.NonCallableMock(spec=RendererGL, window=Window())
+        self.renderer._get_scene_viewport.return_value = SCENE
         self.camera = Camera()
         self.ui_callbacks = []
 
@@ -235,7 +245,8 @@ class TestSoftBaymaxDrop(unittest.TestCase):
                 materials = example.model.tet_materials.numpy()[: example.fragment_count]
                 np.testing.assert_allclose(materials[:, 0], 5000.0 / 2.6, rtol=1e-6)
                 np.testing.assert_allclose(materials[:, 1], 1500.0 / 0.52, rtol=1e-6)
-                np.testing.assert_allclose(example.model.gravity.numpy().ravel(), (0.0, 0.0, -1.62), rtol=1e-6)
+                # Two entries: that of world 0 and that of the particles, which are of no world.
+                np.testing.assert_allclose(example.model.gravity.numpy(), [(0.0, 0.0, -1.62)] * 2, rtol=1e-6)
                 # A hold of the learned optimizer pulls with at most the weight of the body plus its mass times
                 # 9.81 m/s^2 [N]; a hold of SolverFEM has no limit.
                 limit = 15.0304 * (1.62 + 9.81) if module is neural else math.inf
@@ -314,7 +325,7 @@ class TestSoftBaymaxMouse(unittest.TestCase):
                 window, tool, holds = example.viewer.renderer.window, example.screen_pick, example.holds
                 graph, stepper = example.graph, example.solver
                 # A press on the sky is consumed, so that the viewer's own picking stays off, and grabs nothing.
-                self.assertTrue(window.dispatch("on_mouse_press", 5.0, 995.0, RIGHT, 0))
+                self.assertTrue(window.dispatch("on_mouse_press", 105.0, 945.0, RIGHT, 0))
                 self.assertEqual((tool.active, holds.count), (False, 0))
 
                 # A press on the belly grabs the surface where the ray of the pixel meets it.
@@ -564,7 +575,7 @@ class TestSoftBaymaxMouse(unittest.TestCase):
             window, viewer, holds = example.viewer.renderer.window, example.viewer, example.holds
             belly = pixel(centre_of_mass(example))
             # The weights that a pick returns place its point on its triangle.
-            triangle, weights, point = example._pick(*viewer.camera.get_world_ray(*belly))
+            triangle, weights, point = example._pick(*example.screen_pick._ray(*belly))
             corners = example.skin.points.numpy()[3 * triangle : 3 * triangle + 3]
             np.testing.assert_allclose(weights @ corners, point, atol=1.0e-5)
 
@@ -592,12 +603,15 @@ class TestSoftBaymaxMouse(unittest.TestCase):
                 self.assertTrue(window.dispatch("on_mouse_press", 500.0, 500.0, LEFT, 0))
                 self.assertTrue(window.dispatch("on_mouse_release", 500.0 + length, 500.0, LEFT, 0))
                 self.assertEqual(example.screen_cut.pending, stroke)
+            # The stroke lies under the pointer: the camera sees its near edge at the two pixels of the drag.
+            edge = [pixel(corner) for corner in example.screen_cut.consume()[0, :2]]
+            np.testing.assert_allclose(edge, ((500.0, 500.0), (506.0, 500.0)), atol=1.0e-6)
 
             # The sphere starts eight pixels wide on the screen.
             example.set_cutter_mode("sphere")
             self.assertTrue(window.dispatch("on_mouse_press", *belly, LEFT, 0))
             sphere = example.screen_sphere
-            _, radius = project_sphere_marker(viewer.camera, sphere.center, sphere.radius, window.get_size())
+            _, radius = project_sphere_marker(viewer.camera, sphere.center, sphere.radius, SCENE[2:])
             self.assertAlmostEqual(2.0 * radius, 8.0, places=3)
             sphere.cancel()
 

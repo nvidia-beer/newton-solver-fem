@@ -194,7 +194,7 @@ Linux x86-64 or ARM64, Python 3.12. CUDA runs need an NVIDIA driver compatible w
 
 ## Dependencies
 
-Installed runtime packages: `newton==1.8.0`, `warp-lang==1.20.0`, `numpy>=2,<3`. No sibling solver package or external source checkout is required. The `examples` extra supplies the viewer and USD dependencies; `uv.lock` fixes their versions.
+Installed runtime packages: `newton==1.9.0`, `warp-lang==1.20.1`, `numpy>=2,<3`. No sibling solver package or external source checkout is required. The `examples` extra supplies the viewer and USD dependencies; `uv.lock` fixes their versions.
 
 ## Profiling
 

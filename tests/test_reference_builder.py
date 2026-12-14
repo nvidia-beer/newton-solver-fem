@@ -62,7 +62,7 @@ class TestReferenceBuilder(unittest.TestCase):
         solver.step(state, result, None, None, 0.001)
         np.testing.assert_allclose(result.particle_qd.numpy()[:, 2], -0.00981, atol=1e-7)
 
-    def test_hex_replication_remaps_indices_and_rejects_unsupported_rotation(self):
+    def test_hex_replication_remaps_indices_and_turns_the_rest_shape_with_a_rotated_copy(self):
         local = FEMBuilder()
         nodes = np.asarray(
             [(0, 0, 0), (2, 0, 0), (2, 3, 0), (0, 3, 0), (0, 0, 4), (2, 0, 4), (2, 3, 4), (0, 3, 4)], dtype=float
@@ -72,12 +72,13 @@ class TestReferenceBuilder(unittest.TestCase):
         combined = FEMBuilder()
         combined.add_builder(local)
         transform = wp.transform(wp.vec3(10.0, 20.0, 30.0), wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.7))
-        with self.assertRaisesRegex(ValueError, "translation only"):
-            combined.add_builder(local, xform=transform)
-        transform = wp.transform(wp.vec3(10.0, 20.0, 30.0), wp.quat_identity())
         combined.add_builder(local, xform=transform)
         model = combined.finalize(device=os.environ.get("NEWTON_TEST_DEVICE", "cpu"))
         np.testing.assert_array_equal(model.fem.hex_indices.numpy(), np.arange(16).reshape(2, 8))
         np.testing.assert_allclose(model.fem.hex_det_J0_w.numpy(), 3.0, rtol=2e-6)
         expected = np.asarray([list(wp.transform_point(transform, wp.vec3(*point))) for point in nodes])
         np.testing.assert_allclose(model.particle_q.numpy()[8:], expected, atol=2e-6)
+        # The rest Jacobian of the turned copy is R J, so its inverse is J^-1 R^T.
+        turn = np.asarray(wp.quat_to_matrix(wp.transform_get_rotation(transform))).reshape(3, 3)
+        inverse = np.broadcast_to(np.diag([1.0, 2 / 3, 0.5]) @ turn.T, (8, 3, 3))
+        np.testing.assert_allclose(model.fem.hex_inv_J0.numpy()[1], inverse, atol=2e-6)

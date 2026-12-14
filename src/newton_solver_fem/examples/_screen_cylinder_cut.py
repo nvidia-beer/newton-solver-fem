@@ -8,7 +8,7 @@ from collections.abc import Callable
 
 import numpy as np
 
-from ._screen_pick import ScreenTool, intersect_drag_plane, screen_ray
+from ._screen_pick import ScreenTool, intersect_drag_plane
 
 
 class ScreenCylinderCutTool(ScreenTool):
@@ -99,7 +99,7 @@ class ScreenCylinderCutTool(ScreenTool):
         if not 0 <= x <= window_size[0] or not 0 <= y <= window_size[1]:
             return
         try:
-            origin, direction = screen_ray(self.viewer.camera, (x, y), window_size, framebuffer_size)
+            origin, direction = self._ray(x, y)
         except ValueError:
             return
         hit = self._begin(origin, direction)
@@ -114,9 +114,7 @@ class ScreenCylinderCutTool(ScreenTool):
         # Size the cross-section at the picked entry depth. The offset ray
         # intersects a disk perpendicular to the cylinder's fixed camera ray.
         offset_x = 0.5 * self.diameter_pixels * window_size[0] / framebuffer_size[0]
-        offset_origin, offset_direction = screen_ray(
-            self.viewer.camera, (x + offset_x, y), window_size, framebuffer_size
-        )
+        offset_origin, offset_direction = self._ray(x + offset_x, y)
         try:
             edge = intersect_drag_plane(offset_origin, offset_direction, hit, direction)
         except ValueError:

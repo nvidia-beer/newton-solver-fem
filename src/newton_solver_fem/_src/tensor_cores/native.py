@@ -10,7 +10,7 @@ a stage from the pieces of ``tensor_cores.cuh``, places it in a Warp module of i
 step offers, goes the same way, called through ``wp.func_native`` inside ``#ifdef TENSOR_CORES_AVAILABLE``;
 only ``tests/test_tensor_cores.py`` does that, for the pieces of the header.
 
-What this relies on beyond the Warp language, all as found in Warp 1.17.0 and 1.20.0:
+What this relies on beyond the Warp language, all as found in Warp 1.20.1:
 
 * ``wp.ModuleBuildOptions(extra_cuda_preamble=...)`` in the module option ``"extra_build_options"``, which Warp
   marks experimental. It places the source behind Warp's own headers in the CUDA source of the Warp module. The
@@ -34,7 +34,7 @@ What this relies on beyond the Warp language, all as found in Warp 1.17.0 and 1.
 What was run: every figure and test of this code comes from one device, an NVIDIA GB10 (sm_121). That the
 instruction assembles for a target of sm_80 and is refused for sm_75 was checked on that device with
 ``wp.config.ptx_target_arch``; no older GPU ran it. Warp follows that setting only where it writes PTX: where
-its CUDA toolkit is newer than the driver, as with Warp 1.20.0 on that machine, it compiles for the device
+its CUDA toolkit is newer than the driver, as with Warp 1.20.1 on that machine, it compiles for the device
 itself unless ``wp.config.cuda_output = "ptx"`` is set as well.
 """
 
@@ -93,7 +93,7 @@ def load_kernels(reporter, device, block_dims=(256,)) -> None:
     """
     device = wp.get_device(device)
     relies = (
-        f"This code relies on experimental and internal features of Warp as found in 1.17.0 and 1.20.0, this is "
+        f"This code relies on experimental and internal features of Warp as found in 1.20.1, this is "
         f"{wp.__version__}; see the docstring of {__name__}."
     )
     try:

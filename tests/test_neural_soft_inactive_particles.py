@@ -154,7 +154,9 @@ class Pool:
         for point, velocity, m in zip(vertices, velocities, mass, strict=True):
             plain.add_particle(tuple(map(float, point)), tuple(map(float, velocity)), float(m), radius=0.0)
         for point, velocity, m, flag in zip(positions, speeds, masses, flags, strict=True):
-            pool.add_particle(tuple(map(float, point)), tuple(map(float, velocity)), float(m), 0.0, int(flag))
+            pool.add_particle(
+                tuple(map(float, point)), tuple(map(float, velocity)), float(m), radius=0.0, flags=int(flag)
+            )
         first = tuple(map(int, self.rows[tets[0]]))
         on_idle = tuple(map(int, self.idle[:4]))
         pool.add_tetrahedron(*on_idle, k_mu=0.0, k_lambda=0.0, k_damp=0.0)
@@ -476,7 +478,7 @@ class TestInactiveParticles(unittest.TestCase):
         builder = newton.ModelBuilder()
         for index, point in enumerate(vertices):
             flags = 0 if index == 5 else int(newton.ParticleFlags.ACTIVE)
-            builder.add_particle(tuple(map(float, point)), (0.0, 0.0, 0.0), 0.01, 0.0, flags)
+            builder.add_particle(tuple(map(float, point)), (0.0, 0.0, 0.0), 0.01, radius=0.0, flags=flags)
         uses = [5 in tet for tet in tets]
         self.assertTrue(any(uses) and not all(uses))
         for tet, on_idle in zip(tets, uses, strict=True):

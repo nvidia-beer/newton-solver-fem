@@ -146,7 +146,7 @@ All modules are in `src/newton_solver_fem/_src/solvers/neural_soft_optimizer/`.
   sum of the relative displacements since the last detection, and only
   boundary vertices are bound to the travel radius. NeDO measures the travel
   as the absolute distance from the detected position for every vertex.
-- **Inversion guard.** Neither NeDO nor Newton 1.8.0 guards tetrahedra. The
+- **Inversion guard.** Neither NeDO nor Newton 1.9.0 guards tetrahedra. The
   guard here is described in
   [Method](method.md#inversion-guard); the four vertex-face planes of the DAT
   paper alone do not prevent an inversion through opposite edges.
