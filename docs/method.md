@@ -381,7 +381,7 @@ for gradient checks, measured performance and reproducible commands.
 ## Neural soft optimizer
 
 `SolverNeuralSoftOptimizer`
-([solver.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/solver.py))
+([solver.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/inference/solver.py))
 advances a Tet4 solid by implicit Euler steps without assembling a matrix. A
 step runs a fixed number of iterations: a small graph network reads the
 gradient of the step's incremental potential and proposes a position update,
@@ -643,7 +643,7 @@ without when it was built first in the process and 0.4 to 1.0 % less when it
 was built second, and two builds of the solver without the factor differed by
 up to 1.1 % (other jobs kept the GPU at 95 % load).
 
-[The network](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/network.py)
+[The network](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/inference/network.py)
 reads nine features per vertex,
 
 $$
@@ -708,7 +708,7 @@ of them, the latter raising where it cannot run, and the attribute `network`
 of the solver names the one in use. Neither needs torch. A third reader of
 the declaration computes the same function for the trainer alone: the torch
 module that is differentiated ([Training](#training)).
-[ReferenceNetwork](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/network.py)
+[ReferenceNetwork](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/inference/network.py)
 is written in the Warp language in FP32, on the CPU and on CUDA, and takes any
 declaration whose linear layers, the last one of the direction aside, have a
 multiple of four units. It launches one kernel per step, a linear layer
@@ -716,7 +716,7 @@ together with the activation or the addition behind it. A thread of a linear
 layer computes four outputs for four vertices, and the two sums over vertices,
 the squares of the gradient and the pooled features, are taken per block of
 128 vertices in float64 and the blocks added in index order.
-[TensorCoreNetwork](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/tensor_core_network.py)
+[TensorCoreNetwork](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/inference/tensor_core_network.py)
 serves, on CUDA devices for which Warp compiles sm_80 or newer, the
 declarations within the limits of its kernels, the bundled family at widths 32
 to 256 in steps of 32 and at any depth among them
@@ -942,7 +942,7 @@ stands in it.
    there, and the FP32 kernels keep the memory of a slot until the last step
    that reads it. An activation is named in `ACTIVATIONS` of stage.py.
 2. The FP32 kernels: one kernel in
-   [network.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/network.py) and one branch of the loop over the steps in
+   [network.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/inference/network.py) and one branch of the loop over the steps in
    `ReferenceNetwork.__init__`. An activation is one branch of `activate` in
    [mlp.py](../src/newton_solver_fem/_src/tensor_cores/mlp.py) instead, which
    the kernels of network.py call with the position of the name in
@@ -958,7 +958,7 @@ stands in it.
    `network="auto"` evaluates it with the FP32 kernels.
 5. The torch module that is trained: one branch of the loop over the steps in
    `TorchNetwork.forward` of
-   [torch_network.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/torch_network.py).
+   [torch_network.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/training/torch_network.py).
    An activation needs none where `torch.nn.functional` has a function of
    its name. torch differentiates the branch, so the step needs no backward
    pass of its own.
@@ -1001,7 +1001,7 @@ the second network was not made.
 
 Self-contact is tested between boundary vertices and boundary triangles (VT)
 and between pairs of boundary edges (EE).
-[ContactSurface](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/surface.py)
+[ContactSurface](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/contact/surface.py)
 extracts the boundary once on the host and lists the pairs that are never
 tested: a VT pair when the vertex, or a vertex within `filter_rings - 1` hops
 of it, belongs to the triangle; an EE pair when the edges share a vertex or an
@@ -1012,7 +1012,7 @@ vertices joined through the interior are neighbours. One ring keeps incidence
 only; the default is two. The rest exclusion is one detection at the rest
 positions.
 
-[SurfaceContactDetector](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/detection.py)
+[SurfaceContactDetector](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/contact/detection.py)
 records every unfiltered pair whose FP32 distance, point to triangle or
 segment to segment, is below the query radius $r_q$. Two `wp.Bvh` hold the
 triangle and the edge boxes; their topology is built at rest, with the
@@ -1049,7 +1049,7 @@ the list in three runs on a shared GPU, longer the more pairs there were.
 `list_overflow` counts the detections that ended so; the solver returns it
 from `pair_list_overflow()`.
 
-[SelfContactPenalty](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/self_contact.py)
+[SelfContactPenalty](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/contact/self_contact.py)
 adds, over the recorded pairs,
 
 $$
@@ -1089,7 +1089,7 @@ the detector.
 ### Divide and Truncate
 
 `DivideAndTruncate.project`
-([truncation.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/truncation.py))
+([truncation.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/contact/truncation.py))
 takes the iterate $X$ and a proposal $X+u$ and writes
 
 $$
@@ -1106,7 +1106,7 @@ body in free fall would spend its travel on the fall and ask for a detection
 in every step. A fixed vertex has $\tilde u_i=0$ and its position is copied.
 
 **Division planes.** For every recorded pair at $X$,
-[separators.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/separators.py)
+[separators.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/contact/separators.py)
 looks for a unit axis $n$ and a gap $\Delta>0$ between the two primitives
 along it. The first candidate is the axis through the closest points. Its gap
 is evaluated again from the vertices in FP32 (`_certify_separator`), so a
@@ -1664,7 +1664,7 @@ The cutter publishes the boundary of a cut body as triangles whose corners
 are embedded points $\sum_kw_kq_k$ on the four nodes of a fragment, and the
 two lips of a cut coincide when it is made: there is no gap to divide. With
 `contact_surface=` the solver therefore takes an
-[EmbeddedContactSurface](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/embedded_surface.py)
+[EmbeddedContactSurface](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/contact/embedded_surface.py)
 of the cut body and keeps that surface apart from itself, not the published
 one. It must be built for the contact radius, the filter rings and the rest
 exclusion radius of the `SelfContact` settings, or the solver refuses it.
@@ -1695,7 +1695,7 @@ proxies of an earlier one as material points (`previous`, `clone_sources`).
 A surface with cut faces takes a rest exclusion below $\delta$ only.
 
 **Embedding.** `ProxyEmbedding`
-([embedded_contact.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/embedded_contact.py))
+([embedded_contact.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/contact/embedded_contact.py))
 evaluates $s_j=q_{j0}+\sum_{k\ge1}w_{jk}(q_{jk}-q_{j0})$ from the rows of the
 solver, the nodes in the order of decreasing weight. Written so, a proxy
 bound to one node is a copy of it bit for bit, a translation of the nodes
@@ -2166,7 +2166,7 @@ $\det F$ of 14 to 25.
 
 ### Training
 
-[Trainer](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/training.py)
+[Trainer](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/training/training.py)
 trains the network on its own iterates, without a reference solver and
 without stored trajectories. The loss of a batch is the potential after the
 network's own update,
@@ -2187,7 +2187,7 @@ Every episode then takes its proposal, and the gradient there becomes its
 next input.
 
 PyTorch differentiates the network, as in NeDO.
-[TorchNetwork](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/torch_network.py)
+[TorchNetwork](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/training/torch_network.py)
 is a torch module built from the declaration of the network: a `Linear` per
 `"linear"` step and a `LayerNorm` per named `"layer_norm"`, under the names
 of the weights file, and a `forward` that walks the stages of

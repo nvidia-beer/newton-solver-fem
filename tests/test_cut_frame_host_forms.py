@@ -42,8 +42,9 @@ from newton.viewer import ViewerNull
 from newton_solver_fem import EmbeddedPlaneContact, IncrementalPotential, SelfContact, SolverNeuralSoftOptimizer
 from newton_solver_fem._src.cutting import tetrahedral_cut
 from newton_solver_fem._src.cutting.tetrahedral_cut import LinearCutSurface
-from newton_solver_fem._src.solvers.neural_soft_optimizer import energy, network
-from newton_solver_fem._src.solvers.neural_soft_optimizer import solver as solver_module
+from newton_solver_fem._src.solvers.neural_soft_optimizer import energy
+from newton_solver_fem._src.solvers.neural_soft_optimizer.inference import network
+from newton_solver_fem._src.solvers.neural_soft_optimizer.inference import solver as solver_module
 from newton_solver_fem.examples import _soft_baymax
 from newton_solver_fem.examples import example_soft_baymax_cg as cg
 from newton_solver_fem.examples import example_soft_baymax_neural as neural_example

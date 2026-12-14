@@ -23,10 +23,10 @@ import numpy as np
 import warp as wp
 
 from newton_solver_fem import boundary_faces
-from newton_solver_fem._src.solvers.neural_soft_optimizer import training
+from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.detection import SurfaceContactDetector
 from newton_solver_fem._src.solvers.neural_soft_optimizer.declaration import NetworkDeclaration
-from newton_solver_fem._src.solvers.neural_soft_optimizer.detection import SurfaceContactDetector
 from newton_solver_fem._src.solvers.neural_soft_optimizer.energy import IncrementalPotential
+from newton_solver_fem._src.solvers.neural_soft_optimizer.training import training
 from newton_solver_fem._src.solvers.neural_soft_optimizer.weights import (
     INITIAL_LOG_SCALE,
     NetworkWeights,
@@ -2127,7 +2127,7 @@ class TestWithoutTorch(unittest.TestCase):
                 "import newton_solver_fem",
                 "from newton_solver_fem import SceneDistribution, Trainer, TrainingConfig, tetrahedral_block",
                 "from newton_solver_fem.examples import example_soft_baymax_neural as example",
-                "import newton_solver_fem._src.solvers.neural_soft_optimizer.training as training",
+                "import newton_solver_fem._src.solvers.neural_soft_optimizer.training.training as training",
                 "assert Trainer is training.Trainer",
                 "config = TrainingConfig(steps=2, pool_size=1, batch_size=1, iteration_budgets=(1,), horizons=(1,))",
                 "mesh = tetrahedral_block((2, 2, 2), (0.1, 0.1, 0.1))",

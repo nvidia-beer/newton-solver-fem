@@ -15,7 +15,7 @@ from unittest import mock
 import numpy as np
 import warp as wp
 
-from newton_solver_fem._src.solvers.neural_soft_optimizer.detection import (
+from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.detection import (
     _BOX_BUFFER,
     _PAIR_CAPACITY,
     _PAIR_THREADS,
@@ -23,7 +23,7 @@ from newton_solver_fem._src.solvers.neural_soft_optimizer.detection import (
     _morton_order,
     pair_threads,
 )
-from newton_solver_fem._src.solvers.neural_soft_optimizer.surface import ContactSurface
+from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.surface import ContactSurface
 
 _SPEC = importlib.util.spec_from_file_location("dat_fixture", Path(__file__).with_name("dat_fixture.py"))
 fixture = importlib.util.module_from_spec(_SPEC)

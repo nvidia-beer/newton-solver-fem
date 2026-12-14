@@ -24,14 +24,14 @@ import warp as wp
 
 import newton_solver_fem
 from newton_solver_fem import NetworkDeclaration, boundary_faces, load_weights
-from newton_solver_fem._src.solvers.neural_soft_optimizer import solver as solver_module
-from newton_solver_fem._src.solvers.neural_soft_optimizer.detection import SurfaceContactDetector
+from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.detection import SurfaceContactDetector
+from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.self_contact import SelfContactPenalty
+from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.surface import ContactSurface
+from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.truncation import DivideAndTruncate
 from newton_solver_fem._src.solvers.neural_soft_optimizer.energy import IncrementalPotential, area_lumped_stiffness
-from newton_solver_fem._src.solvers.neural_soft_optimizer.network import ReferenceNetwork
-from newton_solver_fem._src.solvers.neural_soft_optimizer.self_contact import SelfContactPenalty
-from newton_solver_fem._src.solvers.neural_soft_optimizer.solver import SelfContact, SolverNeuralSoftOptimizer
-from newton_solver_fem._src.solvers.neural_soft_optimizer.surface import ContactSurface
-from newton_solver_fem._src.solvers.neural_soft_optimizer.truncation import DivideAndTruncate
+from newton_solver_fem._src.solvers.neural_soft_optimizer.inference import solver as solver_module
+from newton_solver_fem._src.solvers.neural_soft_optimizer.inference.network import ReferenceNetwork
+from newton_solver_fem._src.solvers.neural_soft_optimizer.inference.solver import SelfContact, SolverNeuralSoftOptimizer
 from newton_solver_fem._src.solvers.neural_soft_optimizer.weights import (
     INITIAL_LOG_SCALE,
     MIN_LOG_SCALE,
@@ -163,7 +163,7 @@ def network_name(device, width, depth):
     """Name of the class that evaluates weights of this size on ``device``, as the solver documents its choice."""
     device = wp.get_device(device)
     if device.is_cuda and width % 32 == 0 and width <= 256:
-        from newton_solver_fem._src.solvers.neural_soft_optimizer import tensor_core_network
+        from newton_solver_fem._src.solvers.neural_soft_optimizer.inference import tensor_core_network
 
         if tensor_core_network.is_available(device):
             return "TensorCoreNetwork"

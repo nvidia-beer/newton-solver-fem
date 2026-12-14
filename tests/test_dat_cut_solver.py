@@ -19,11 +19,11 @@ import warp as wp
 
 import newton_solver_fem
 from newton_solver_fem import load_weights
-from newton_solver_fem._src.solvers.neural_soft_optimizer.embedded_contact import (
+from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.embedded_contact import (
     EmbeddedDivideAndTruncate,
     EmbeddedSelfContactPenalty,
 )
-from newton_solver_fem._src.solvers.neural_soft_optimizer.surface import ContactSurface
+from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.surface import ContactSurface
 
 _SPEC = importlib.util.spec_from_file_location("dat_cut_fixture", Path(__file__).with_name("dat_cut_fixture.py"))
 fixture = importlib.util.module_from_spec(_SPEC)

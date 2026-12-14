@@ -19,15 +19,15 @@ import warp as wp
 from newton import Contacts, Control, Model, State
 from newton.solvers import SolverBase
 
-from .detection import SurfaceContactDetector
-from .embedded_contact import EmbeddedDivideAndTruncate, EmbeddedSelfContactPenalty, ProxyEmbedding
-from .embedded_surface import EmbeddedContactSurface
-from .energy import IncrementalPotential
+from ..contact.detection import SurfaceContactDetector
+from ..contact.embedded_contact import EmbeddedDivideAndTruncate, EmbeddedSelfContactPenalty, ProxyEmbedding
+from ..contact.embedded_surface import EmbeddedContactSurface
+from ..contact.self_contact import SelfContactPenalty
+from ..contact.surface import ContactSurface
+from ..contact.truncation import DivideAndTruncate
+from ..energy import IncrementalPotential
+from ..weights import INITIAL_LOG_SCALE, NetworkWeights
 from .network import ReferenceNetwork
-from .self_contact import SelfContactPenalty
-from .surface import ContactSurface
-from .truncation import DivideAndTruncate
-from .weights import INITIAL_LOG_SCALE, NetworkWeights
 
 _TET_EDGES = ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))
 

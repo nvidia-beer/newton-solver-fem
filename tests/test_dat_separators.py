@@ -9,8 +9,8 @@ import unittest
 import numpy as np
 import warp as wp
 
-from newton_solver_fem._src.solvers.neural_soft_optimizer.detection import vertex_triangle_separation
-from newton_solver_fem._src.solvers.neural_soft_optimizer.separators import (
+from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.detection import vertex_triangle_separation
+from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.separators import (
     ee_division_plane,
     plane_truncation_t,
     separation_eps,

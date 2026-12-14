@@ -15,15 +15,19 @@ import warp as wp
 
 import newton_solver_fem
 from newton_solver_fem import SolverNeuralSoftOptimizer, load_weights, save_weights
-from newton_solver_fem._src.solvers.neural_soft_optimizer import tensor_core_network, training
 from newton_solver_fem._src.solvers.neural_soft_optimizer.declaration import NetworkDeclaration
-from newton_solver_fem._src.solvers.neural_soft_optimizer.network import MeshNeighbours, ReferenceNetwork
+from newton_solver_fem._src.solvers.neural_soft_optimizer.inference import tensor_core_network
+from newton_solver_fem._src.solvers.neural_soft_optimizer.inference.network import MeshNeighbours, ReferenceNetwork
+from newton_solver_fem._src.solvers.neural_soft_optimizer.training import training
 from newton_solver_fem._src.solvers.neural_soft_optimizer.weights import NetworkWeights
 
 try:
     import torch
 
-    from newton_solver_fem._src.solvers.neural_soft_optimizer.torch_network import NormalizeBackward, TorchNetwork
+    from newton_solver_fem._src.solvers.neural_soft_optimizer.training.torch_network import (
+        NormalizeBackward,
+        TorchNetwork,
+    )
 except ImportError:
     torch = None
 

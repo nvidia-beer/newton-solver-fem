@@ -36,13 +36,13 @@ import newton
 import numpy as np
 import warp as wp
 
-from ...geometry import boundary_faces
-from .declaration import NetworkDeclaration
-from .detection import SurfaceContactDetector
-from .energy import IncrementalPotential, area_lumped_stiffness
-from .self_contact import SelfContactPenalty
-from .surface import _TET_EDGES, ContactSurface
-from .weights import INITIAL_LOG_SCALE, UNREADABLE_ARCHIVE, NetworkWeights
+from ....geometry import boundary_faces
+from ..contact.detection import SurfaceContactDetector
+from ..contact.self_contact import SelfContactPenalty
+from ..contact.surface import _TET_EDGES, ContactSurface
+from ..declaration import NetworkDeclaration
+from ..energy import IncrementalPotential, area_lumped_stiffness
+from ..weights import INITIAL_LOG_SCALE, UNREADABLE_ARCHIVE, NetworkWeights
 
 CHECKPOINT_VERSION = 4
 """Version of the file written by :meth:`Trainer.save_checkpoint`; files of another version are refused."""

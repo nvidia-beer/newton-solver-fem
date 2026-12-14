@@ -11,9 +11,9 @@ from pathlib import Path
 import numpy as np
 import warp as wp
 
-from newton_solver_fem._src.solvers.neural_soft_optimizer.detection import SurfaceContactDetector
-from newton_solver_fem._src.solvers.neural_soft_optimizer.self_contact import SelfContactPenalty
-from newton_solver_fem._src.solvers.neural_soft_optimizer.surface import ContactSurface
+from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.detection import SurfaceContactDetector
+from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.self_contact import SelfContactPenalty
+from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.surface import ContactSurface
 
 _SPEC = importlib.util.spec_from_file_location("dat_fixture", Path(__file__).with_name("dat_fixture.py"))
 fixture = importlib.util.module_from_spec(_SPEC)

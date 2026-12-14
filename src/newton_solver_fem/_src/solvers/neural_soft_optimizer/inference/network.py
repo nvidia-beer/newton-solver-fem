@@ -42,10 +42,10 @@ import numbers
 import numpy as np
 import warp as wp
 
-from ...tensor_cores.mlp import activate
-from ...tensor_cores.stage import ACTIVATIONS, SLOT_READERS
-from .declaration import FEATURE_COUNT
-from .weights import LAYER_NORM_EPSILON, MIN_LOG_SCALE, NetworkWeights
+from ....tensor_cores.mlp import activate
+from ....tensor_cores.stage import ACTIVATIONS, SLOT_READERS
+from ..declaration import FEATURE_COUNT
+from ..weights import LAYER_NORM_EPSILON, MIN_LOG_SCALE, NetworkWeights
 
 SOFT_CLIP = 10.0
 """Bound of every input feature: a feature ``u`` enters the network as ``SOFT_CLIP * tanh(u / SOFT_CLIP)``."""

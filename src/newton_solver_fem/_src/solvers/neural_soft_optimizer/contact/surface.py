@@ -8,7 +8,7 @@ import math
 import numpy as np
 import warp as wp
 
-from ...geometry import boundary_faces
+from ....geometry import boundary_faces
 from .detection import SurfaceContactDetector, positive_integer
 
 _TET_EDGES = np.array(((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)))

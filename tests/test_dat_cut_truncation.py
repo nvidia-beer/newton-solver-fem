@@ -10,16 +10,16 @@ from pathlib import Path
 import numpy as np
 import warp as wp
 
-from newton_solver_fem._src.solvers.neural_soft_optimizer.detection import SurfaceContactDetector
-from newton_solver_fem._src.solvers.neural_soft_optimizer.embedded_contact import (
+from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.detection import SurfaceContactDetector
+from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.embedded_contact import (
     EmbeddedDivideAndTruncate,
     EmbeddedSelfContactPenalty,
     ProxyEmbedding,
     _limit_proxy,
 )
-from newton_solver_fem._src.solvers.neural_soft_optimizer.embedded_surface import VERTEX_RECESSED
-from newton_solver_fem._src.solvers.neural_soft_optimizer.self_contact import SelfContactPenalty
-from newton_solver_fem._src.solvers.neural_soft_optimizer.truncation import DivideAndTruncate
+from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.embedded_surface import VERTEX_RECESSED
+from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.self_contact import SelfContactPenalty
+from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.truncation import DivideAndTruncate
 
 _SPEC = importlib.util.spec_from_file_location("dat_cut_fixture", Path(__file__).with_name("dat_cut_fixture.py"))
 fixture = importlib.util.module_from_spec(_SPEC)

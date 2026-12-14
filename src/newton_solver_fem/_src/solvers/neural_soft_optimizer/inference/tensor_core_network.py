@@ -40,11 +40,11 @@ scale head is two launches. Only the stage with the ``"pool"`` adds atomically, 
 import numpy as np
 import warp as wp
 
-from ... import tensor_cores
-from ...tensor_cores import is_available
-from .declaration import FEATURE_COUNT
+from .... import tensor_cores
+from ....tensor_cores import is_available
+from ..declaration import FEATURE_COUNT
+from ..weights import LAYER_NORM_EPSILON, MIN_LOG_SCALE, NetworkWeights
 from .network import SOFT_CLIP, TINY, MeshNeighbours, _at_least, check_buffers, fixed_mask
-from .weights import LAYER_NORM_EPSILON, MIN_LOG_SCALE, NetworkWeights
 
 ROW_BLOCK = 128
 """Threads per block of the stages, which work per warp of 16 rows."""

@@ -22,10 +22,10 @@ from torch import nn
 from torch.nn import functional
 from torch.optim import AdamW, Muon  # a torch without Muon: an ImportError, which Trainer explains
 
-from ...tensor_cores.stage import ACTIVATIONS
-from .declaration import NetworkDeclaration
-from .network import SOFT_CLIP, TINY, MeshNeighbours
-from .weights import LAYER_NORM_EPSILON, MIN_LOG_SCALE, NetworkWeights
+from ....tensor_cores.stage import ACTIVATIONS
+from ..declaration import NetworkDeclaration
+from ..inference.network import SOFT_CLIP, TINY, MeshNeighbours
+from ..weights import LAYER_NORM_EPSILON, MIN_LOG_SCALE, NetworkWeights
 
 ENTRIES = {
     "muon": {"momentum_buffer": np.isfinite},

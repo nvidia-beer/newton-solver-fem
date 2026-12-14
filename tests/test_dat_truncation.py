@@ -11,7 +11,7 @@ from unittest import mock
 import numpy as np
 import warp as wp
 
-from newton_solver_fem._src.solvers.neural_soft_optimizer.truncation import DivideAndTruncate
+from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.truncation import DivideAndTruncate
 
 DEVICE = os.environ.get("NEWTON_TEST_DEVICE", "cpu")
 BAYMAX = Path(__file__).resolve().parents[1] / "src/newton_solver_fem/examples/assets/tet_baymax.usda"

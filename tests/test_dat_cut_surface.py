@@ -14,9 +14,9 @@ import warp as wp
 import newton_solver_fem
 from newton_solver_fem import CutModel, LinearTetCut, load_asset
 from newton_solver_fem._src.cutting.contact_topology import build_surface_vertex_ids
-from newton_solver_fem._src.solvers.neural_soft_optimizer import embedded_surface
-from newton_solver_fem._src.solvers.neural_soft_optimizer.detection import SurfaceContactDetector
-from newton_solver_fem._src.solvers.neural_soft_optimizer.embedded_surface import (
+from newton_solver_fem._src.solvers.neural_soft_optimizer.contact import embedded_surface
+from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.detection import SurfaceContactDetector
+from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.embedded_surface import (
     VERTEX_EXTERIOR,
     VERTEX_FRONT,
     VERTEX_RECESSED,
@@ -28,7 +28,7 @@ from newton_solver_fem._src.solvers.neural_soft_optimizer.embedded_surface impor
     same_material_vt,
     weld_bindings,
 )
-from newton_solver_fem._src.solvers.neural_soft_optimizer.surface import ContactSurface
+from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.surface import ContactSurface
 
 DEVICE = os.environ.get("NEWTON_TEST_DEVICE", "cpu")
 BAYMAX = Path(newton_solver_fem.__file__).parent / "examples/assets/tet_baymax.usda"

@@ -25,7 +25,7 @@ import warp as wp
 import newton_solver_fem
 from newton_solver_fem._src.solvers.neural_soft_optimizer import declaration as declaration_module
 from newton_solver_fem._src.solvers.neural_soft_optimizer.declaration import NetworkDeclaration
-from newton_solver_fem._src.solvers.neural_soft_optimizer.network import (
+from newton_solver_fem._src.solvers.neural_soft_optimizer.inference.network import (
     SUM_BLOCK,
     MeshNeighbours,
     ReferenceNetwork,

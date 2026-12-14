@@ -14,11 +14,12 @@ modified from NeDO, the released code of Neural Deformable Optimizer
 (https://github.com/zhojyu/nedo, commit 5f9e94f) by Jingyu Zhou, Chenyang Zhou,
 Junjie Cao, Miles Macklin and Anka He Chen, licensed under the Apache License
 2.0. The LICENSE file of that repository names no copyright holder and the
-repository has no NOTICE file. truncation.py and separators.py derive from its
-Divide and Truncate modules, which are copyright (c) 2025-2026 The Newton
-Developers and were adapted from Newton
-(https://github.com/newton-physics/newton), Apache License 2.0; detection.py is
-adapted from Newton as well. Its tensor-core kernels are written by
+repository has no NOTICE file. contact/truncation.py and contact/separators.py
+derive from its Divide and Truncate modules, which are copyright (c) 2025-2026
+The Newton Developers and were adapted from Newton
+(https://github.com/newton-physics/newton), Apache License 2.0;
+contact/detection.py is adapted from Newton as well. Its tensor-core kernels
+are written by
 src/newton_solver_fem/_src/tensor_cores/ from the steps that
 declaration.py declares, and these parts of that package are adapted
 from NeDO too: in tensor_cores.cuh the LayerNorm, the stored float16 rows, the

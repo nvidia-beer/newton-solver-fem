@@ -28,7 +28,7 @@ from newton._src.viewer.gl.opengl import RendererGL
 from newton.viewer import ViewerNull
 
 from newton_solver_fem import load_weights, save_weights, tetrahedral_block
-from newton_solver_fem._src.solvers.neural_soft_optimizer.training import initial_weights
+from newton_solver_fem._src.solvers.neural_soft_optimizer.training.training import initial_weights
 from newton_solver_fem.examples import _soft_baymax
 from newton_solver_fem.examples import example_soft_baymax_cg as cg
 from newton_solver_fem.examples import example_soft_baymax_neural as neural
