@@ -1799,19 +1799,20 @@ $\varepsilon/2$.
   tetrahedron losing its volume. A lip pair that the filters of the surface
   exclude is not kept apart either.
 - *What the proxies leave open.* What the class lists as not guaranteed was
-  seen in the measured cuts, each time at a small size: one proxy 0.039 mm in
-  front of the plane of a boundary face of its vertex, in one of 46 cuts of
-  the test block; on Baymax cut while pulled up by 30 mm, two faces of one
-  lip kinked against each other by up to 43 degrees at a crack-front vertex,
-  one vertex enclosed at rest between turned-over proxy triangles 0.03 mm
-  wide and once, with one lip pushed 12 mm into the other, two edges of 0.08
-  and 0.09 mm that ended through a triangle of the other lip; two filter
-  rings excluded no vertex-triangle pair of opposite lips and 2 of the 693
-  edge-edge lip pairs of the flat incision of the test block. The two
-  thresholds of the construction stand between what was measured: coincident
-  lips lay up to $10^{-7}$ m apart, against $10^{-6}$ m, and proxies folded
-  over each other in one plane at most $3.4\cdot10^{-9}$ m, the closest pair
-  that is no fold $6.5\cdot10^{-7}$ m, against $2\cdot10^{-7}$ m.
+  seen in the measured cuts, each time at a small size: in one of 46 cuts, the
+  test block cut while pulled up, one proxy 0.039 mm in front of the plane of
+  a boundary face of its vertex; on Baymax cut while pulled up by 30 mm, two
+  faces of one lip kinked against each other by up to 43 degrees at a
+  crack-front vertex, one vertex enclosed at rest between turned-over proxy
+  triangles 0.03 mm wide and once, with one lip pushed 12 mm into the other,
+  two edges of 0.08 and 0.09 mm that ended through a triangle of the other
+  lip; two filter rings excluded no vertex-triangle pair of opposite lips and
+  2 of the 693 edge-edge lip pairs of the flat incision of the test block.
+  The two thresholds of the construction stand between what was measured:
+  coincident lips lay up to $10^{-7}$ m apart, against $10^{-6}$ m, and
+  proxies folded over each other in one plane at most $3.4\cdot10^{-9}$ m,
+  the closest pair that is no fold $6.5\cdot10^{-7}$ m, against
+  $2\cdot10^{-7}$ m.
 - *Close pairs lock.* A plane stands where its pair is at the start of a
   projection, so a pair that travels as one relative to $\bar u$ advances
   along its normal by less than its gap per projection: the primitive in

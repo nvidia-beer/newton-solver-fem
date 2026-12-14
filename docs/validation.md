@@ -573,7 +573,8 @@ Warp 1.20.0 and Newton 1.8.0, in a process each.
   `FEMBuilder` no longer refuses such a copy of a Hex8 body. The native
   sources of Warp that `GraphMeshRefit` repeats are the same files in 1.20.0
   and 1.20.1, and its gate admits 1.20.1.
-- The suite, 963 tests without the 20 that start `run.sh` or Docker: on
+- The suite, 963 tests without the 20 that start `run.sh` or Docker (961
+  since the clean-up of the same day, which removed two): on
   `cuda:0` with torch (479 s, 2 skipped), on `cuda:0` without torch (437 s,
   53 skipped) and on the CPU with torch (551 s, 173 skipped), with the skips
   of before. Each run had the failure of the test named under
