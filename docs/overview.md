@@ -130,6 +130,8 @@ tetrahedra); the conditions and limits of each number are in the
 
 The full list is in
 [Open points of the Baymax examples](validation.md#open-points-of-the-baymax-examples-2026-12-13).
+What is missing against the goal of the work, with the measured causes, is in
+[What is missing](missing.md).
 
 ## Try it
 
