@@ -522,6 +522,15 @@ GPU reductions and contact switches can change long trajectories. Timing
 comparisons require unchanged scenes, budgets, synchronized warm execution and
 an otherwise idle device. Refer to [method](method.md) for the gradient scope.
 
+As CI runs the suite (one process, four cores, no GPU, no torch, an empty
+kernel cache), it took 17 min 46 s on 2026-12-14 with at most 7.1 GiB
+resident, measured on an aarch64 workstation without the 20 tests that execute
+`run.sh` or the docker scripts. Before that date it reached 19.5 GiB, because
+seven test classes kept the cutters of their `setUpClass` until the process
+ended and one test kept three Baymax examples alive. On `cuda:0` the high-water
+mark of Warp's pool fell from 20.1 GiB to 7.3 GiB; the tests that hold two
+Baymax bodies at once set what remains.
+
 ## Cleanup verification (2026-10-28)
 
 This historical standalone suite ran with `python -m unittest discover -s tests -v`:

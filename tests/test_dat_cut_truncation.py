@@ -104,6 +104,10 @@ class TestEmbedding(unittest.TestCase):
     def setUpClass(cls):
         cls.block = SlicedBlock()
 
+    @classmethod
+    def tearDownClass(cls):
+        del cls.block
+
     def test_a_proxy_is_the_convex_combination_of_its_nodes(self):
         block, rng = self.block, np.random.default_rng(1)
         embedding = block.embedding
@@ -593,6 +597,10 @@ class TestProxyPenalty(unittest.TestCase):
         pressed[top] = turned + centre + (0.003, 0.0, -0.0006)
         cls.x = vec3_array(pressed)
         cls.block.truncation.detect(cls.x)
+
+    @classmethod
+    def tearDownClass(cls):
+        del cls.block, cls.penalty, cls.x
 
     def gradient(self, x):
         gradient = wp.zeros_like(x)

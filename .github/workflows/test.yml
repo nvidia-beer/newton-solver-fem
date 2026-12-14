@@ -7,6 +7,8 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
+    # Three times the 20 minutes the tests and the two scripts take on four cores with an empty kernel cache.
+    timeout-minutes: 60
     defaults:
       run:
         working-directory: solver

@@ -596,6 +596,10 @@ class TestProxy(unittest.TestCase):
         cls.bodies = {name: _scenario(name, points, elements, 0.3) for name in SCENARIOS}
         cls.surfaces = {name: body.surface() for name, body in cls.bodies.items()}
 
+    @classmethod
+    def tearDownClass(cls):
+        del cls.bodies, cls.surfaces
+
     def test_weights_are_convex_and_classes_follow_the_cut_faces(self):
         for name, surface in self.surfaces.items():
             with self.subTest(cut=name):
@@ -871,6 +875,10 @@ class TestIncisionsCutInDeformedStates(unittest.TestCase):
         blade = _quad(2, end[2] + 0.006, (-FAR, -FAR), (end[0], FAR))
         cls.bodies["pulled"] = CutBody(points, elements, positions=pulled).cut(blade)
         cls.surfaces = {name: body.surface() for name, body in cls.bodies.items()}
+
+    @classmethod
+    def tearDownClass(cls):
+        del cls.bodies, cls.surfaces
 
     def test_the_lips_at_the_crack_front_are_kinked_at_rest(self):
         for name, surface in self.surfaces.items():
@@ -1166,6 +1174,10 @@ class TestFilters(unittest.TestCase):
         cls.bodies = {name: _scenario(name, points, elements, 0.3) for name in SCENARIOS}
         cls.surfaces = {name: body.surface() for name, body in cls.bodies.items()}
 
+    @classmethod
+    def tearDownClass(cls):
+        del cls.bodies, cls.surfaces
+
     def test_incident_pairs_are_excluded(self):
         for name, surface in self.surfaces.items():
             with self.subTest(cut=name):
@@ -1363,6 +1375,10 @@ class TestAudit(unittest.TestCase):
         points, elements = _block()
         cls.bodies = {name: _scenario(name, points, elements, 0.3) for name in SCENARIOS}
         cls.surfaces = {name: body.surface() for name, body in cls.bodies.items()}
+
+    @classmethod
+    def tearDownClass(cls):
+        del cls.bodies, cls.surfaces
 
     def test_published_cuts_are_clean(self):
         for name, surface in self.surfaces.items():

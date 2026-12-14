@@ -141,13 +141,21 @@ class Panel:
 
 @contextmanager
 def soft_baymax(module, *arguments, window=False, weights=None):
-    """Yield the example of ``module`` for ``arguments`` on the test device, with the stand-in window if asked."""
+    """Yield the example of ``module`` for ``arguments`` on the test device, with the stand-in window if asked.
+
+    The body is let go when the block ends: a name of the test that still refers to the example or to one of its
+    tools then holds the rest of it, and not its gigabytes.
+    """
     args = module.Example.create_parser().parse_args(arguments)
     with wp.ScopedDevice(DEVICE):
         viewer = Viewer() if window else ViewerNull()
         try:
             with mock.patch.dict(sys.modules, {"pyglet": PYGLET}):
-                yield module.Example(viewer, args) if weights is None else module.Example(viewer, args, weights)
+                example = module.Example(viewer, args) if weights is None else module.Example(viewer, args, weights)
+                try:
+                    yield example
+                finally:
+                    example._release_body()
         finally:
             viewer.close()
 

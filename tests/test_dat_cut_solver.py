@@ -297,6 +297,10 @@ class TestRestingPieces(unittest.TestCase):
             cls.audits.append(body.contact_surface.audit(body.state.particle_q, radius=AUDIT_RADIUS))
         cls.body, cls.solver = body, solver
 
+    @classmethod
+    def tearDownClass(cls):
+        del cls.body, cls.solver
+
     def test_the_upper_piece_stays_within_the_contact_radius_of_its_height_at_the_cut(self):
         heights = np.asarray(self.heights)
         self.assertLess(np.abs(heights - self.start).max(), CONTACT_RADIUS)
