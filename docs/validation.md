@@ -216,7 +216,12 @@ runs across cuts were not repeated with eight.
   that the suite and the measurements ran with. torch 2.9.1 has
   `torch.optim.Muon` as well and passed the tests of the trainer on the CPU;
   nothing else was run with it. With `torch.optim.Muon` taken away the
-  trainer raised the same error.
+  trainer raised the same error. The test of `tests/test_standalone.py` that
+  imports every module of the installed package leaves out the torch module
+  of the trainer where torch is not installed. It reads the installed
+  package and not the checkout, so it ran in two environments installed
+  from this tree: without the extra it failed before that rule and passes
+  with it, and with the extra it imports the module and passes.
 - The suite, 960 tests without the 20 that start `run.sh` or Docker
   (2026-12-14, beside other jobs): on `cuda:0` with torch (474 s, 2
   skipped), on `cuda:0` without torch (473 s, 53 skipped, 51 of them the
