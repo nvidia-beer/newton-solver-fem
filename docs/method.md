@@ -381,7 +381,7 @@ for gradient checks, measured performance and reproducible commands.
 ## Neural soft optimizer
 
 `SolverNeuralSoftOptimizer`
-([solver.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/inference/solver.py))
+([solver.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/solver.py))
 advances a Tet4 solid by implicit Euler steps without assembling a matrix. A
 step runs a fixed number of iterations: a small graph network reads the
 gradient of the step's incremental potential and proposes a position update,

@@ -29,8 +29,8 @@ import warp as wp
 import newton_solver_fem
 from newton_solver_fem import SolverNeuralSoftOptimizer
 from newton_solver_fem._src import tensor_cores
+from newton_solver_fem._src.solvers.neural_soft_optimizer import solver as solver_module
 from newton_solver_fem._src.solvers.neural_soft_optimizer.declaration import NetworkDeclaration
-from newton_solver_fem._src.solvers.neural_soft_optimizer.inference import solver as solver_module
 from newton_solver_fem._src.solvers.neural_soft_optimizer.inference import tensor_core_network
 from newton_solver_fem._src.solvers.neural_soft_optimizer.inference.network import ReferenceNetwork, mesh_neighbours
 from newton_solver_fem._src.solvers.neural_soft_optimizer.inference.tensor_core_network import TensorCoreNetwork
@@ -321,7 +321,8 @@ import warp as wp
 wp.config.cuda_output = "ptx"
 wp.config.ptx_target_arch = 75
 
-from newton_solver_fem._src.solvers.neural_soft_optimizer.inference import solver, tensor_core_network
+from newton_solver_fem._src.solvers.neural_soft_optimizer import solver
+from newton_solver_fem._src.solvers.neural_soft_optimizer.inference import tensor_core_network
 from newton_solver_fem._src.solvers.neural_soft_optimizer.inference.network import ReferenceNetwork
 from newton_solver_fem import NetworkDeclaration
 from newton_solver_fem._src.solvers.neural_soft_optimizer.weights import NetworkWeights

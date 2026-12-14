@@ -2,17 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Neural soft optimizer: a learned descent on the incremental potential of tetrahedral solids.
 
-The network's declaration, the weights with their file format and the energy stay here; the solver and the trainer
-both use them. ``inference`` holds what a simulation runs: the solver and the network as Warp kernels. ``training``
+The solver is here, with what it shares with the trainer: the energy, the network's declaration and the weights with
+their file format. ``inference`` holds the network as Warp kernels, in float32 and for tensor cores. ``training``
 holds the trainer; its torch module is the one file that needs PyTorch, and it reads the neighbour lists and two
-constants of ``inference``. ``contact`` holds the self-contact: surface, detection and penalty, which both use, and
-the truncation after Divide and Truncate, which the solver uses.
+constants of ``inference``. ``contact`` holds the self-contact: surface, detection and penalty, which the solver and
+the trainer use, and the truncation after Divide and Truncate, which the solver uses.
 """
 
 from .contact.embedded_surface import EmbeddedContactSurface
 from .declaration import NetworkDeclaration
 from .energy import IncrementalPotential, area_lumped_stiffness
-from .inference.solver import SelfContact, SolverNeuralSoftOptimizer
+from .solver import SelfContact, SolverNeuralSoftOptimizer
 from .weights import NetworkWeights, load_weights, save_weights
 
 # Names of the training module, which the solver does not need; they are loaded on first use.

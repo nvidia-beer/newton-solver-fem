@@ -19,15 +19,15 @@ import warp as wp
 from newton import Contacts, Control, Model, State
 from newton.solvers import SolverBase
 
-from ..contact.detection import SurfaceContactDetector
-from ..contact.embedded_contact import EmbeddedDivideAndTruncate, EmbeddedSelfContactPenalty, ProxyEmbedding
-from ..contact.embedded_surface import EmbeddedContactSurface
-from ..contact.self_contact import SelfContactPenalty
-from ..contact.surface import _TET_EDGES, ContactSurface
-from ..contact.truncation import DivideAndTruncate
-from ..energy import IncrementalPotential
-from ..weights import INITIAL_LOG_SCALE, NetworkWeights
-from .network import ReferenceNetwork
+from .contact.detection import SurfaceContactDetector
+from .contact.embedded_contact import EmbeddedDivideAndTruncate, EmbeddedSelfContactPenalty, ProxyEmbedding
+from .contact.embedded_surface import EmbeddedContactSurface
+from .contact.self_contact import SelfContactPenalty
+from .contact.surface import _TET_EDGES, ContactSurface
+from .contact.truncation import DivideAndTruncate
+from .energy import IncrementalPotential
+from .inference.network import ReferenceNetwork
+from .weights import INITIAL_LOG_SCALE, NetworkWeights
 
 # The contact radius is compared with (1 - gamma) r_q, a product that binary rounding can leave a few ulps below
 # the decimal value the caller meant: (1 - 0.8) * 0.005 is 0.0009999999999999998.
@@ -291,7 +291,7 @@ def _network_class(device, weights: NetworkWeights, network: str = "auto"):
         raise ValueError(f"The network must be one of {', '.join(map(repr, _NETWORKS))}, got {network!r}.")
     if network == "float32" or (network == "auto" and not device.is_cuda):
         return ReferenceNetwork
-    from . import tensor_core_network
+    from .inference import tensor_core_network
 
     if network == "tensor_core":
         tensor_core_network.check_support(device, weights)
