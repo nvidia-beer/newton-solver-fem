@@ -15,6 +15,8 @@ increment ``2 tanh(z / 2) - 1`` of the logarithm of the step scale, over its thr
 scales with its mass, stiffness and time step; behind the two rules every episode of a batch weighs the same.
 """
 
+from contextlib import nullcontext
+
 import numpy as np
 import torch
 import warp as wp
@@ -193,7 +195,7 @@ class PoolNetwork:
         self._stream = None
         if device.is_cuda:
             self._stream = torch.cuda.ExternalStream(wp.get_stream(device).cuda_stream, device=self._device)
-        with torch.cuda.stream(self._stream):
+        with self._stream_context():
             self.network = TorchNetwork(declaration).to(self._device)
             parameters = dict(self.network.named_parameters())
             for parameter in parameters.values():
@@ -216,13 +218,18 @@ class PoolNetwork:
                 self._slots.append((torch.arange(first, first + size, device=self._device), *lists[id(slot_edges)]))
         self._batch = None
 
+    def _stream_context(self):
+        # CPU work is synchronous. Even torch.cuda.stream(None) can probe a
+        # non-CUDA accelerator on hosts such as Apple Silicon.
+        return torch.cuda.stream(self._stream) if self._stream is not None else nullcontext()
+
     def _index(self, values) -> torch.Tensor:
         return torch.as_tensor(values, dtype=torch.long, device=self._device)
 
     def propose(self, selected: list[int]) -> None:
         """Run the network on the episodes ``selected`` and write their proposals ``trial = x + update``."""
         pool = self._pool
-        with torch.cuda.stream(self._stream):
+        with self._stream_context():
             sources, offsets, sizes = [], [], []
             vertices = entries = 0
             for slot in selected:
@@ -256,7 +263,7 @@ class PoolNetwork:
             whether all parameter gradients are finite, and whether all parameters are.
         """
         _, rows, lengths, update, new_log_scale = self._batch
-        with torch.cuda.stream(self._stream):
+        with self._stream_context():
             upstream = self._pool["trial_gradient"][rows]
             self.network.zero_grad(set_to_none=False)
             update.backward(upstream)
@@ -274,7 +281,7 @@ class PoolNetwork:
 
     def step(self, rate: float, batch_size: int) -> None:
         """Take one step of both optimizers at the learning rate ``rate`` with the gradients over ``batch_size``."""
-        with torch.cuda.stream(self._stream):
+        with self._stream_context():
             for parameter in self.network.parameters():
                 parameter.grad /= batch_size
             for optimizer in self.optimizers.values():
@@ -287,7 +294,7 @@ class PoolNetwork:
         them the history: ``last_update``, ``x``, ``last_gradient``, ``gradient`` and ``log_scale`` of the pool."""
         pool = self._pool
         selected, rows, _, update, new_log_scale = self._batch
-        with torch.cuda.stream(self._stream):
+        with self._stream_context():
             pool["last_update"][rows] = update.detach()
             pool["x"][rows] = pool["trial"][rows]
             pool["last_gradient"][rows] = pool["gradient"][rows]
@@ -297,7 +304,7 @@ class PoolNetwork:
 
     def weights(self) -> NetworkWeights:
         """Return a copy of the parameters as NumPy arrays."""
-        with torch.cuda.stream(self._stream):
+        with self._stream_context():
             arrays = {name: value.cpu().numpy() for name, value in self.network.state_dict().items()}
         return NetworkWeights(self.declaration, arrays)
 
@@ -306,7 +313,7 @@ class PoolNetwork:
         declared, given = self.declaration, weights.declaration
         if (declared.stages, declared.units) != (given.stages, given.units):
             raise ValueError("The weights given declare another network than the one that is trained.")
-        with torch.cuda.stream(self._stream):
+        with self._stream_context():
             self.network.load_state_dict({name: torch.from_numpy(array) for name, array in weights.arrays.items()})
 
     def _optimizer_names(self, optimizer) -> list[str]:
@@ -321,7 +328,7 @@ class PoolNetwork:
         none before its first step.
         """
         state = {}
-        with torch.cuda.stream(self._stream):
+        with self._stream_context():
             for kind, optimizer in self.optimizers.items():
                 names = self._optimizer_names(optimizer)
                 for index, entries in optimizer.state_dict()["state"].items():
@@ -360,7 +367,7 @@ class PoolNetwork:
             partial = [names[kind][index] for index, entries in held.items() if len(entries) < len(ENTRIES[kind])]
             if partial:
                 raise ValueError(f"The optimizer state holds some entries of {partial} for {kind!r} and not all.")
-        with torch.cuda.stream(self._stream):
+        with self._stream_context():
             for kind, optimizer in self.optimizers.items():
                 groups = optimizer.state_dict()["param_groups"]
                 optimizer.load_state_dict({"state": packed[kind], "param_groups": groups})

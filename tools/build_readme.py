@@ -89,12 +89,17 @@ def make_readme(root=ROOT, *, require_videos=False):
         *examples_section(root, package, examples, require_videos),
         *overview,
         "## Run\n",
-        "From this directory:\n",
+        "Run natively on Apple Silicon macOS 14+ or on Linux x86-64/ARM64. "
+        "The project uses Python 3.12 and `uv`. On a Mac, install `uv` (for example, `brew install uv`), "
+        "then from this directory:\n",
+        "```bash\nuv sync --locked --extra examples\n./run.sh --list\n./run.sh linear_fem --viewer null --num-frames 2 --test\n./run.sh linear_fem\n```\n",
+        "macOS runs physics and training on the CPU; CUDA graphs, native tensor cores and Nsight profiling "
+        "are Linux/NVIDIA features. See the [example guide](docs/usage.md#macos-apple-silicon) "
+        "for options that are practical on a laptop.\n",
+        "On Linux, Docker is also available:\n",
         "```bash\n./docker/build.sh\n./docker/run.sh                 # Choose an automatically discovered example.\n./docker/run.sh --list          # List examples without Docker or GPU access.\n./docker/run.sh <example>       # Run one example.\n```\n",
-        "For local development:\n",
-        f"```bash\nuv sync --locked --extra examples\nuv run --locked python -m {package}.examples\n```\n",
-        "Linux x86-64 or ARM64, Python 3.12. CUDA runs need an NVIDIA driver compatible "
-        "with the locked CUDA 13 Warp wheel; Docker GPU runs also need NVIDIA Container Toolkit. "
+        "CUDA runs need an NVIDIA driver compatible with the locked CUDA 13 Warp wheel; "
+        "Docker GPU runs also need NVIDIA Container Toolkit. "
         "Use `--cpu --headless` before the example name for supported CPU scenes. "
         "Visual Docker runs use the local X11 display and a readable `XAUTHORITY` file. "
         "Use `./docker/run.sh -- COMMAND ...` for an arbitrary container command. "

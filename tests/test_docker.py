@@ -11,6 +11,8 @@ import tomllib
 import unittest
 from pathlib import Path
 
+ARM64 = platform.machine() in ("aarch64", "arm64")
+
 
 class TestDocker(unittest.TestCase):
     def setUp(self):
@@ -67,7 +69,7 @@ class TestDocker(unittest.TestCase):
         )
 
     def fake_profiler(self, root, version, *, target_arch=None, exit_code=0):
-        architecture = target_arch or ("sbsa-armv8" if platform.machine() == "aarch64" else "x64")
+        architecture = target_arch or ("sbsa-armv8" if ARM64 else "x64")
         target = root / f"target-linux-{architecture}" / "nsys"
         target.parent.mkdir(parents=True)
         target.write_text(f'#!/bin/sh\nprintf "NVIDIA Nsight Systems version {version}\\n"\nexit {exit_code}\n')
@@ -77,6 +79,9 @@ class TestDocker(unittest.TestCase):
         return root
 
     def test_build_uses_project_name_and_quoted_context(self):
+        default_argv = json.loads(self.invoke("build.sh").stdout)
+        self.assertNotIn("--platform", default_argv)
+        self.assertEqual(default_argv[-1], str(self.checkout))
         argv = json.loads(self.invoke("build.sh", "--platform", "linux/arm64", "--", "--no-cache").stdout)
         self.assertEqual(argv[:3], ["build", "--tag", "newton-solver-launch-check:local"])
         self.assertIn("linux/arm64", argv)
@@ -244,11 +249,11 @@ class TestDocker(unittest.TestCase):
         self.assertNotIn("--privileged", argv)
 
     def test_nsys_rejects_emulated_platform_and_wrong_architecture_override(self):
-        wrong_platform = "linux/amd64" if platform.machine() == "aarch64" else "linux/arm64"
+        wrong_platform = "linux/amd64" if ARM64 else "linux/arm64"
         result = self.invoke("run.sh", "--platform", wrong_platform, "--nsys", "visual", check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("requires the host platform", result.stderr)
-        wrong_arch = "x64" if platform.machine() == "aarch64" else "sbsa-armv8"
+        wrong_arch = "x64" if ARM64 else "sbsa-armv8"
         wrong_profiler = self.fake_profiler(
             self.directory / "wrong architecture", "2026.5.1.161", target_arch=wrong_arch
         )

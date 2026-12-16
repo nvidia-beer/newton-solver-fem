@@ -31,7 +31,7 @@ An example named on the command line is asked nothing and takes its options from
 `./run.sh` installs the `examples` extra and what the chosen example needs beyond it: PyTorch, the
 extra `train`, for `train_neural_soft_optimizer`.
 
-For Docker, use `./docker/build.sh`, then `./docker/run.sh --list`,
+On Linux, for Docker use `./docker/build.sh`, then `./docker/run.sh --list`,
 `./docker/run.sh <example>` or `./docker/run.sh` for the same menu with the
 same questions. Visual Docker runs require a local X11 display and
 readable `XAUTHORITY`. For supported CPU/headless scenes, use
@@ -44,6 +44,47 @@ Locally, choose an example with
 `--help` for its options. Use `--device cpu` to select CPU execution, or
 `--viewer null --num-frames N` for a finite run without OpenGL. These options do
 not remove the simulation or, for the bear's default mode, its training work.
+
+### macOS (Apple Silicon)
+
+Use a native arm64 terminal on macOS 14 or newer. Install `uv` (for example,
+`brew install uv`); it can install the project's Python 3.12. Docker is not
+required.
+
+```bash
+uv sync --locked --extra examples
+./run.sh linear_fem --viewer null --num-frames 2 --test
+./run.sh linear_fem --mode hex
+./run.sh tensor_core_mlp --particles 256
+```
+
+Warp selects the CPU automatically on macOS. CUDA graphs, FP16 tensor-core kernels
+and Nsight CUDA profiling are not available. The neural examples use their
+float32 Warp kernels, and optional PyTorch training runs on the CPU.
+The default scenes and training schedules were sized for an NVIDIA GPU:
+start with a small particle count for `tensor_core_mlp`, try `soft_baymax_cg`
+before `soft_baymax_neural`, and use `diffsim_bear --inference` to skip bear
+training. Use `--viewer null` with a frame limit in a terminal without a GUI
+session.
+
+To run the CPU test suite, including the PyTorch trainer:
+
+```bash
+uv sync --locked --extra examples --extra train
+NEWTON_TEST_DEVICE=cpu uv run --locked --extra examples --extra train python -m unittest discover -s tests -v
+```
+
+The [known Baymax instability](validation.md#open-points-of-the-baymax-examples-2026-12-13)
+can fail the full suite on CPU as well as CUDA.
+
+For recording, install `ffmpeg` and pass `--device cpu` explicitly to
+`tools/record_examples.py`. Keep laptop recordings separate from the README
+workloads:
+
+```bash
+uv run --locked --extra examples python tools/record_examples.py tensor_core_mlp \
+  --device cpu --frames 12 --output-dir .cache/mac-recordings -- --particles 256
+```
 
 ## Tet4 and Hex8 solids
 
@@ -580,7 +621,7 @@ uv run --locked python -m newton_solver_fem.examples train_neural_soft_optimizer
 | `--width` | 96 | Columns of the bundled network. |
 | `--depth` | 1 | Graph blocks of the bundled network. |
 | `--declaration` | none | Python file whose `DECLARATION` is the network to train instead of the bundled one, such as `tools/network_variant.py`; not with `--width` or `--depth`. |
-| `--device` | `cuda:0` | Warp device. |
+| `--device` | `cuda:0` if available, otherwise `cpu` | Warp device. |
 | `--log` | none | JSON lines file to which the progress records are appended. |
 | `--log-every` | 100 | Training steps between progress records. |
 | `--checkpoint-every` | 10000 | Training steps between checkpoints. |

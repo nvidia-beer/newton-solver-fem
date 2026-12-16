@@ -180,7 +180,18 @@ button cuts, right-drag lifts, middle-click releases.
 
 ## Run
 
-From this directory:
+Run natively on Apple Silicon macOS 14+ or on Linux x86-64/ARM64. The project uses Python 3.12 and `uv`. On a Mac, install `uv` (for example, `brew install uv`), then from this directory:
+
+```bash
+uv sync --locked --extra examples
+./run.sh --list
+./run.sh linear_fem --viewer null --num-frames 2 --test
+./run.sh linear_fem
+```
+
+macOS runs physics and training on the CPU; CUDA graphs, native tensor cores and Nsight profiling are Linux/NVIDIA features. See the [example guide](docs/usage.md#macos-apple-silicon) for options that are practical on a laptop.
+
+On Linux, Docker is also available:
 
 ```bash
 ./docker/build.sh
@@ -189,14 +200,7 @@ From this directory:
 ./docker/run.sh <example>       # Run one example.
 ```
 
-For local development:
-
-```bash
-uv sync --locked --extra examples
-uv run --locked python -m newton_solver_fem.examples
-```
-
-Linux x86-64 or ARM64, Python 3.12. CUDA runs need an NVIDIA driver compatible with the locked CUDA 13 Warp wheel; Docker GPU runs also need NVIDIA Container Toolkit. Use `--cpu --headless` before the example name for supported CPU scenes. Visual Docker runs use the local X11 display and a readable `XAUTHORITY` file. Use `./docker/run.sh -- COMMAND ...` for an arbitrary container command. Source is mounted from this directory; rebuild after changing dependencies.
+CUDA runs need an NVIDIA driver compatible with the locked CUDA 13 Warp wheel; Docker GPU runs also need NVIDIA Container Toolkit. Use `--cpu --headless` before the example name for supported CPU scenes. Visual Docker runs use the local X11 display and a readable `XAUTHORITY` file. Use `./docker/run.sh -- COMMAND ...` for an arbitrary container command. Source is mounted from this directory; rebuild after changing dependencies.
 
 ## Dependencies
 

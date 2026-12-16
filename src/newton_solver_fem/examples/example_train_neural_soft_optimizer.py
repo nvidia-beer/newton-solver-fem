@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+import warp as wp
 
 from newton_solver_fem import (
     NetworkDeclaration,
@@ -207,7 +208,7 @@ def main(arguments: list[str] | None = None) -> int:
         help="Resume file (.npz) with the whole run; the run continues from it when it exists.",
     )
     parser.add_argument("--log", type=Path, default=None, help="JSON lines file that progress records are appended to.")
-    parser.add_argument("--device", default="cuda:0", help="Warp device.")
+    parser.add_argument("--device", help="Warp device (defaults to the preferred CUDA device, or CPU).")
     parser.add_argument("--seed", type=int, default=317, help="Seed of the meshes, the initial weights and every draw.")
     parser.add_argument("--width", type=int, default=None, help="Columns of the bundled network, 96 by default.")
     parser.add_argument("--depth", type=int, default=None, help="Graph blocks of the bundled network, 1 by default.")
@@ -253,8 +254,9 @@ def main(arguments: list[str] | None = None) -> int:
     except ValueError as error:
         parser.error(str(error))
     meshes, self_contact = default_meshes(np.random.default_rng(args.seed))
+    device = args.device if args.device is not None else wp.get_preferred_device()
     trainer = Trainer(
-        meshes, config, SCENES[args.scenes], self_contact=self_contact, declaration=declaration, device=args.device
+        meshes, config, SCENES[args.scenes], self_contact=self_contact, declaration=declaration, device=device
     )
     if args.checkpoint.exists():
         # A file that is no checkpoint of this run, such as one written for other arguments, leaves the trainer

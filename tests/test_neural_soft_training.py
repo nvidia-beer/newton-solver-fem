@@ -2160,9 +2160,11 @@ class TestWithoutTorch(unittest.TestCase):
 class TestTrainingExampleWithoutArguments(unittest.TestCase):
     def test_the_example_trains_the_recipe_of_the_bundled_weights_into_the_current_folder(self):
         printed = io.StringIO()
+        cpu = wp.get_device("cpu")
         with (
             tempfile.TemporaryDirectory() as folder,
             contextlib.chdir(folder),
+            mock.patch.object(wp, "get_preferred_device", return_value=cpu),
             mock.patch.object(train_example, "default_meshes", return_value=([], [])),
             mock.patch.object(train_example, "Trainer") as trainer,
             mock.patch.object(train_example, "run") as run,
@@ -2171,6 +2173,7 @@ class TestTrainingExampleWithoutArguments(unittest.TestCase):
             self.assertEqual(train_example.main([]), 0)
             self.assertEqual(os.listdir(folder), [])
         _, config, scenes = trainer.call_args.args
+        self.assertIs(trainer.call_args.kwargs["device"], cpu)
         self.assertEqual((config.steps, config.iteration_budgets, config.seed), (140_000, (5, 10, 20), 317))
         self.assertIs(scenes, train_example.SCENES["baymax"])
         files = (run.call_args.kwargs["output"], run.call_args.kwargs["checkpoint"])
@@ -2190,6 +2193,19 @@ def tiny_pool(rng):
 
 @needs_torch
 class TestTrainingExample(unittest.TestCase):
+    def test_cpu_training_and_resume_do_not_query_cuda_streams(self):
+        import torch
+
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            mock.patch.object(torch.cuda, "stream", side_effect=AssertionError("CPU used a CUDA stream")),
+        ):
+            self.assertEqual(self.run_example(folder, 2, "--device", "cpu")[0], 0)
+            code, printed = self.run_example(folder, 2, "--device", "cpu")
+            self.assertEqual(code, 0)
+            self.assertIn("at step 2", printed)
+            self.assert_weights_of_checkpoint(folder, 2)
+
     def run_example(self, folder, steps, *more, log_every=2):
         """Run the example's ``main`` on the tiny pool; returns its exit code and what it printed.
 

@@ -82,7 +82,7 @@ if ((profile)); then
     fi
     # CUDA profiling requires a native container architecture.
     case $(uname -m) in
-        aarch64) host_platform=linux/arm64; nsys_arch=sbsa-armv8 ;;
+        aarch64|arm64) host_platform=linux/arm64; nsys_arch=sbsa-armv8 ;;
         x86_64) host_platform=linux/amd64; nsys_arch=x64 ;;
         *) printf 'Unsupported Nsight host architecture.\n' >&2; exit 2 ;;
     esac
@@ -130,9 +130,10 @@ else
     [[ -n $selection ]] || exit 0
     # One line each: the example, its mode, its extras, which the image holds if it was built with them, and the
     # arguments of the answers to the questions of the menu.
-    mapfile -t selection <<< "$selection"
-    example=${selection[0]} mode=${selection[1]}
-    set -- "${selection[@]:3}" "$@"
+    selection_lines=()
+    while IFS= read -r line; do selection_lines+=("$line"); done <<< "$selection"
+    example=${selection_lines[0]} mode=${selection_lines[1]}
+    set -- "${selection_lines[@]:3}" "$@"
     command=(python -m "$package.examples" "$example" --device "$device")
     if [[ $mode == headless ]]; then
         headless=1
@@ -149,7 +150,7 @@ else
         done
         headless=0
         [[ $viewer == gl ]] || headless=1
-        for argument in "${remaining[@]}"; do
+        for argument in "$@"; do
             [[ $argument != --help && $argument != -h && $argument != --list-assets && $argument != --list-samples ]] || headless=1
         done
         command+=(--viewer "$viewer")
@@ -162,7 +163,7 @@ mkdir -p "$cache_dir/uv" "$cache_dir/warp"
 docker_options=(run --rm --init --user "$(id -u):$(id -g)" --workdir /workspace
     --mount "type=bind,src=$project_dir,dst=/workspace"
     --mount "type=bind,src=$cache_dir,dst=/cache"
-    "${platform_options[@]}" "${profile_mounts[@]}")
+    ${platform_options[@]+"${platform_options[@]}"} ${profile_mounts[@]+"${profile_mounts[@]}"})
 if [[ -t 0 && -t 1 ]]; then
     docker_options+=(-it)
 fi

@@ -13,7 +13,7 @@ license-files = ["LICENSE", "THIRD_PARTY_NOTICES"]
 dependencies = ["newton==1.9.0", "warp-lang==1.20.1", "numpy>=2,<3"]
 
 [project.optional-dependencies]
-profiling = ["nvtx>=0.2.13,<0.3"]
+profiling = ["nvtx>=0.2.13,<0.3; sys_platform == 'linux'"]
 # Training the neural soft optimizer; running the examples needs no torch.
 train = ["torch>=2.10,<3"]
 examples = [
@@ -30,7 +30,11 @@ examples = [
 dev = ["ruff==0.17.7"]
 
 [tool.uv]
-environments = ["sys_platform == 'linux' and platform_machine == 'aarch64'", "sys_platform == 'linux' and platform_machine == 'x86_64'"]
+environments = [
+    "sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
 
 [tool.ruff]
 line-length = 120

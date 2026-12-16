@@ -40,4 +40,4 @@ if [[ ! -f $project_dir/pyproject.toml || ! -f $project_dir/uv.lock ]]; then
     exit 1
 fi
 
-exec docker build --tag "$image" --file "$project_dir/docker/Dockerfile" "${build_options[@]}" "$project_dir"
+exec docker build --tag "$image" --file "$project_dir/docker/Dockerfile" ${build_options[@]+"${build_options[@]}"} "$project_dir"

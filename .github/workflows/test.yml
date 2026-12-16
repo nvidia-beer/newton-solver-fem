@@ -6,12 +6,22 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            extras: --extra examples
+          - runner: macos-15
+            extras: --extra examples --extra train
+    runs-on: ${{ matrix.runner }}
     # Three times the 20 minutes the tests and the two scripts take on four cores with an empty kernel cache.
     timeout-minutes: 60
     defaults:
       run:
         working-directory: solver
+    env:
+      NEWTON_TEST_DEVICE: cpu
     steps:
       - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
@@ -19,11 +29,19 @@ jobs:
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
         with:
           version: "0.13.6"
-      - run: uv sync --locked --extra examples
+      - run: uv sync --locked ${{ matrix.extras }}
       - run: python3 tools/build_readme.py --check
       - run: uv run --locked ruff check .
       - run: uv run --locked ruff format --check .
-      - run: uv run --locked python -m unittest discover -s tests -v
+      - if: runner.os == 'Linux'
+        run: uv run --locked --extra examples python -m unittest discover -s tests -v
+      - if: runner.os == 'macOS'
+        # Native regression coverage without the documented small-body Baymax instability.
+        run: |
+          uv run --locked --all-extras python -m unittest discover -s tests -v \
+            -k test_assets -k test_differentiation -k test_cut_pipeline \
+            -k test_docker -k test_example_launcher -k TestTrainingExample
+          /bin/bash ./run.sh linear_fem --viewer null --num-frames 2 --test
       - run: uv run --locked python tests/diffsim_optimize.py --device cpu
       - run: uv run --locked python tests/fem_fixture.py --device cpu --viewer null --num-frames 120 --test
       - run: uv build
