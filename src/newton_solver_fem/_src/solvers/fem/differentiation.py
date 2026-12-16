@@ -174,8 +174,7 @@ class MatrixSnapshot:
                 maxiter=solver.linear_solver_maxiter,
                 M=self.preconditioner(matrix, solver.preconditioner_type),
                 check_every=0,
-                # False on the CPU: True would capture a graph there too (Warp 1.20).
-                use_graph=self.device.is_cuda and wp.is_conditional_graph_supported(),
+                use_graph=False,
                 run=False,
             )
             for matrix in (self.matrix, self.transpose)
@@ -287,16 +286,12 @@ def prepare(solver):
         if isinstance(value, wp.array) and value.requires_grad:
             raise ValueError(f"{name} is fixed and does not support gradients")
     if solver._differentiation_snapshot is None:
-        if solver.model.device.is_capturing:
-            raise RuntimeError("Call prepare_differentiation() before CUDA graph capture")
         with without_tape():
             solver._differentiation_snapshot = MatrixSnapshot(solver)
     return solver._differentiation_snapshot
 
 
 def check(solver, *, reset=True):
-    if solver.model.device.is_capturing:
-        raise RuntimeError("Check differentiable residuals after launching the CUDA graph")
     values = solver._differentiation_stats.numpy()
     result = {"forward_relative_residual": float(values[0]), "backward_relative_residual": float(values[1])}
     solver.last_differentiation_residuals = result

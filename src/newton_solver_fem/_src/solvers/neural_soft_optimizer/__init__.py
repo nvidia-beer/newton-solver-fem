@@ -3,7 +3,7 @@
 """Neural soft optimizer: a learned descent on the incremental potential of tetrahedral solids.
 
 The solver is here, with what it shares with the trainer: the energy, the network's declaration and the weights with
-their file format. ``inference`` holds the network as Warp kernels, in float32 and for tensor cores. ``training``
+their file format. ``inference`` holds the Warp and Metal implementations. ``training``
 holds the trainer; its torch module is the one file that needs PyTorch, and it reads the neighbour lists and two
 constants of ``inference``. ``contact`` holds the self-contact: surface, detection and penalty, which the solver and
 the trainer use, and the truncation after Divide and Truncate, which the solver uses.

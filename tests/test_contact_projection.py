@@ -243,24 +243,6 @@ class TestContactProjection(unittest.TestCase):
             np.testing.assert_allclose(corrected, expected, atol=2.0e-7)
             self.assertEqual(pointers, {name: getattr(projection, name).ptr for name in buffers})
 
-    def test_cuda_capture_replays_accepted_projection(self):
-        if not wp.get_device(DEVICE).is_cuda:
-            self.skipTest("CUDA graph capture requires a CUDA device")
-        projection = make_projection(self.pair, [0.25, 1.0], iterations=128)
-        previous = wp.array(self.previous, dtype=wp.vec3, device=DEVICE)
-        proposal = wp.array(self.previous + self.closing, dtype=wp.vec3, device=DEVICE)
-        trial = wp.clone(proposal)
-        velocity = wp.zeros_like(previous)
-        projection.project(previous, trial, velocity, 0.01)
-        expected = trial.numpy()
-        with wp.ScopedCapture(device=DEVICE) as capture:
-            wp.copy(trial, proposal)
-            projection.project(previous, trial, velocity, 0.01)
-        for _ in range(3):
-            wp.capture_launch(capture.graph)
-            np.testing.assert_allclose(trial.numpy(), expected, atol=2.0e-7)
-            np.testing.assert_array_equal(projection.extrapolated.numpy(), projection.multipliers.numpy())
-
     def test_later_closing_proposal_uses_samples_disabled_by_force_prediction(self):
         positions = np.array(
             [(0, 0, 0.002), (1, 0, 0.002), (0, 1, 0.002), (0, 0, -0.002), (0, 1, -0.002), (1, 0, -0.002)],

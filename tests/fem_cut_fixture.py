@@ -1,27 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""A soft Baymax stepped by SolverFEM with conjugate gradients; cut it and lift it with the mouse.
+"""Headless SolverFEM fixture for cut topology, contact, volume and rollback tests."""
 
-The left button cuts with the tool of --cutter_mode, right-drag lifts material and leaves a hold, middle-click
-releases it; _soft_baymax.py describes the scene, the tools and the holds.
-
-SolverFEM takes one linearised step of backward Euler per substep, solved by preconditioned conjugate
-gradients. The tangent stiffness of the start of a frame serves all its substeps and takes the springs of the
-holds into its matrix. The floor and, with --self-collision, the surfaces of the body and of its cut pieces
-are a penalty on the actual surface, followed by a projection and a limit on the step that keeps the surface
-from passing through itself. After an accepted cut the matrix entries of the changed elements are updated in
-place. Nothing is trained: the solver has no weights.
-
-Run: python -m newton_solver_fem.examples soft_baymax_cg
-     python -m newton_solver_fem.examples soft_baymax_cg --self-collision
-"""
-
-import argparse
-
-import newton.examples
 import numpy as np
 import warp as wp
+from newton.viewer import ViewerNull
 
 from newton_solver_fem import CutSurfaceContact, CutVolumeGuard, MaterialHolds, SolverFEM
 from newton_solver_fem.examples._soft_baymax import SoftBaymax
@@ -40,21 +24,25 @@ def _node_components(
             wp.atomic_max(node_components, elements[element, corner], components[element])
 
 
-# Asked by the examples menu after this example is chosen there: (question, arguments if yes, arguments if no).
-MENU_QUESTIONS = (
-    ("With self-collision", ["--self-collision"], []),
-    ("With cutting tools", [], ["--cutter_mode", "none"]),
-)
-
-
-class Example(SoftBaymax):
-    """The soft Baymax stepped by SolverFEM with conjugate gradients."""
+class FEMCutFixture(SoftBaymax):
+    """Exercise persistent sparse updates on the same cutting model as the neural scene."""
 
     SOLVER, ITERATIONS = "SolverFEM", "CG iterations"
     SOLVER_PARTS = ("volume_guard", "_mechanical_components", "_node_components")
 
-    def __init__(self, viewer, args):
-        super().__init__(viewer, args, material_damping=args.material_damping)
+    def __init__(self, viewer, *, full_resolution=False, fragment_capacity=64, surface_capacity=None):
+        if not isinstance(viewer, ViewerNull):
+            raise TypeError("FEM cutting tests require a null viewer")
+        args = SoftBaymax.create_parser().parse_args([])
+        args.substeps, args.solver_iterations = 4, 30
+        args.self_collision = full_resolution
+        if not full_resolution:
+            args.drop_height = 1.0
+            args.linear_damping = args.ground_stiffness = 0.0
+            args.fragment_capacity = fragment_capacity
+            if surface_capacity is not None:
+                args.surface_capacity = surface_capacity
+        super().__init__(viewer, args, material_damping=0.1 if full_resolution else 0.0)
 
     @property
     def contact(self):
@@ -81,8 +69,7 @@ class Example(SoftBaymax):
             min_stretch=0.2,
             max_stretch=5.0,
         )
-        if self.args.streaming_topology:
-            self.solver.prepare_tetrahedral_updates(len(self.reference_positions))
+        self.solver.prepare_tetrahedral_updates(len(self.reference_positions))
         self._mechanical_components = wp.clone(self.cutter.material_components)
         self._node_components = wp.empty(model.particle_count, dtype=int, device=self.device)
         self._update_mechanical_components(self.cutter.material_components)
@@ -93,17 +80,15 @@ class Example(SoftBaymax):
             self.state_0.particle_q,
             model.particle_inv_mass,
             ground_stiffness=self.args.ground_stiffness,
-            piece_stiffness=self.args.piece_contact_stiffness if self.args.self_collision else 0.0,
-            contact_thickness=self.args.contact_thickness,
+            piece_stiffness=2.0e7 if self.args.self_collision else 0.0,
+            contact_thickness=0.0005,
             reference_q=self._display_model.particle_q,
             node_components=self._node_components,
         )
         self.solver.refresh_tangent(self.state_0.particle_q, self.sim_dt)
-        self.graph = self._capture_physics_graph()
 
     def _update_mechanical_components(self, components):
-        # A growing surface warms the new model before the geometry transaction
-        # commits. Its component labels must already match those new elements.
+        # Component labels must match the new elements before the geometry transaction commits.
         wp.copy(self._mechanical_components, components)
         self._node_components.fill_(-1)
         wp.launch(
@@ -117,39 +102,6 @@ class Example(SoftBaymax):
             ],
             device=self.device,
         )
-
-    def _capture_physics_graph(self):
-        """Warm and capture the current buffers without advancing physical state."""
-        if not self.device.is_cuda:
-            return None
-        states = (self.state_0, self.state_1)
-        saved_states = tuple(self.model.state() for _ in states)
-        for saved, state in zip(saved_states, states, strict=True):
-            saved.assign(state)
-        persistent = (
-            self.solver.velocity_increment,
-            self.holds.driven,
-            self.volume_guard.limited_steps,
-            self.contact.collision_alpha,
-            self.contact.collision_counters,
-            self.contact.collision_guard.translation,
-            self.contact.projection.maximum_violation,
-        )
-        saved_persistent = tuple(wp.clone(array) for array in persistent)
-        try:
-            self.simulate()
-            for state, saved in zip(states, saved_states, strict=True):
-                state.assign(saved)
-            for array, saved in zip(persistent, saved_persistent, strict=True):
-                wp.copy(array, saved)
-            with wp.ScopedCapture(device=self.device) as capture:
-                self.simulate()
-            return capture.graph
-        finally:
-            for state, saved in zip(states, saved_states, strict=True):
-                state.assign(saved)
-            for array, saved in zip(persistent, saved_persistent, strict=True):
-                wp.copy(array, saved)
 
     def _grow_surface(self, triangle_count):
         """Replace contact and drawing storage only when the boundary outgrows it."""
@@ -171,9 +123,6 @@ class Example(SoftBaymax):
         )
         self.surface = surface
         self._render_indices = wp.array(np.arange(surface.indices.size, dtype=np.int32), device=self.device)
-        # The FEM model, states, solver and sparse storage retain their addresses.
-        # Only the graph's references to surface/contact buffers need replacing.
-        self.graph = self._capture_physics_graph()
 
     def _follow_cut(self, surface_count, clone_count):
         """Update the labels of the pieces, the matrix and the contact for the model that a cut has published."""
@@ -182,7 +131,7 @@ class Example(SoftBaymax):
         self.solver.refresh_topology(
             self.state_0.particle_q,
             self.sim_dt,
-            element_sources=self.cutter.pending_geometry.source if self.args.streaming_topology else None,
+            element_sources=self.cutter.pending_geometry.source,
         )
         if surface_count > self.contact.capacity:
             self._grow_surface(surface_count)
@@ -213,44 +162,6 @@ class Example(SoftBaymax):
             wp.copy(self.state_0.particle_q, self.state_1.particle_q)
             wp.copy(self.state_0.particle_qd, self.state_1.particle_qd)
 
-    def _gui_solver(self, ui):
-        if not self.contact.piece_stiffness:
-            return
-        fraction = float(self.contact.collision_alpha.numpy()[0])
-        if int(self.contact.collision_counters.numpy()[2]):
-            ui.text_wrapped(
-                "Self-contact stopped at overlapping or unresolved surfaces. Reset body and cuts to restart."
-            )
-        elif fraction < 0.999:
-            ui.text(f"Contact limited the last step to {100.0 * fraction:.1f}% of its requested movement")
-
     def _check_solver(self):
         if self.contact.piece_stiffness and int(self.contact.collision_counters.numpy()[2]):
             raise AssertionError("Baymax contains unresolved self-contact geometry")
-
-    @staticmethod
-    def create_parser():
-        parser = SoftBaymax.create_parser()
-        parser.set_defaults(substeps=4, solver_iterations=30)
-        parser.add_argument(
-            "--streaming_topology",
-            action=argparse.BooleanOptionalAction,
-            default=True,
-            help="Update cut matrix entries in persistent GPU storage; disable to compare with sparse rebuilding.",
-        )
-        parser.add_argument("--material_damping", type=float, default=0.1, help="Viscous material damping [Pa s].")
-        parser.add_argument(
-            "--piece_contact_stiffness",
-            type=float,
-            default=2.0e7,
-            help="Penalty with --self-collision [N/m^3]; zero disables self-contact response and safeguarding.",
-        )
-        parser.add_argument(
-            "--contact_thickness", type=float, default=0.0005, help="Self-contact separation distance [m]."
-        )
-        return parser
-
-
-if __name__ == "__main__":
-    viewer, args = newton.examples.init(Example.create_parser())
-    newton.examples.run(Example(viewer, args), args)

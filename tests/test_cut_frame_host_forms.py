@@ -7,9 +7,7 @@ faster form reproduces: the neighbour lists of the network, the corner order and
 of the potential, its soft nodes, the pieces of the momentum balance, the snapshot of the floor term, the
 read-back of the cutter's diagnostics, and the detection of the surface pairs, which ran twice. The forms before
 are kept in this file, as the references, and the package is compared with them in type, shape and every bit: on
-small random meshes and on the cutting example with a small block for its body on any device and, on CUDA, on
-the Baymax of the cutting example before its first frame and after each of the three strokes of
-``docs/validation.md`` ("Cutting example").
+small random meshes and on the cutting example before and after three strokes.
 
 Two of the forms write two indices into one integer, the neighbour lists (``low * N + high``) and the stable
 order (``key << bits | position``). Both use 64 bits whatever the size of the mesh, and are compared here on
@@ -44,9 +42,8 @@ from newton_solver_fem._src.cutting import tetrahedral_cut
 from newton_solver_fem._src.cutting.tetrahedral_cut import LinearCutSurface
 from newton_solver_fem._src.solvers.neural_soft_optimizer import energy
 from newton_solver_fem._src.solvers.neural_soft_optimizer import solver as solver_module
-from newton_solver_fem._src.solvers.neural_soft_optimizer.inference import network, tensor_core_network
+from newton_solver_fem._src.solvers.neural_soft_optimizer.inference import network
 from newton_solver_fem.examples import _soft_baymax
-from newton_solver_fem.examples import example_soft_baymax_cg as cg
 from newton_solver_fem.examples import example_soft_baymax_neural as neural_example
 
 _SPEC = importlib.util.spec_from_file_location("dat_cut_fixture", Path(__file__).with_name("dat_cut_fixture.py"))
@@ -54,7 +51,6 @@ fixture = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(fixture)
 
 DEVICE = os.environ.get("NEWTON_TEST_DEVICE", "cpu")
-ON_CUDA = wp.get_device(DEVICE).is_cuda
 ACTIVE = int(newton.ParticleFlags.ACTIVE)
 DT = 1.0 / 120.0
 
@@ -209,14 +205,14 @@ def same(first, second):
     return first.dtype == second.dtype and first.shape == second.shape and first.tobytes() == second.tobytes()
 
 
-_SKIPPED = ("Model", "State", "Control", "NetworkWeights", "Device", "Graph", "Context", "Bvh", "Mesh")
+_SKIPPED = ("Model", "State", "Control", "NetworkWeights", "Device", "Context", "Bvh", "Mesh")
 
 
 def reachable_arrays(root, out=None, path="solver", seen=None):
     """Every array and number reachable from ``root`` as path -> NumPy array.
 
     Followed: the attributes of objects of this package and of namespaces, sequences, dicts, the closure of a
-    function and the object of a bound method. The model, states, the network weights, graphs and Warp's
+    function and the object of a bound method. The model, states, the network weights and Warp's
     hierarchy, whose nodes Warp does not expose, are recorded by their type alone.
     """
     out = {} if out is None else out
@@ -304,9 +300,7 @@ def recorded_calls():
 
     neighbours = recording("neighbours", network.mesh_neighbours)
     with ExitStack() as stack:
-        # Each module that imports the function by its name holds a reference of its own.
-        for importer in (network, tensor_core_network):
-            stack.enter_context(patch.object(importer, "mesh_neighbours", neighbours))
+        stack.enter_context(patch.object(network, "mesh_neighbours", neighbours))
         stack.enter_context(patch.object(solver_module, "_pieces", recording("pieces", solver_module._pieces)))
         stack.enter_context(patch.object(energy, "_stable_order", recording("order", energy._stable_order)))
         stack.enter_context(patch.object(energy, "_distinct_nodes", recording("distinct", energy._distinct_nodes)))
@@ -574,36 +568,18 @@ class HostFormChecks(unittest.TestCase):
         bounds = before["sample_stiffness"][:, None] * absolute * row_sum[:, None]
         total = np.bincount(before["nodes"].ravel(), weights=bounds.ravel(), minlength=floor.particle_count)
         self.assertTrue(same(total, before["total_bound"]), "the curvature bounds of the nodes differ")
-        # The gradient alone against energy and gradient: one kernel, so equal up to the order in which the
-        # samples of a node are added on the device, and bit for bit where they are added in turn, on the CPU.
+        # The gradient-only and joint calls must accumulate the same samples bit for bit.
         lowered = q.numpy().copy()
         lowered[:, 2] -= lowered[np.unique(before["nodes"]), 2].min() + 0.01
-        devices = [floor.device] if floor.device.is_cpu else [floor.device, wp.get_device("cpu")]
-        for device in devices:
-            twin = floor
-            if device != floor.device:
-                host = types.SimpleNamespace(
-                    vertex_nodes=wp.array(before["nodes"], dtype=wp.int32, device=device),
-                    weights=wp.array(before["weights"], dtype=wp.vec4, device=device),
-                    reference_area=wp.array(before["reference_area"], dtype=wp.float32, device=device),
-                    count=wp.array([len(before["reference_area"])], dtype=wp.int32, device=device),
-                )
-                twin = EmbeddedPlaneContact(
-                    wp.array(lowered, dtype=wp.vec3, device=device), host, height=0.0, stiffness=stiffness
-                )
-            positions = wp.array(lowered, dtype=wp.vec3, device=device)
-            alone = wp.zeros(floor.particle_count, dtype=wp.vec3, device=device)
-            together = wp.zeros(floor.particle_count, dtype=wp.vec3, device=device)
-            summed = wp.zeros(1, dtype=wp.float64, device=device)
-            twin.add_gradient(positions, alone)
-            twin.add_energy_gradient(positions, summed, together)
-            self.assertGreater(summed.numpy()[0], 0.0)
-            self.assertTrue(np.any(alone.numpy() != 0.0))
-            if device.is_cpu:
-                self.assertTrue(same(alone.numpy(), together.numpy()), "the gradient-only call differs on the CPU")
-            else:
-                scale = np.abs(together.numpy()).max()
-                np.testing.assert_allclose(alone.numpy(), together.numpy(), rtol=1.0e-5, atol=1.0e-6 * scale)
+        positions = wp.array(lowered, dtype=wp.vec3, device=floor.device)
+        alone = wp.zeros(floor.particle_count, dtype=wp.vec3, device=floor.device)
+        together = wp.zeros_like(alone)
+        summed = wp.zeros(1, dtype=wp.float64, device=floor.device)
+        floor.add_gradient(positions, alone)
+        floor.add_energy_gradient(positions, summed, together)
+        self.assertGreater(summed.numpy()[0], 0.0)
+        self.assertTrue(np.any(alone.numpy() != 0.0))
+        self.assertTrue(same(alone.numpy(), together.numpy()), "the gradient-only call differs on the CPU")
 
 
 class TestHostFormsOnRandomInputs(HostFormChecks):
@@ -865,10 +841,7 @@ class TestCutFrameOnSmallMeshes(HostFormChecks):
         # Both step alike: to the bit where the device adds in a fixed order.
         steps = [stepped(solver, body.model, body.state, 3) for solver in (before, built)]
         for old, new in zip(*steps, strict=True):
-            if ON_CUDA:
-                np.testing.assert_allclose(new, old, rtol=0.0, atol=1.0e-5)
-            else:
-                self.assertTrue(same(new, old))
+            self.assertTrue(same(new, old))
 
     def test_a_solver_built_without_a_state_starts_at_the_model_as_before(self):
         body = fixture.CutBody(*fixture.block(), lift=0.05)
@@ -901,10 +874,7 @@ class TestCutFrameOnSmallMeshes(HostFormChecks):
         self.assertTrue(same(built._previous_qd.numpy(), state.particle_qd.numpy()))
         steps = [stepped(solver, model, state, 3) for solver in (before, built)]
         for old, new in zip(*steps, strict=True):
-            if ON_CUDA:
-                np.testing.assert_allclose(new, old, rtol=0.0, atol=1.0e-5)
-            else:
-                self.assertTrue(same(new, old))
+            self.assertTrue(same(new, old))
 
     def test_a_solver_built_at_a_state_counts_the_pairs_that_its_one_detection_dropped(self):
         # Rows of two places on the cut block: they are full at the model and at the state, and a detection
@@ -1033,8 +1003,8 @@ class ExampleScenario:
     # The number, from 0, of the stroke that goes through the last tetrahedron of the body, or None.
     through_last_parent = None
 
-    def example(self, module, *arguments):
-        """A context whose value is the example of ``module`` started with ``arguments``."""
+    def example(self, *arguments):
+        """A context whose value is the neural renderer started with ``arguments``."""
         raise NotImplementedError
 
     def check_stage(self, example, calls, stage):
@@ -1050,8 +1020,8 @@ class ExampleScenario:
         self.assertIs(floor.__func__, EmbeddedPlaneContact.add_gradient)
         self.check_floor(floor.__self__, example.cutter.surface, example.state_0.particle_q, stiffness)
 
-    def run_scenario(self, module, *arguments, finish=None):
-        """Step the example of ``module`` through its strokes with every check on; return the number of cuts.
+    def run_scenario(self, *arguments, finish=None):
+        """Step the neural renderer through its strokes with every check on; return the number of cuts.
 
         ``finish`` is called with the example after the last frame, before the example is let go.
         """
@@ -1059,11 +1029,9 @@ class ExampleScenario:
             seen = stack.enter_context(checked_diagnostics(self))
             adopted = stack.enter_context(checked_adoptions(self))
             calls = stack.enter_context(recorded_calls())
-            example = stack.enter_context(self.example(module, *arguments))
-            neural = module is neural_example
+            example = stack.enter_context(self.example(*arguments))
             stages = 0
-            if neural:
-                self.check_stage(example, calls, 0)
+            self.check_stage(example, calls, 0)
             for frame in range(max(self.strokes) + 2):
                 if frame in self.strokes:
                     self.assertTrue(example.cut(self.strokes[frame]), example.cut_error)
@@ -1071,8 +1039,7 @@ class ExampleScenario:
                         # The count of the changed parents has to reach the last one.
                         self.assertNotEqual(int(example.cutter.changed.numpy()[-1]), 0)
                     stages += 1
-                    if neural:
-                        self.check_stage(example, calls, stages)
+                    self.check_stage(example, calls, stages)
                 example.step()
             self.assertTrue(np.isfinite(example.state_0.particle_q.numpy()).all())
             if finish is not None:
@@ -1083,7 +1050,7 @@ class ExampleScenario:
             self.assertGreater(diagnostics["changed_parents"], 0)
         # Every cut of the neural solver hands the history of a solver that has stepped to the one it builds,
         # the rows of the clones among them.
-        self.assertEqual(len(adopted), len(self.strokes) if neural else 0)
+        self.assertEqual(len(adopted), len(self.strokes))
         for taken, cloned, moved in adopted:
             self.assertGreater(taken, cloned)
             self.assertGreater(cloned, 0)
@@ -1092,7 +1059,7 @@ class ExampleScenario:
 
     def test_every_rebuild_of_the_scenario_gives_the_arrays_of_the_forms_before(self):
         # Without self-contact, where the solver labels the pieces: their form is among those compared.
-        self.assertEqual(self.run_scenario(neural_example, "--no-self-collision"), len(self.strokes))
+        self.assertEqual(self.run_scenario("--no-self-collision"), len(self.strokes))
 
     def test_with_self_contact_the_solver_built_at_the_state_is_the_solver_reset_at_it(self):
         found, pairs, states, resets = [], [], [], []
@@ -1124,7 +1091,7 @@ class ExampleScenario:
         with ExitStack() as stack:
             stack.enter_context(patch.object(neural_example, "SolverNeuralSoftOptimizer", both))
             stack.enter_context(patch.object(SolverNeuralSoftOptimizer, "reset", counted_reset))
-            self.run_scenario(neural_example, "--self-collision", finish=finish)
+            self.run_scenario("--self-collision", finish=finish)
         self.assertEqual(len(found), 1 + len(self.strokes))
         for entries, differing in found:
             self.assertGreater(entries, 300)
@@ -1135,23 +1102,20 @@ class ExampleScenario:
         # After the first cut the two faces of the incision lie within the query radius of each other.
         self.assertGreater(max(pairs), 0)
 
-    def test_the_cuts_of_the_conjugate_gradient_path_report_what_nine_read_backs_did(self):
-        self.assertEqual(self.run_scenario(cg), len(self.strokes))
 
-
-@unittest.skipUnless(ON_CUDA, "the scripted Baymax scenarios take seconds per frame on the CPU")
+@unittest.skipUnless(os.environ.get("NEWTON_TEST_LONG") == "1", "Set NEWTON_TEST_LONG=1 for full Baymax scenarios")
 class TestCutFrameOnBaymax(ExampleScenario, HostFormChecks):
-    """The cutting example with the strokes before the frames 30, 90 and 150 of docs/validation.md."""
+    """The cutting example with strokes before frames 30, 90 and 150."""
 
     strokes = STROKES
 
     @contextmanager
-    def example(self, module, *arguments):
-        args = module.Example.create_parser().parse_args(list(arguments))
+    def example(self, *arguments):
+        args = neural_example.Example.create_parser().parse_args(list(arguments))
         with wp.ScopedDevice(DEVICE):
             viewer = ViewerNull()
             try:
-                yield module.Example(viewer, args)
+                yield neural_example.Example(viewer, args)
             finally:
                 viewer.close()
 
@@ -1159,7 +1123,7 @@ class TestCutFrameOnBaymax(ExampleScenario, HostFormChecks):
 class TestCutFrameOfTheExampleOnABlock(ExampleScenario, HostFormChecks):
     """The cutting example with a jittered block for its body, on any device: three strokes within ten frames.
 
-    The scenario of the Baymax in small, for a machine without CUDA: 576 tetrahedra, which start 2 cm above the
+    A smaller Baymax scenario: 576 tetrahedra, which start 2 cm above the
     floor. The last stroke goes through the last tetrahedron of the block.
     """
 
@@ -1167,17 +1131,17 @@ class TestCutFrameOfTheExampleOnABlock(ExampleScenario, HostFormChecks):
     through_last_parent = 2
 
     @contextmanager
-    def example(self, module, *arguments):
+    def example(self, *arguments):
         points, elements = fixture.block(cells=BLOCK_CELLS, size=BLOCK_SIZE)
         points[:, 2] -= points[:, 2].min()
         options = ["--drop_height", "0.02", "--node_copies", "8", *arguments]
-        args = module.Example.create_parser().parse_args(options)
+        args = neural_example.Example.create_parser().parse_args(options)
         with ExitStack() as stack:
             stack.enter_context(wp.ScopedDevice(DEVICE))
             stack.enter_context(patch.object(_soft_baymax, "load_baymax", lambda: (points.copy(), elements.copy())))
             viewer = ViewerNull()
             try:
-                yield module.Example(viewer, args)
+                yield neural_example.Example(viewer, args)
             finally:
                 viewer.close()
 

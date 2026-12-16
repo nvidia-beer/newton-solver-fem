@@ -16,7 +16,6 @@ import warp as wp
 import newton_solver_fem
 from newton_solver_fem import SolverNeuralSoftOptimizer, load_weights, save_weights
 from newton_solver_fem._src.solvers.neural_soft_optimizer.declaration import NetworkDeclaration
-from newton_solver_fem._src.solvers.neural_soft_optimizer.inference import tensor_core_network
 from newton_solver_fem._src.solvers.neural_soft_optimizer.inference.network import ReferenceNetwork, mesh_neighbours
 from newton_solver_fem._src.solvers.neural_soft_optimizer.training import training
 from newton_solver_fem._src.solvers.neural_soft_optimizer.weights import NetworkWeights
@@ -47,7 +46,7 @@ DEVICE = os.environ.get("NEWTON_TEST_DEVICE", "cpu")
 # The differences of an update are taken in units of the step scale of its axis, exp(new_log_scale), in which a
 # direction is of order one; those of the logarithm of the step scale as they are. The module in float64 and the
 # float64 reference differ by the order of their sums: at most 3.5e-15 over the networks of ``cases`` on meshes of
-# up to 2,431 vertices, on the CPU and on cuda:0. The module in float32 and the float32 kernels each differ from
+# up to 2,431 vertices. The module in float32 and the float32 kernels each differ from
 # the reference by float32 rounding, there at most 1.7e-6 and 1.6e-6 of the update and 5.8e-7 and 6.9e-7 of the
 # logarithm, and from each other by at most 1.9e-6 and 9.5e-7, the spacing of float32 numbers of the size of that
 # logarithm. The bound of each against the reference is that of the kernels in test_neural_soft_network.py, and
@@ -351,7 +350,7 @@ class TestTrainedVariant(unittest.TestCase):
         untrained = trainer.weights()
         for _ in range(steps):
             record = trainer.step()
-        # Five seeds of this run ended between -0.84 and -0.55 on the CPU and between -0.84 and -0.59 on CUDA; the
+        # Five seeds of this run ended between -0.84 and -0.55 on the CPU; the
         # untrained network, whose updates are zero, stays at 0. The bound means the residual at least halves.
         self.assertLess(record["convergence_10"], -0.3)
 
@@ -363,18 +362,18 @@ class TestTrainedVariant(unittest.TestCase):
 
         # A block of the training meshes, stretched and spinning under gravity. One time step of ten iterations
         # leaves the residual of the start iterate with the untrained network, whose updates are zero, and with
-        # the trained one 0.02 to 0.12 of it over those five seeds on both devices and with both kinds of kernels.
+        # the trained one a fraction of that residual.
         points, tets = meshes[0]
         centred = points - points.mean(axis=0)
         positions = centred * (1.15, 0.9, 1.0) + (0.0, 0.0, 0.5)
         velocities = np.cross((0.0, 0.0, 2.0), centred)
 
-        def residual_after_a_step(weights, network):
+        def residual_after_a_step(weights):
             model, state = block_model(points, tets, positions, velocities)
             solver = SolverNeuralSoftOptimizer(
-                model, weights, dt=1.0 / 240.0, iterations=10, self_contact=None, network=network, state=state
+                model, weights, dt=1.0 / 240.0, iterations=10, self_contact=None, network="float32", state=state
             )
-            self.assertEqual(solver.network, network)
+            self.assertEqual(solver.network, "float32")
             after = model.state()
             solver.step(state, after, None, None, 1.0 / 240.0)
             gradient = wp.zeros(len(points), dtype=wp.vec3, device=DEVICE)
@@ -382,12 +381,9 @@ class TestTrainedVariant(unittest.TestCase):
             self.assertTrue(np.isfinite(after.particle_q.numpy()).all())
             return float(np.linalg.norm(gradient.numpy().astype(np.float64)))
 
-        start = residual_after_a_step(untrained, "float32")
+        start = residual_after_a_step(untrained)
         self.assertGreater(start, 0.0)
-        networks = ("float32", "tensor_core") if tensor_core_network.is_available(DEVICE) else ("float32",)
-        for network in networks:
-            with self.subTest(network=network):
-                self.assertLess(residual_after_a_step(trained, network), 0.5 * start)
+        self.assertLess(residual_after_a_step(trained), 0.5 * start)
 
 
 if __name__ == "__main__":

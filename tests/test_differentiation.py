@@ -60,9 +60,7 @@ class TestDisplacementDifferentiation(unittest.TestCase):
                 wp.launch(record_residual, 1, inputs=[norms, factor, kind, stats], device=DEVICE)
                 self.assertAlmostEqual(stats.numpy()[kind + 2], 2.0, delta=1e-6)
 
-    def test_recorded_solves_ask_warp_for_the_graph_by_its_current_keyword(self):
-        # Warp 1.20 renamed use_cuda_graph to use_graph; the old name warns and leaves with Warp 1.24. The
-        # value stays: the conditional graph on CUDA, none on the CPU, where True would capture one as well.
+    def test_forward_and_transpose_solves_are_eager(self):
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
         builder.add_particle(pos=(0.0, 0.0, 1.0), vel=(0.1, -0.2, 0.3), mass=2.0)
         model = builder.finalize(device=DEVICE)
@@ -78,10 +76,8 @@ class TestDisplacementDifferentiation(unittest.TestCase):
             solver.step(initial, final, None, None, 0.002)
         # One functor for the recorded matrix and one for its transpose.
         self.assertEqual(len(requests), 2)
-        expected = wp.get_device(DEVICE).is_cuda and wp.is_conditional_graph_supported()
         for request in requests:
-            self.assertNotIn("use_cuda_graph", request)
-            self.assertIs(request["use_graph"], expected)
+            self.assertIs(request["use_graph"], False)
             self.assertEqual(request["check_every"], 0)
 
 

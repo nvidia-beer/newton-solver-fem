@@ -28,26 +28,14 @@ _SOLVER_NAMES = re.compile(r"\bnewton(?:_solver_[A-Za-z0-9_]+|-solver-[A-Za-z0-9
 class StandalonePackageTests(unittest.TestCase):
     def test_only_the_bundled_fem_examples_are_discovered_from_the_package(self):
         examples = discover()
-        self.assertEqual(
-            set(examples),
-            {
-                "linear_fem",
-                "soft_baymax_cg",
-                "diffsim_bear",
-                "soft_baymax_neural",
-                "tensor_core_mlp",
-                "train_neural_soft_optimizer",
-            },
-        )
+        self.assertEqual(set(examples), {"soft_baymax_neural"})
         for description, _headless, module in examples.values():
             with self.subTest(module=module):
                 self.assertTrue(description.strip())
                 spec = importlib.util.find_spec(f"newton_solver_fem.examples.{module}")
                 self.assertIsNotNone(spec)
                 self.assertTrue(Path(spec.origin).resolve().is_relative_to(_PACKAGE))
-        # Training alone runs in the terminal and names an extra of pyproject.toml beyond "examples": torch.
         modes = {name: (headless, literal(module, "EXTRAS")) for name, (_, headless, module) in examples.items()}
-        self.assertEqual(modes.pop("train_neural_soft_optimizer"), (True, ("train",)))
         self.assertEqual(set(modes.values()), {(False, ())})
         extras = tomllib.loads((_REPOSITORY / "pyproject.toml").read_text())["project"]["optional-dependencies"]
         self.assertIn("train", extras)
@@ -124,10 +112,8 @@ class BlockForeignSolver(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, BlockForeignSolver())
 import newton_solver_fem as package
 import newton_solver_fem._src as runtime
-from pxr import Usd, UsdGeom
-from newton_solver_fem.examples.example_linear_fem import _resolve_path
+from newton_solver_fem.examples.example_soft_baymax_neural import WEIGHTS
 from newton_solver_fem.examples._soft_baymax import load_baymax
-from newton_solver_fem.examples.diffsim._bear_training import ASSET_PATH
 
 for module in pkgutil.walk_packages(runtime.__path__, runtime.__name__ + "."):
     # The trainer and Apple GPU backend each have an optional dependency.
@@ -140,22 +126,16 @@ for module in pkgutil.walk_packages(runtime.__path__, runtime.__name__ + "."):
     importlib.import_module(module.name)
 root = Path(importlib.resources.files(package)).resolve()
 assets = root / "examples" / "assets"
-paths = [Path(_resolve_path("assets/tet_grid.usda")), Path(_resolve_path("assets/hex_grid.usda"))]
-for path, element_type in zip(paths, ("tet", "hex"), strict=True):
-    mesh = package.load_mesh(path)[0]
-    assert mesh.element_type == element_type and len(mesh.vertices) and len(mesh.indices)
+paths = [assets / "tet_baymax.usda", WEIGHTS]
 points, elements = load_baymax()
 assert len(points) and len(elements), "Bundled cutting geometry is unavailable"
-paths.extend((assets / "tet_baymax.usda", ASSET_PATH))
-stage = Usd.Stage.Open(str(ASSET_PATH))
-bear = UsdGeom.Mesh(stage.GetPrimAtPath("/root/bear/bear"))
-assert len(bear.GetPointsAttr().Get()) and len(bear.GetPrim().GetAttribute("tetraIndices").Get())
+assert package.load_weights(WEIGHTS).declaration.stages
 for path in paths:
     assert path.is_file() and path.resolve().is_relative_to(assets), str(path)
 assert not any(foreign_solver(name) for name in sys.modules)
-print(json.dumps({"resources": ["tet", "hex", "cutting", "bear"]}))
+print(json.dumps({"resources": ["cutting", "weights"]}))
 """
-        environment = dict(os.environ, CUDA_VISIBLE_DEVICES="", NEWTON_TEST_DEVICE="cpu", OPENBLAS_NUM_THREADS="1")
+        environment = dict(os.environ, NEWTON_TEST_DEVICE="cpu", OPENBLAS_NUM_THREADS="1")
         environment.pop("PYTHONPATH", None)
         with tempfile.TemporaryDirectory() as directory:
             result = subprocess.run(
@@ -169,7 +149,7 @@ print(json.dumps({"resources": ["tet", "hex", "cutting", "bear"]}))
             )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         report = json.loads(result.stdout.strip().splitlines()[-1])
-        self.assertEqual(report["resources"], ["tet", "hex", "cutting", "bear"])
+        self.assertEqual(report["resources"], ["cutting", "weights"])
 
 
 if __name__ == "__main__":

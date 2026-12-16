@@ -27,7 +27,6 @@ from newton_solver_fem import (
 )
 
 DEVICE = os.environ.get("NEWTON_TEST_DEVICE", "cpu")
-ON_CUDA = wp.get_device(DEVICE).is_cuda
 NODE_COPIES = 4
 YOUNG, POISSON, DENSITY = 25000.0, 0.3, 200.0
 GRAVITY = 9.81

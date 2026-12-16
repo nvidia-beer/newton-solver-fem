@@ -8,9 +8,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
+from fem_cut_fixture import FEMCutFixture
 from test_cut_surface_growth import _growth_example, _mechanical_pointers
-
-from newton_solver_fem.examples import example_soft_baymax_cg as cutting
 
 
 class TestLinearFEMCylinderCut(unittest.TestCase):
@@ -69,7 +68,7 @@ class TestLinearFEMCylinderCut(unittest.TestCase):
             np.testing.assert_array_equal(example.state_0.particle_q.numpy(), q)
 
     def test_one_consumed_click_produces_one_full_depth_request(self):
-        example = cutting.Example.__new__(cutting.Example)
+        example = FEMCutFixture.__new__(FEMCutFixture)
         ray = (np.asarray((0, -1, 0)), np.asarray((0, 1, 0)), 0.01)
         example.screen_cylinder = SimpleNamespace(consume=Mock(side_effect=[ray, None]))
         example.cut_cylinder_ray = Mock(return_value=True)

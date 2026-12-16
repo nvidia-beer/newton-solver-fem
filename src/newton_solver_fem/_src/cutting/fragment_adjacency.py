@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Captured GPU adjacency for convex material fragments of a knife incision.
+"""Adjacency for convex material fragments of a knife incision.
 
 Faces use a common two-dimensional reference projection on each interface.
 Spatial hash buckets generate candidates on the device; exact convex polygon
@@ -11,6 +11,8 @@ fixed capacities, and overflow rejects an edit instead of dropping connections.
 
 import numpy as np
 import warp as wp
+
+from .fragment_device import cpu_device
 
 
 @wp.func
@@ -340,7 +342,7 @@ def _adjacency(
 
 
 class FragmentAdjacency:
-    """Reusable face buffers and graph-compatible positive-area adjacency.
+    """Reusable face buffers and positive-area adjacency.
 
     ``kinds`` uses 0=original, 1=auxiliary, 2=cut. Original faces only connect
     different parents. ``area_scale`` converts projected area to square meters.
@@ -366,7 +368,7 @@ class FragmentAdjacency:
         if candidate_capacity < 1:
             raise ValueError("candidate capacity must be positive")
         self.candidate_capacity = candidate_capacity
-        self.device = wp.get_device(device)
+        self.device = cpu_device(device)
         self.face_capacity, self.edge_capacity, self.vertex_capacity = face_capacity, edge_capacity, vertex_capacity
         self.minimum_area = float(minimum_area)
         self.relative_area = float(relative_area)

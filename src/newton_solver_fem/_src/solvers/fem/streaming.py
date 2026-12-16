@@ -570,8 +570,6 @@ class StreamingTetAssembly:
 
     def update(self, particle_q, dt, sources=None):
         """Publish exact local element deltas after checking candidate adjacency."""
-        if self.device.is_capturing:
-            raise RuntimeError("Topology validation must run between CUDA graph launches")
         sources = self.identity_sources if sources is None else sources
         if sources.dtype != wp.int32 or sources.ndim != 1 or sources.size < self.element_count:
             raise ValueError("Element sources must be a capacity-sized int32 array")

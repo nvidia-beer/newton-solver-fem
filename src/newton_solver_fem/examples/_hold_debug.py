@@ -65,7 +65,7 @@ def _hold_lines(
 
 
 class HoldDebug:
-    """Draw each enabled material anchor to its world target on the GPU.
+    """Draw each enabled material anchor to its world target.
 
     Call ``rebuild`` after a cut or attachment change, only while diagnostics
     are enabled. It downloads two component labels per grip, never positions.

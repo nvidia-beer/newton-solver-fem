@@ -238,8 +238,7 @@ def _vt_separator(v: wp.vec3, a: wp.vec3, b: wp.vec3, c: wp.vec3, eps: float):
     face_n = _unit_cross(b - a, c - a, _CORNER_SINE_SQ)
     if wp.length_sq(face_n) == 0.0:
         return _needle_separator(pv, tri, best_n, best_support, best_gap)
-    # These four axes stay apart from the five of a needle: in one common loop they compile to other FP32 operations
-    # on CUDA, which changes the last bits of the planes of well-shaped triangles (measured).
+    # Keep the four axes of a regular triangle separate from the five needle axes.
     for i in range(4):
         axis = face_n
         if i == 1:

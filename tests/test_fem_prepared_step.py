@@ -290,41 +290,6 @@ class TestPreparedFEMStep(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "assembled"):
             solver.prepare_step(current, None, None, self.dt)
 
-    def test_capture_rhs_actions_solve_and_reconstruction(self):
-        if not wp.get_device(self.device).is_cuda:
-            self.skipTest("CUDA capture requires a CUDA test device")
-        model, current, make_solver = self.fixture()
-        solver = make_solver()
-        solver.refresh_tangent(current.particle_q)
-        prepared = solver.prepare_step(current, None, None, self.dt)
-        external = wp.zeros_like(prepared.base_rhs)
-        result = model.state()
-        work = wp.empty_like(external)
-        # Warm kernels outside capture; actual replay reads updated load values.
-        prepared.apply_operator(external, work)
-        prepared.apply_preconditioner(external, work)
-        prepared.reconstruct(prepared.solve(prepared.rhs(external)), result)
-        with wp.ScopedCapture(device=self.device) as capture:
-            prepared.reconstruct(prepared.solve(prepared.rhs(external)), result)
-        external.fill_(wp.vec3(0.002, -0.001, 0.003))
-        prepared.velocity_increment.zero_()
-        wp.capture_launch(capture.graph)
-        captured = result.particle_qd.numpy()
-        prepared.velocity_increment.zero_()
-        prepared.reconstruct(prepared.solve(prepared.rhs(external)), result)
-        np.testing.assert_array_equal(captured, result.particle_qd.numpy())
-
-        prepared.reconstruct_displacement(prepared.solve_displacement(prepared.displacement_rhs(external)), result)
-        with wp.ScopedCapture(device=self.device) as capture_displacement:
-            prepared.reconstruct_displacement(prepared.solve_displacement(prepared.displacement_rhs(external)), result)
-        external.fill_(wp.vec3(-0.001, 0.002, 0.001))
-        prepared.velocity_increment.zero_()
-        wp.capture_launch(capture_displacement.graph)
-        captured = result.particle_qd.numpy()
-        prepared.velocity_increment.zero_()
-        prepared.reconstruct_displacement(prepared.solve_displacement(prepared.displacement_rhs(external)), result)
-        np.testing.assert_array_equal(captured, result.particle_qd.numpy())
-
 
 if __name__ == "__main__":
     unittest.main()

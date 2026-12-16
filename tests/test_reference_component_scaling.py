@@ -98,37 +98,6 @@ class TestLinearFEMComponentScaling(unittest.TestCase):
             pointers, (scaling.scale.ptr, scaling.total_mass.ptr, scaling.matrix.values.ptr, scaling.inverse.ptr)
         )
 
-    def test_capture_uses_updated_component_masses_and_rhs(self):
-        if not wp.get_device(self.device).is_cuda:
-            self.skipTest("CUDA is unavailable")
-        model, matrix, scaling, inverse, rhs, exact = self.system()
-        scaling.prepare(matrix, inverse, rhs)
-        result = wp.zeros_like(rhs)
-        solve = cg(
-            scaling.operator,
-            scaling.rhs,
-            result,
-            M=scaling.preconditioner,
-            maxiter=30,
-            tol=1e-3,
-            atol=0,
-            check_every=0,
-            use_graph=False,
-            run=False,
-        )
-        solve()
-        with wp.ScopedCapture(device=self.device) as capture:
-            scaling.prepare(matrix, inverse, rhs)
-            result.zero_()
-            solve()
-        original = rhs.numpy().copy()
-        for factor in (0.5, 1.0, 2.0):
-            model.particle_mass.assign(model.particle_mass.numpy() * factor)
-            scaling.refresh()
-            rhs.assign(original * factor)
-            wp.capture_launch(capture.graph)
-            np.testing.assert_allclose(result.numpy(), exact * factor, rtol=0, atol=0.06)
-
     def test_topology_refresh_retains_scaled_connectivity_storage(self):
         for streaming in (False, True):
             with self.subTest(streaming=streaming):

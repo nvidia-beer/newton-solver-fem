@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Captured convex subtraction for a spherical material-removal tool.
+"""Convex subtraction for a spherical material-removal tool.
 
 The cutter uses an inscribed icosahedron, so removal stays inside the displayed
 sphere. Only fragments overlapping the sphere's bounds enter the clipping
@@ -23,6 +23,7 @@ from .fragment_device import (
     _copy_fragment,
     _simplify_fragment,
     _volume_device,
+    cpu_device,
 )
 
 # Volumes are measured in the unit parent simplex (volume 1/6). Regions
@@ -600,7 +601,7 @@ def _publish_regions(
 
 
 class SphereSubtractor:
-    """Fixed-workspace GPU subtraction; overflow rejects the complete edit.
+    """Fixed-workspace subtraction; overflow rejects the complete edit.
 
     Production derives removed volume from the disjoint retained regions.
     ``validate_volume=True`` additionally constructs the interior intersection
@@ -620,7 +621,7 @@ class SphereSubtractor:
     ):
         if min(vertex_capacity, face_capacity, work_capacity) < 4:
             raise ValueError("Spherical clipping capacities must be at least four")
-        self.device = wp.get_device(device)
+        self.device = cpu_device(device)
         self.validate_volume = bool(validate_volume)
         self.center = wp.zeros(1, dtype=wp.vec3d, device=self.device)
         self.end = wp.zeros(1, dtype=wp.vec3d, device=self.device)
@@ -655,10 +656,6 @@ class SphereSubtractor:
             wp.empty((work_capacity * 50, scratch_vertex_capacity), dtype=wp.vec4d, device=self.device)
             for _ in range(3)
         ]
-        # Device memory [bytes] that one entry of the work list reserves: its rows of the arrays above.
-        rows = [self.work, self.ordered_planes, self.removed, self.expected_removed, self.kept, self.discarded]
-        rows += [value for scratch in self.scratch for value in vars(scratch).values() if isinstance(value, wp.array)]
-        self.entry_bytes = sum(array.capacity for array in (*rows, *self.polygons)) // work_capacity
 
     def assign(self, center, radius, end=None):
         """Set the sphere sweep endpoints [m] and positive radius [m]."""
@@ -672,8 +669,7 @@ class SphereSubtractor:
 
         Unit-normal halfspaces use coordinates ``(point - start) / radius``.
         The endpoint/radius envelope is a conservative broadphase bound. Sphere
-        sweeps and flat-ended cylinders share these persistent GPU buffers and
-        their captured clipping graph.
+        sweeps and flat-ended cylinders share these persistent buffers.
         """
         start, end = np.asarray(start, dtype=np.float64), np.asarray(end, dtype=np.float64)
         planes = np.asarray(planes, dtype=np.float64)

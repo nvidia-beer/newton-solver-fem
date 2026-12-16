@@ -39,8 +39,8 @@ def examples_section(root, package, examples, require_videos):
     """The clips come first in the README: one cell per discovered example."""
     text = [
         "## Examples\n",
-        "One demonstration clip per example that opens a viewer. Click a preview to open its MP4. "
-        "Videos show physical simulations rendered offline; "
+        "Click the preview to open the recorded simulation. "
+        "The video was rendered offline; "
         "playback rate is not a performance measurement.\n",
     ]
     if (root / "docs" / "usage.md").is_file():
@@ -66,11 +66,14 @@ def examples_section(root, package, examples, require_videos):
         elif require_videos:
             raise ValueError(f"Missing video or preview for {example}")
         else:
-            cell += f"Video not recorded yet: `uv run --locked python tools/record_examples.py {example}`<br>"
-        cell += f"`./docker/run.sh {example}`"
+            cell += f"Video not recorded yet: `uv run --locked --extra examples python tools/record_examples.py {example}`<br>"
+        cell += f"`./run.sh {example}`"
         cells.append(cell.replace("|", "&#124;"))
-    text.append("| Example | Example |\n| --- | --- |")
-    text.extend(f"| {cells[i]} | {cells[i + 1] if i + 1 < len(cells) else ''} |" for i in range(0, len(cells), 2))
+    if len(cells) == 1:
+        text.append(cells[0])
+    else:
+        text.append("| Example | Example |\n| --- | --- |")
+        text.extend(f"| {cells[i]} | {cells[i + 1] if i + 1 < len(cells) else ''} |" for i in range(0, len(cells), 2))
     text.append("")
     return text
 
@@ -92,40 +95,18 @@ def make_readme(root=ROOT, *, require_videos=False):
         "Run natively on Apple Silicon macOS 14+ or on Linux x86-64/ARM64. "
         "The project uses Python 3.12 and `uv`. On a Mac, install `uv` (for example, `brew install uv`), "
         "then from this directory:\n",
-        "```bash\nuv sync --locked --extra examples\n./run.sh --list\n./run.sh linear_fem --viewer null --num-frames 2 --test\n./run.sh linear_fem\n```\n",
-        "macOS runs physics and training on the CPU; CUDA graphs, native tensor cores and Nsight profiling "
-        "are Linux/NVIDIA features. To run Baymax's network inference on the Apple GPU, use "
-        "`./run.sh soft_baymax_neural --network metal`. See the [example guide](docs/usage.md#macos-apple-silicon) "
-        "for options that are practical on a laptop.\n",
-        "On Linux, Docker is also available:\n",
-        "```bash\n./docker/build.sh\n./docker/run.sh                 # Choose an automatically discovered example.\n./docker/run.sh --list          # List examples without Docker or GPU access.\n./docker/run.sh <example>       # Run one example.\n```\n",
-        "CUDA runs need an NVIDIA driver compatible with the locked CUDA 13 Warp wheel; "
-        "Docker GPU runs also need NVIDIA Container Toolkit. "
-        "Use `--cpu --headless` before the example name for supported CPU scenes. "
-        "Visual Docker runs use the local X11 display and a readable `XAUTHORITY` file. "
-        "Use `./docker/run.sh -- COMMAND ...` for an arbitrary container command. "
-        "Source is mounted from this directory; rebuild after changing dependencies.\n",
+        "```bash\nuv sync --locked --extra examples\n./run.sh soft_baymax_neural\n```\n",
+        "On Apple Silicon, run Baymax with Metal inference and experimental GPU physics:\n",
+        "```bash\n./run.sh soft_baymax_neural --metal-physics\n```\n",
+        "For GPU inference with CPU physics use `./run.sh soft_baymax_neural --network metal`. "
+        "Without either flag, Warp runs on the CPU. See the [Mac guide](docs/usage.md#macos-apple-silicon).\n",
         "## Dependencies\n",
         f"Installed runtime packages: {dependencies}. "
         "No sibling solver package or external source checkout is required. "
-        "The `examples` extra supplies the viewer and USD dependencies; "
+        "The `examples` extra supplies the viewer and USD dependencies, `metal` adds MLX on Apple Silicon, "
+        "and `train` adds PyTorch for CPU training. The launcher chooses the extras automatically. "
         "`uv.lock` fixes their versions.\n",
     ]
-    if (root / "nsys" / "profile_examples.py").is_file():
-        text.extend(
-            [
-                "## Profiling\n",
-                "```bash\n./docker/run.sh --nsys --list\n./docker/run.sh --nsys <example>\n./docker/run.sh --nsys --all\n```\n",
-                "The Docker image includes pinned NVIDIA Nsight Systems CLI 2026.5.1; rebuild older images with `./docker/build.sh`. "
-                "The profiler runs only examples with README videos, using their recorded settings and scripted interactions. "
-                "It captures fresh initialization/training and live simulation after independent warmup, with "
-                "solver/linear-solve/gradient phase markers. The default null viewer retains visualization preparation; "
-                "add `--viewer gl` to include drawing.\n",
-                "Reports, completion metadata and local history are saved under `nsys/results/` and ignored by Git. "
-                "See [profiling instructions](nsys/README.md) for local setup, comparisons and reading bottlenecks. "
-                "Ordinary runs have no profiling instrumentation; captured timings include profiler overhead.\n",
-            ]
-        )
     method = root / "docs" / "method.md"
     if not method.exists():
         raise ValueError("docs/method.md must explain the implemented method and cite its papers")
@@ -137,14 +118,17 @@ def make_readme(root=ROOT, *, require_videos=False):
     text.extend(
         [
             "## Regenerate documentation\n",
-            "```bash\npython3 tools/build_readme.py\npython3 tools/build_readme.py --check\nuv run --locked python tools/record_examples.py --all\npython3 tools/build_readme.py --require-videos\n```\n",
+            "```bash\npython3 tools/build_readme.py\npython3 tools/build_readme.py --check\n"
+            "uv run --locked --extra examples python tools/record_examples.py --all\n"
+            "python3 tools/build_readme.py --require-videos\n```\n",
             "README generation uses only Python's standard library and discovers examples from their launcher. "
             "Recording needs the `examples` extra, `ffmpeg`, and OpenGL. "
             "`docs/videos.json` stores optional capture arguments; it does not define the example list. "
             "`tools/video_scenarios.py`, when present, scripts interactions for recording. "
             "Each clip has a metadata file recording arguments, frame count and capture conditions.\n",
             "## Validate\n",
-            "```bash\nuv run --locked ruff check .\nuv run --locked ruff format --check .\nuv run --locked python -m unittest discover -s tests -v\nNEWTON_TEST_DEVICE=cuda:0 uv run --locked python -m unittest discover -s tests -v\nuv build\n```\n",
+            "```bash\nuv run --locked ruff check .\nuv run --locked ruff format --check .\n"
+            "uv run --locked --all-extras python -m unittest discover -s tests -v\nuv build\n```\n",
         ]
     )
     if (root / "docs" / "validation.md").is_file():
@@ -154,7 +138,7 @@ def make_readme(root=ROOT, *, require_videos=False):
             [
                 "## Create a solver\n",
                 "```bash\nuv run --locked python tools/new_solver.py ../newton-solver-custom --name newton-solver-custom\n```\n",
-                "The generated package has its own code, lockfile, Docker scripts and README tools. "
+                "The generated package has its own code, lockfile and README tools. "
                 "Replace the starter equations and update `docs/method.md` with the actual paper and gradient contract.\n",
             ]
         )

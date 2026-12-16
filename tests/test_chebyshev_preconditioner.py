@@ -47,8 +47,56 @@ def grid_system(side, rng, device):
 class ChebyshevTests(unittest.TestCase):
     def setUp(self):
         self.device = wp.get_device(os.environ.get("NEWTON_TEST_DEVICE", "cpu"))
-        if not self.device.is_cuda or not wp.is_conditional_graph_supported():
-            self.skipTest("Chebyshev preconditioning targets the conditional CUDA CG path")
+
+    def test_even_odd_degrees_match_float64_polynomial(self):
+        rng = np.random.default_rng(819)
+        n = 19
+        raw = rng.normal(size=(3 * n, 3 * n))
+        spd = raw.T @ raw + 10 * np.eye(3 * n)
+        spd = (0.5 * (spd + spd.T)).astype(np.float32)
+        blocks = spd.reshape(n, 3, n, 3).transpose(0, 2, 1, 3).copy()
+        matrix = bsr_zeros(n, n, wp.mat33, device=self.device)
+        bsr_set_from_triplets(
+            matrix,
+            wp.array(np.repeat(np.arange(n), n), dtype=int, device=self.device),
+            wp.array(np.tile(np.arange(n), n), dtype=int, device=self.device),
+            wp.array(blocks.reshape(-1, 3, 3), dtype=wp.mat33, device=self.device),
+        )
+        diagonal = np.linalg.inv(blocks[np.arange(n), np.arange(n)]).astype(np.float32)
+        inverse = wp.array(diagonal, dtype=wp.mat33, device=self.device)
+        rhs = rng.normal(size=(n, 3)).astype(np.float32)
+        r = wp.array(rhs, dtype=wp.vec3, device=self.device)
+        actual = wp.empty_like(r)
+        for degree in (2, 3, 4, 5, 8):
+            with self.subTest(degree=degree):
+                polynomial = ChebyshevJacobi(
+                    aslinearoperator(matrix), inverse, degree=degree, ratio=256, device=self.device
+                )
+                polynomial.refresh(matrix)
+                c = polynomial.coefficients.numpy().astype(np.float64)
+                direction = c[0] * np.einsum("nij,nj->ni", diagonal.astype(np.float64), rhs)
+                expected = direction.copy()
+                for k in range(1, degree):
+                    residual = rhs - (spd @ expected.ravel()).reshape(n, 3)
+                    direction = c[2 * k] * direction + c[2 * k + 1] * np.einsum("nij,nj->ni", diagonal, residual)
+                    expected += direction
+                polynomial.matvec(r, actual, actual, 1.0, 0.0)
+                np.testing.assert_allclose(actual.numpy(), expected, rtol=2e-5, atol=2e-6)
+                self.assertGreater(float(np.sum(rhs.astype(np.float64) * actual.numpy())), 0.0)
+                r.zero_()
+                polynomial.matvec(r, actual, actual, 1.0, 0.0)
+                np.testing.assert_array_equal(actual.numpy(), 0)
+                r.assign(rhs)
+
+    def test_affine_and_alias_rejections(self):
+        n, matrix, inverse = grid_system(3, np.random.default_rng(819), self.device)
+        polynomial = ChebyshevJacobi(aslinearoperator(matrix), inverse, degree=4, ratio=256, device=self.device)
+        polynomial.refresh(matrix)
+        r = wp.ones(n, dtype=wp.vec3, device=self.device)
+        out = wp.empty_like(r)
+        for alpha, beta, z in ((0.5, 0, out), (1, 0.5, out), (1, 0, r)):
+            with self.subTest(alpha=alpha, beta=beta), self.assertRaisesRegex(ValueError, "preconditioner form"):
+                polynomial.matvec(r, out, z, alpha, beta)
 
     def test_apply_is_symmetric_positive_definite_and_polynomial_in_operator(self):
         rng = np.random.default_rng(55)
@@ -106,7 +154,7 @@ class ChebyshevTests(unittest.TestCase):
                 maxiter=600,
                 M=preconditioner,
                 check_every=0 if degree else 50,
-                use_graph=bool(degree),
+                use_graph=False,
                 run=False,
             )
             result = functor(b=b, x=x, M=preconditioner)

@@ -16,7 +16,7 @@ spectral radius: the former bounds the induced block infinity/Euclidean norm,
 and the latter is the scalar infinity norm. Their global minimum is still
 an upper bound and avoids an unnecessary square-root-of-three penalty for
 near-isotropic blocks. Both bounds are recomputed from the current free-free
-values together (one kernel; in-place, graph-stable storage). No approximate
+values together in one kernel, reusing the same storage. No approximate
 eigenvalue estimate is used as an upper bound. Eigenvalues below the interval are
 damped less but remain positive, which CG tolerates. Each application costs
 ``degree−1`` operator actions plus ``degree`` fused vector kernels, replacing
@@ -116,7 +116,7 @@ def _next_step(
 
 
 class ChebyshevJacobi:
-    """SPD Chebyshev/block-Jacobi preconditioner with graph-stable storage."""
+    """SPD Chebyshev/block-Jacobi preconditioner with reusable scratch arrays."""
 
     def __init__(self, operator, inverse_diagonal, *, degree, ratio, device):
         if degree < 2:
@@ -149,7 +149,7 @@ class ChebyshevJacobi:
         ``bound_diagonal`` optionally supplies a matrix-indexed inverse
         diagonal when the application-side diagonal uses different indexing
         (the compact free-node formulation); the retained blocks are equal, so
-        the bound is identical. In-place and graph-safe.
+        the bound is identical.
         """
         diagonal = self.inverse_diagonal if bound_diagonal is None else bound_diagonal
         if diagonal.shape[0] != matrix.nrow:

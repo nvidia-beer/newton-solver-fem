@@ -33,7 +33,6 @@ class TestExampleLauncher(unittest.TestCase):
         shutil.copyfile(self.root / "src/newton_solver_fem/examples/__main__.py", self.launcher)
         (self.checkout / "pyproject.toml").write_text('[project]\nname = "launcher-fixture"\n')
         shutil.copyfile(self.root / "run.sh", self.checkout / "run.sh")
-        shutil.copytree(self.root / "docker", self.checkout / "docker")
         # beta runs in the terminal and names two extras; alpha and gamma open a viewer and name none.
         for name, headless in (("alpha", False), ("beta", True), ("gamma", False)):
             (self.examples / f"example_{name}.py").write_text(
@@ -44,15 +43,12 @@ class TestExampleLauncher(unittest.TestCase):
             )
         self.environment = os.environ.copy()
         self.environment["PYTHONPATH"] = str(self.checkout / "src")
-        self.environment.pop("DISPLAY", None)
-        self.environment.pop("SOLVER_IMAGE", None)
         self.commands = self.directory / "commands"
         self.commands.mkdir()
         self.environment["PATH"] = str(self.commands) + os.pathsep + self.environment["PATH"]
-        for command in ("uv", "docker"):
-            path = self.commands / command
-            path.write_text("#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n")
-            path.chmod(0o755)
+        path = self.commands / "uv"
+        path.write_text("#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n")
+        path.chmod(0o755)
 
     def invoke(self, *arguments, check=True):
         return subprocess.run(
@@ -70,14 +66,7 @@ class TestExampleLauncher(unittest.TestCase):
         )
         self.assertEqual(
             [line.split(")", 1)[1].split()[0] for line in result.stdout.splitlines()],
-            [
-                "diffsim_bear",
-                "linear_fem",
-                "soft_baymax_cg",
-                "soft_baymax_neural",
-                "tensor_core_mlp",
-                "train_neural_soft_optimizer",
-            ],
+            ["soft_baymax_neural"],
         )
 
     def test_removed_examples_are_rejected_before_loading_simulation(self):
@@ -92,14 +81,8 @@ class TestExampleLauncher(unittest.TestCase):
 
     def test_bundled_examples_take_the_answers_of_the_menu_and_are_asked_nothing_when_named(self):
         functions = runpy.run_path(str(self.root / "src/newton_solver_fem/examples/__main__.py"))
-        # What the answers "y, n" and "n, n" to self-collision and cutting tools give: self-collision is the
-        # default of soft_baymax_neural alone.
-        answers = {
-            "soft_baymax_cg": (["--self-collision", "--cutter_mode", "none"], ["--cutter_mode", "none"]),
-            "soft_baymax_neural": (["--cutter_mode", "none"], ["--no-self-collision", "--cutter_mode", "none"]),
-        }
         for name, (_, _, module) in functions["discover"]().items():
-            yes_no, no_no = answers.get(name, ([], []))
+            yes_no, no_no = ["--cutter_mode", "none"], ["--no-self-collision", "--cutter_mode", "none"]
             for arguments, typed, expected in (
                 ([], name + "\n\n\n", []),
                 ([], name + "\ny\nn\n", yes_no),
@@ -238,25 +221,9 @@ class TestExampleLauncher(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertIn(message, result.stderr)
 
-    def test_docker_selector_preserves_terminal_mode_and_arguments(self):
+    def test_selector_preserves_terminal_mode_and_extras(self):
         self.assertEqual(self.invoke("--select", "beta").stdout, "beta\nheadless\ntrain more\n")
         self.assertEqual(self.invoke("--select", "alpha").stdout, "alpha\nviewer\n\n")
-        result = subprocess.run(
-            ["bash", str(self.checkout / "docker/run.sh"), "--cpu", "beta", "--num-frames", "2"],
-            cwd=self.directory,
-            env=self.environment,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        argv = json.loads(result.stdout)
-        self.assertNotIn("--hostname", argv)
-        self.assertNotIn("--viewer", argv)
-        image = argv.index("launcher-fixture:local")
-        self.assertEqual(
-            argv[image + 1 :],
-            ["python", "-m", "launcher_fixture.examples", "beta", "--device", "cpu", "--num-frames", "2"],
-        )
 
     def test_root_wrapper_keeps_arguments_and_locates_spaced_checkout(self):
         result = subprocess.run(

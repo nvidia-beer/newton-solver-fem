@@ -8,7 +8,7 @@ import math
 import warp as wp
 
 from . import parallel
-from .detection import SurfaceContactDetector, edge_edge_separation, pair_threads, vertex_triangle_separation
+from .detection import SurfaceContactDetector, edge_edge_separation, vertex_triangle_separation
 
 # The pushes of the pairs on a vertex are added as 64-bit integers and turned into a force once, so that the sum
 # does not depend on the order in which the threads of a launch reach the vertex. One unit is the largest load
@@ -214,8 +214,7 @@ class SelfContactPenalty:
         detector: The detector whose pairs are evaluated.
         device: Warp device of the detector, on which every array passed in must live.
         radius: Contact radius r [m].
-        stiffness: Stiffness k [N/m] in a device array of shape (1,), read at every evaluation so
-            that a recorded CUDA graph follows ``set_stiffness``.
+        stiffness: Stiffness k [N/m] in a device array of shape (1,), read at each evaluation.
     """
 
     def __init__(self, detector: SurfaceContactDetector, *, radius: float, stiffness: float):
@@ -226,10 +225,7 @@ class SelfContactPenalty:
         self.radius = float(radius)
         self.stiffness = wp.zeros(1, dtype=float, device=self.device)
         self.set_stiffness(stiffness)
-        # Launch dimension of the kernels over the pairs: for the entries of the pair list or for the rows,
-        # whichever are more, because the rows are read whenever the list had no room for the pairs of a detection.
-        rows = detector.vt_count.shape[0] + detector.ee_count.shape[0]
-        self._threads = pair_threads(max(detector.pair_capacity, rows), self.device)
+        self._threads = 1
         # Integer sums of the pushes on every vertex, empty between two evaluations, and the number of units in
         # the largest load of a pair. A vertex takes at most two pushes from a pair, each of at most 2^bits
         # units up to FP32 rounding, and the rows hold fewer than 2^bit_length pairs: a sum stays below 2^63.
@@ -244,7 +240,7 @@ class SelfContactPenalty:
             )
 
     def set_stiffness(self, stiffness: float) -> None:
-        """Set the stiffness k [N/m]; call it between graph launches, not while a graph is recorded."""
+        """Set the stiffness k [N/m] between evaluations."""
         if not math.isfinite(stiffness) or stiffness < 0.0:
             raise ValueError("The contact stiffness must be finite and nonnegative.")
         self.stiffness.fill_(stiffness)

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The neural soft optimizer steps as documented, keeps the tested solids valid and replays from a graph.
+"""The neural soft optimizer steps as documented and keeps the tested solids valid.
 
 Validity is tested for the scenes, weights and step counts used here, not for every network: the truncation
 guarantees it in exact arithmetic, while tracked pairs stay well above the rounding of their coordinates, while
@@ -30,7 +30,6 @@ from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.self_contact i
 from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.surface import ContactSurface
 from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.truncation import DivideAndTruncate
 from newton_solver_fem._src.solvers.neural_soft_optimizer.energy import IncrementalPotential, area_lumped_stiffness
-from newton_solver_fem._src.solvers.neural_soft_optimizer.inference.network import ReferenceNetwork
 from newton_solver_fem._src.solvers.neural_soft_optimizer.solver import SelfContact, SolverNeuralSoftOptimizer
 from newton_solver_fem._src.solvers.neural_soft_optimizer.weights import (
     INITIAL_LOG_SCALE,
@@ -39,7 +38,6 @@ from newton_solver_fem._src.solvers.neural_soft_optimizer.weights import (
 )
 
 DEVICE = os.environ.get("NEWTON_TEST_DEVICE", "cpu")
-ON_CUDA = wp.get_device(DEVICE).is_cuda
 BUNDLED_WEIGHTS = Path(newton_solver_fem.__file__).parent / "examples/assets/neural_soft_optimizer.npz"
 DT = 1.0 / 240.0
 GRAVITY = 9.81
@@ -159,19 +157,8 @@ def random_weights(seed, width=96, depth=1, *, direction_gain=1.0, scale_increme
     return NetworkWeights(NetworkDeclaration.bundled(width, depth), arrays)
 
 
-def network_name(device, width, depth):
-    """Name of the class that evaluates weights of this size on ``device``, as the solver documents its choice."""
-    device = wp.get_device(device)
-    if device.is_cuda and width % 32 == 0 and width <= 256:
-        from newton_solver_fem._src.solvers.neural_soft_optimizer.inference import tensor_core_network
-
-        if tensor_core_network.is_available(device):
-            return "TensorCoreNetwork"
-    return "ReferenceNetwork"
-
-
 # A program for a new interpreter: it imports the package, steps the solver with weights of two sizes on every
-# device named on its command line and prints, per solver, the class of the network and which of torch and triton
+# device named on its command line and prints, per solver, the class of the network and which of torch and mlx
 # have been imported by then. Two tetrahedra of 0.1 m share a face; the particles weigh 10 g.
 STEPS_IN_A_NEW_INTERPRETER = """
 import sys
@@ -201,7 +188,7 @@ for device in sys.argv[1:]:
         solver.step(state, state, None, None, 1.0 / 240.0)
         moved = state.particle_q.numpy() - model.particle_q.numpy()
         assert np.isfinite(moved).all() and np.abs(moved).max() > 0.0
-        imported = sorted({name.partition(".")[0] for name in sys.modules} & {"torch", "triton"})
+        imported = sorted({name.partition(".")[0] for name in sys.modules} & {"torch", "mlx"})
         print("stepped", device, width, depth, type(solver._network).__name__, "imported", imported)
 """
 
@@ -540,26 +527,6 @@ def crossings(x, edges, faces, mask):
     return int(np.count_nonzero(through & inside & mask))
 
 
-# Two runs that must agree are compared bit for bit, with two exceptions on CUDA. Each is a tolerance for the
-# positions [m], for the velocities [m/s] and for the residual relative to its value.
-#
-# Warp compiles CUDA kernels with fused multiply-adds, which round the gravity drop of the predictor once less
-# than NumPy does. A predicted coordinate can then end one FP32 grid step away, 1.5e-8 m at the 0.18 m of the box
-# used here and 3.6e-6 m/s in its velocity, and the following steps carry the difference on. Over eight steps and
-# five sets of weights the solver and the composition stayed within 3e-8 m, 1.9e-6 m/s and 4e-8 of the residual.
-# The tolerances allow one grid step for each of the five compared steps, two grid steps over h, and 1e-6.
-FUSED_TOLERANCES = (7.5e-8, 7.2e-6, 1.0e-6)
-# The self-contact penalty scatters its pushes with atomic FP32 additions. Their order, and with it the last bit
-# of a gradient entry that takes several pushes, may change from run to run on CUDA. In the soft landing a change
-# of every gradient component by one ulp in every iteration, which is more than a reordering does, grew within
-# 18 steps to 2.8e-7 m and 9.8e-6 m/s, the largest of five perturbations; the tolerances are about four times
-# that. Positions that far apart change a push by at most 2 k times the distance, 2e-3 N, and the elastic and
-# inertial gradient by a quarter of that, below 2 % of the residuals of 0.3 N and more. Random weights at full
-# gain squeeze the pairs towards zero distance and then amplify one ulp to 1e-4 m within a few steps of contact,
-# which leaves nothing to compare.
-SCATTER_TOLERANCES = (1.0e-6, 4.0e-5, 2.0e-2)
-
-
 def assert_same_detection(ours, theirs, message):
     """Compare two detectors bit for bit: the positions of the last detection and the valid entries of every row."""
     np.testing.assert_array_equal(ours.reference.numpy(), theirs.reference.numpy(), f"reference, {message}")
@@ -572,13 +539,9 @@ def assert_same_detection(ours, theirs, message):
         )
 
 
-def assert_states_agree(case, actual, expected, tolerances, message):
-    """Compare (positions, velocities) of two runs: bit for bit, or within ``tolerances`` if they are given."""
-    for name, ours, theirs, index in zip(("positions", "velocities"), actual, expected, (0, 1), strict=True):
-        if tolerances is None:
-            np.testing.assert_array_equal(ours, theirs, err_msg=f"{name}, {message}")
-        else:
-            np.testing.assert_allclose(ours, theirs, rtol=0.0, atol=tolerances[index], err_msg=f"{name}, {message}")
+def assert_states_agree(actual, expected, message):
+    for name, ours, theirs in zip(("positions", "velocities"), actual, expected, strict=True):
+        np.testing.assert_array_equal(ours, theirs, err_msg=f"{name}, {message}")
 
 
 class TestPredictor(unittest.TestCase):
@@ -870,14 +833,10 @@ class TestPredictor(unittest.TestCase):
 
 
 class TestDocumentedStep(unittest.TestCase):
-    def follow(self, model, weights, steps, *, sensitive=False, **options):
+    def follow(self, model, weights, steps, **options):
         """Step the solver and the composition side by side, compare every state and return the composition.
 
-        The comparison is bit for bit. On CUDA it uses the fused tolerances once a predictor took a gravity
-        drop, and the scatter tolerances once the contact penalty pushed, or it ends there if ``sensitive``
-        marks a run that amplifies a changed bit beyond them. While it is bit for bit, the detectors are
-        compared as well: where the last detection took place and the pairs it found. The solver is returned
-        as ``composition.solver``.
+        Compare the states, residuals and contact rows exactly. Return the solver as ``composition.solver``.
         """
         solver = SolverNeuralSoftOptimizer(model, weights, dt=DT, **options)
         composition = Composition(model, weights, **options)
@@ -891,23 +850,11 @@ class TestDocumentedStep(unittest.TestCase):
                 np.testing.assert_array_equal(values, before)
             state, other = other, state
             q, qd = composition.step(q, qd)
-            tolerances = None
-            if ON_CUDA and composition.pushed > 0:
-                if sensitive:
-                    break
-                tolerances = SCATTER_TOLERANCES
-            elif ON_CUDA and composition.dropped > 0:
-                tolerances = FUSED_TOLERANCES
-            assert_states_agree(self, host(state), (q, qd), tolerances, f"step {step}")
-            if tolerances is None and composition.detector is not None:
+            assert_states_agree(host(state), (q, qd), f"step {step}")
+            if composition.detector is not None:
                 assert_same_detection(solver.contact.detector, composition.detector, f"step {step}")
             residual, expected = solver.residual(), composition.residual(q)
-            if tolerances is None:
-                self.assertEqual(residual, expected)
-            else:
-                self.assertAlmostEqual(residual, expected, delta=tolerances[2] * expected)
-                # The next step starts from the solver's state, as its incoming state shows.
-                q, qd = host(state)
+            self.assertEqual(residual, expected)
         return composition
 
     def box_on_the_floor(self, gravity, fixed=()):
@@ -943,8 +890,7 @@ class TestDocumentedStep(unittest.TestCase):
 
     def test_both_networks_apply_the_floor_of_the_scale(self):
         model, floor, _ = self.box_on_the_floor(0.0)
-        # Width 16 and depth 2 run the float32 kernels on every device, width 96 and depth 1 the tensor-core
-        # kernels on CUDA. Neither the solver nor the composition has a floor of its own.
+        # Neither the solver nor the composition has a floor of its own.
         for size in ((16, 2), (96, 1)):
             with self.subTest(size=size):
                 composition = self.follow(
@@ -988,7 +934,7 @@ class TestDocumentedStep(unittest.TestCase):
         vertices, tets, velocities = closing_ring(0.15)
         # Free, the truncation works relative to the common translation, and the end faces meet in the third
         # step. With the middle cross-section of the ring held there is no such translation, and the five steps
-        # end before the penalty pushes, so that CUDA compares all of them bit for bit.
+        # end before the penalty pushes.
         for name, fixed in (("free", ()), ("held", tuple(range(36, 42)))):
             with self.subTest(name):
                 model = build_model(vertices, tets, velocities=velocities, fixed=fixed, gravity=(0.0, 0.0, 0.0))
@@ -996,7 +942,6 @@ class TestDocumentedStep(unittest.TestCase):
                     model,
                     random_weights(3, scale_increment=0.5),
                     5,
-                    sensitive=True,
                     iterations=4,
                     self_contact=SelfContact(),
                     prevent_inversion=True,
@@ -1161,19 +1106,8 @@ class TestValidity(unittest.TestCase):
             self.assertEqual(seen.crossings, 0, f"seed {seed}")
             for name in counts:
                 counts[name] += getattr(seen, name)
-        # Of the 15,600 predictors of a vertex in a run, seed 13 took 1,026 faded and 2,922 whole drops on the
-        # CPU and 932 and 2,892 on CUDA, seed 17 1,970 and 1,870 on the CPU and 2,544 and 3,309 on CUDA. The
-        # surface touched itself after 190 of the 200 steps with seed 13 and after 173 and 175 with seed 17,
-        # and was detected anew 78 and 71 times with seed 13 and 70 and 73 times with seed 17.
-        #
-        # These counts belong to a trajectory and change with its rounding. With the direction gain changed by
-        # up to 2 %, or the size of gravity or the damping by up to 20 parts in a million, 163 runs on CUDA
-        # and 122 on the CPU stayed valid, and one run took 130 to 3,439 faded and 1,675 to 7,445 whole drops,
-        # touched itself after 72 to 190 steps and was detected anew 56 to 112 times; with seed 17, 22 of 105
-        # such runs took fewer than 500 faded drops, and one touched itself after fewer than 100 steps. The
-        # bounds are therefore asked of the two runs together. Under the same change the two together took at
-        # least 335 faded and 4,492 whole drops, touched themselves after at least 262 steps and were detected
-        # anew at least 129 times, in 74 pairs of runs on CUDA and 33 on the CPU, these two runs among them.
+        # Drop and detection counts vary with trajectory rounding. Require both runs together
+        # to exercise faded and full drops, sustained contact and repeated detections.
         self.assertGreater(counts["faded"], 100)
         self.assertGreater(counts["whole"], 500)
         self.assertGreater(counts["touching"], 100)
@@ -1475,7 +1409,7 @@ class TestMomentumBalance(unittest.TestCase):
 class TestReset(unittest.TestCase):
     def test_reset_makes_a_used_solver_step_like_a_new_one(self):
         # The opening of 14 degrees leaves 7 to 10 mm between the end faces: pairs are tracked from the start,
-        # and the three compared steps stay outside the contact radius, where CUDA scatters nothing.
+        # and the three compared steps stay outside the contact radius.
         vertices, tets, velocities = closing_ring(0.03, opening=14.0)
         model = build_model(vertices, tets, velocities=velocities)
         weights = random_weights(5, scale_increment=0.1)
@@ -1506,7 +1440,7 @@ class TestReset(unittest.TestCase):
         for step in range(3):
             for solver in (fresh, used, stale):
                 solver.step(states[solver], states[solver], None, None, DT)
-            assert_states_agree(self, host(states[used]), host(states[fresh]), None, f"step {step}")
+            assert_states_agree(host(states[used]), host(states[fresh]), f"step {step}")
             self.assertEqual(used.residual(), fresh.residual())
             self.assertEqual(penalty_push(fresh, states[fresh]), 0.0)
             # Without reset the old history, step scale, previous velocities and pairs still act.
@@ -1563,9 +1497,8 @@ class TestReset(unittest.TestCase):
 
         solver.step(state, state, None, None, DT)
         expected = composition.step(q, qd)
-        # No drop and no push: the step is one that CUDA repeats bit for bit.
         self.assertEqual((composition.dropped, composition.pushed), (0, 0))
-        assert_states_agree(self, host(state), expected, None, "first step after reset")
+        assert_states_agree(host(state), expected, "first step after reset")
         assert_same_detection(solver.contact.detector, composition.detector, "first step after reset")
 
     def test_contact_overflow_counts_the_pairs_that_full_rows_dropped_and_clears(self):
@@ -1651,7 +1584,7 @@ class TestReset(unittest.TestCase):
             # Bit for bit, also once the penalty pushes: the planes are minima over the pairs and the pushes are
             # summed in integers, from the list as from the rows, and the rows do not depend on the hierarchy.
             for name in ("short", "lbvh"):
-                assert_states_agree(self, host(states[name]), host(states["default"]), None, f"{name}, step {step}")
+                assert_states_agree(host(states[name]), host(states["default"]), f"{name}, step {step}")
                 assert_same_detection(
                     solvers[name].contact.detector, solvers["default"].contact.detector, f"{name}, step {step}"
                 )
@@ -1663,184 +1596,6 @@ class TestReset(unittest.TestCase):
         self.assertEqual(solvers["lbvh"].pair_list_overflow(), 0)
         for solver in solvers.values():
             self.assertEqual(solver.contact_overflow(), (0, 0))
-
-
-class TestRecordedSteps(unittest.TestCase):
-    def setUp(self):
-        if not ON_CUDA:
-            self.skipTest("Steps are recorded in a CUDA graph.")
-
-    def replay(self, model, weights, replays, *, terms=(), **options):
-        """Record two steps of one solver, replay them and compare each replay with eager steps of a second solver.
-
-        Returns the recorded solver, for every replay whether it detected and the pairs its rows dropped, and
-        whether the contact penalty was reached. Replays are compared bit for bit until then and within the
-        scatter tolerances afterwards; both solvers run the same kernels, so a fused predictor makes no
-        difference here.
-        """
-        options = dict(options, dt=DT, gradient_terms=terms)
-        recorded, eager = (SolverNeuralSoftOptimizer(model, weights, **options) for _ in range(2))
-        states = [(model.state(), model.state()) for _ in range(2)]
-
-        def two_steps(solver, pair):
-            solver.step(pair[0], pair[1], None, None, DT)
-            solver.step(pair[1], pair[0], None, None, DT)
-
-        with wp.ScopedCapture(device=DEVICE) as capture:
-            two_steps(recorded, states[0])
-        # Recording runs nothing.
-        np.testing.assert_array_equal(states[0][0].particle_q.numpy(), model.particle_q.numpy())
-
-        run = types.SimpleNamespace(solver=recorded, detected=[], dropped=[], touched=False, state=None)
-        for replay in range(replays):
-            if recorded.contact is not None:
-                detected_at = recorded.contact.detector.reference.numpy().copy()
-            wp.capture_launch(capture.graph)
-            two_steps(eager, states[1])
-            ours, theirs = states[0][0], states[1][0]
-            if recorded.contact is not None:
-                run.detected.append(not np.array_equal(recorded.contact.detector.reference.numpy(), detected_at))
-                run.touched = run.touched or penalty_push(eager, theirs) > 0.0
-            tolerances = SCATTER_TOLERANCES if run.touched else None
-            assert_states_agree(self, host(ours), host(theirs), tolerances, f"replay {replay}")
-            if recorded.contact is not None and not run.touched:
-                assert_same_detection(recorded.contact.detector, eager.contact.detector, f"replay {replay}")
-            run.dropped.append(recorded.contact_overflow())
-            self.assertEqual(run.dropped[-1], eager.contact_overflow())
-            residual, expected = recorded.residual(), residual_of(recorded, ours, terms)
-            if run.touched:
-                # One state and one set of pairs: only the order of the scattered pushes can differ.
-                self.assertAlmostEqual(residual, expected, delta=1.0e-5 * expected)
-            else:
-                self.assertEqual(residual, expected)
-            self.assertGreater(residual, 0.0)
-        run.state = host(states[0][0])
-        self.assertGreater(np.abs(run.state[0] - model.particle_q.numpy()).max(), 1.0e-3)
-        return run
-
-    def box_on_the_floor(self):
-        vertices, tets = box_mesh((3, 3, 3), 0.025, origin=(0.1, 0.05, 0.0005))
-        rng = np.random.default_rng(7)
-        model = build_model(vertices, tets, velocities=rng.normal(scale=0.3, size=vertices.shape))
-        floor = area_lumped_stiffness(vertices, boundary_faces(tets)[0], 2.0e7)
-        return model, floor, NodalForces(rng.normal(scale=0.05, size=vertices.shape))
-
-    def test_replays_without_truncation_equal_eager_steps_bit_for_bit(self):
-        model, floor, forces = self.box_on_the_floor()
-        self.replay(
-            model,
-            random_weights(1, scale_increment=0.1),
-            4,
-            terms=(forces,),
-            iterations=3,
-            mass_damping=2.0,
-            floor_stiffness=floor,
-            self_contact=None,
-            prevent_inversion=False,
-        )
-
-    def test_replays_of_the_float32_network_equal_eager_steps_bit_for_bit(self):
-        model, floor, forces = self.box_on_the_floor()
-        # Weights of width 16 and depth 2 run the float32 kernels on CUDA as well.
-        run = self.replay(
-            model,
-            random_weights(1, 16, 2, scale_increment=0.1),
-            4,
-            terms=(forces,),
-            iterations=3,
-            mass_damping=2.0,
-            floor_stiffness=floor,
-            self_contact=None,
-            prevent_inversion=False,
-        )
-        self.assertIsInstance(run.solver._network, ReferenceNetwork)
-
-    def test_replays_that_balance_the_momentum_equal_eager_steps_bit_for_bit(self):
-        model, floor, _ = self.box_on_the_floor()
-        self.replay(
-            model,
-            random_weights(1, scale_increment=0.1),
-            4,
-            iterations=3,
-            mass_damping=2.0,
-            floor_stiffness=floor,
-            self_contact=None,
-            prevent_inversion=True,
-            balance_momentum=True,
-        )
-
-    def test_replays_that_balance_the_momentum_in_self_contact_follow_eager_steps(self):
-        model, weights, options = soft_landing()
-        run = self.replay(model, weights, 8, balance_momentum=True, **options)
-        self.assertTrue(any(run.detected))
-        self.assertTrue(run.touched)
-        self.assertEqual(set(run.dropped), {(0, 0)})
-
-    def test_replays_that_guard_tetrahedra_equal_eager_steps_bit_for_bit(self):
-        model, floor, _ = self.box_on_the_floor()
-        self.replay(
-            model,
-            random_weights(2, scale_increment=0.3),
-            4,
-            iterations=3,
-            mass_damping=2.0,
-            floor_stiffness=floor,
-            self_contact=None,
-            prevent_inversion=True,
-        )
-
-    def test_replays_with_self_contact_detect_only_when_the_truncation_asks(self):
-        model, weights, options = soft_landing()
-        run = self.replay(model, weights, 8, **options)
-        # The detection is a conditional node: it runs in the replay that uses up the travel and in no other.
-        self.assertTrue(any(run.detected))
-        self.assertFalse(all(run.detected))
-        # Before the first detection, and so before any pair is tracked, the replays were compared bit for bit.
-        self.assertFalse(run.detected[0])
-        self.assertTrue(run.touched)
-        self.assertEqual(set(run.dropped), {(0, 0)})
-
-    def test_replays_with_self_contact_and_no_penalty_equal_eager_steps_bit_for_bit(self):
-        # With the stiffness 0 the penalty scatters zeros, so nothing depends on the order of its additions,
-        # while the detections, the continued predictors and their conditional nodes run as with a penalty.
-        vertices, tets, velocities = closing_ring(0.15)
-        model = build_model(vertices, tets, velocities=velocities, gravity=(0.0, 0.0, 0.0))
-        weights = random_weights(3, scale_increment=0.5)
-        options = {"iterations": 4, "self_contact": SelfContact(stiffness=0.0), "prevent_inversion": True}
-        run = self.replay(model, weights, 4, **options)
-        self.assertFalse(run.touched)
-        self.assertTrue(any(run.detected))
-        self.assertEqual(set(run.dropped), {(0, 0)})
-        # What the eight steps ran through is counted by the composition, which ends in the same state.
-        composition = Composition(model, weights, **options)
-        q, qd = host(model.state())
-        for _ in range(8):
-            q, qd = composition.step(q, qd)
-        assert_states_agree(self, run.state, (q, qd), None, "composition")
-        assert_same_detection(run.solver.contact.detector, composition.detector, "composition")
-        for exercised in ("continued", "refreshed"):
-            self.assertGreater(getattr(composition, exercised), 0, exercised)
-        self.assertEqual((composition.dropped, composition.pushed), (0, 0))
-
-    def test_a_replayed_detection_reports_the_pairs_that_its_rows_dropped(self):
-        model, weights, options = soft_landing()
-        settings = SelfContact(vt_capacity=2, ee_capacity=2)
-        # Four replays end before the penalty pushes: the last of them detects, once.
-        run = self.replay(model, weights, 4, self_contact=settings, **options)
-        self.assertFalse(run.touched)
-        self.assertEqual(run.detected.count(True), 1)
-        surface = ContactSurface(
-            model.tet_indices.numpy().reshape(-1, 4),
-            model.particle_q.numpy(),
-            filter_rings=settings.filter_rings,
-            rest_exclusion_radius=settings.rest_exclusion_radius,
-            device=DEVICE,
-        )
-        roomy = SurfaceContactDetector(surface, settings.query_radius, vt_capacity=64, ee_capacity=64)
-        roomy.detect(run.solver.contact.detector.reference)
-        dropped = tuple(int(np.maximum(rows.numpy() - 2, 0).sum()) for rows in (roomy.vt_count, roomy.ee_count))
-        self.assertGreater(min(dropped), 0)
-        self.assertEqual(run.dropped, [dropped if detected else (0, 0) for detected in run.detected])
 
 
 class TestConstruction(unittest.TestCase):
@@ -1993,18 +1748,17 @@ class TestValidation(unittest.TestCase):
         for size in ((96, 1), (96, 2), (16, 1)):
             with self.subTest(size=size):
                 solver = SolverNeuralSoftOptimizer(model, random_weights(1, *size), dt=DT, self_contact=None)
-                self.assertEqual(type(solver._network).__name__, network_name(DEVICE, *size))
-        self.assertEqual(network_name("cpu", 96, 1), "ReferenceNetwork")
+                self.assertEqual(solver.network, "float32")
 
-    def test_a_new_interpreter_steps_the_solver_without_importing_torch_or_triton(self):
-        devices = ("cpu", DEVICE) if ON_CUDA else ("cpu",)
+    def test_a_new_interpreter_steps_the_cpu_solver_without_importing_torch_or_mlx(self):
+        devices = ("cpu",)
         finished = subprocess.run(
             [sys.executable, "-c", STEPS_IN_A_NEW_INTERPRETER, *devices], capture_output=True, text=True, timeout=600
         )
         self.assertEqual(finished.returncode, 0, finished.stderr)
         stepped = [line for line in finished.stdout.splitlines() if line.startswith("stepped ")]
         expected = [
-            f"stepped {device} {width} {depth} {network_name(device, width, depth)} imported []"
+            f"stepped {device} {width} {depth} ReferenceNetwork imported []"
             for device in devices
             for width, depth in ((96, 1), (16, 2))
         ]

@@ -11,8 +11,8 @@ Per vertex ``i``, with the features ``f_i`` of the frame, ReLU as the activation
     d_i = tanh(D_1 relu(D_0 n_i + b_0) + b_1)                          direction
 
 The bundled family reads the neighbours once per graph block, through a LayerNorm, and holds two thirds of its
-parameters in a perceptron four times its width; this network has 13,446 parameters against 113,574. Both the
-float32 and the tensor-core kernels of the solver evaluate it. ``docs/method.md`` says under "A variant of the
+parameters in a perceptron four times its width; this network has 13,446 parameters against 113,574. The
+float32 kernels of the solver evaluate it. ``docs/method.md`` says under "A variant of the
 network" what a declaration may hold.
 """
 

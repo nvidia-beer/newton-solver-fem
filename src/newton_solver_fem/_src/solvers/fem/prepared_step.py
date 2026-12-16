@@ -2,8 +2,8 @@
 """Owned affine mechanics for one non-differentiable FEM attempt.
 
 Preparation evaluates the ordinary force terms once. Subsequent RHS assembly,
-operator actions and reconstruction are resident operations suitable for CUDA
-graphs. This does not alter the material tangent or introduce another model.
+operator actions and reconstruction reuse the prepared buffers. This
+does not alter the material tangent or introduce another model.
 """
 
 import math
@@ -89,8 +89,6 @@ class PreparedFEMStep:
     Reprepare after changes to state, control, contacts, material or supports.
     Call ``refresh_tangent`` separately when changing the chosen linearization
     or timestep, exactly as for ``SolverFEM.step``. Model storage must stay fixed.
-    Existing captured graphs require preparation before replay; graph replay
-    cannot execute Python revision checks or discover changed model arrays.
 
     This fast-path API deliberately excludes tapes, differentiation, streaming
     topology and component scaling. The ordinary solver retains those paths.
@@ -141,8 +139,6 @@ class PreparedFEMStep:
 
     def prepare(self, state_in, control, contacts, dt, external_forces=None):
         self.check_supported(self.solver)
-        if self.device.is_capturing:
-            raise RuntimeError("Prepare FEM mechanics before CUDA graph capture")
         dt = float(dt)
         if not math.isfinite(dt) or dt <= 0 or dt != self.solver.dt:
             raise ValueError("Prepared timestep must be finite, positive and match the assembled tangent timestep")
@@ -173,9 +169,6 @@ class PreparedFEMStep:
         else:
             # Preserve the original triangle-only integration approximation.
             self._predictor.zero_()
-        if fixed is not None:
-            if solver._prepare_free_operator():
-                solver._lin_solver = solver._lin_solver_key = None
         self.operator = aslinearoperator(matrix) if fixed is None else fixed.operator
         self.preconditioner = aslinearoperator(solver.M_bsr)
         self.unconstrained_matrix = matrix
@@ -269,12 +262,10 @@ class PreparedFEMStep:
         return out
 
     def prepare_solve(self, tolerance=None):
-        """Allocate a persistent reference solve before capture, without running it."""
+        """Allocate a persistent reference solve without running it."""
         self._check_current()
         key = self.solver._linear_solver_settings(tolerance)
         if key not in self._solvers:
-            if self.device.is_capturing:
-                raise RuntimeError("Prepare this FEM solve tolerance before CUDA graph capture")
             self._solvers[key] = self.solver._make_linear_solver(
                 self.operator,
                 self.preconditioner,

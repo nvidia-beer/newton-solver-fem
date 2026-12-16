@@ -12,6 +12,13 @@ from newton_solver_fem import FEMBuilder, SolverLinearFEM
 
 
 class TestReferenceBuilder(unittest.TestCase):
+    def test_unsupported_device_is_rejected_before_newton_allocation(self):
+        builder = FEMBuilder()
+        with self.assertRaisesRegex(ValueError, "CPU"):
+            builder.finalize("unsupported")
+        with self.assertRaisesRegex(ValueError, "CPU"):
+            builder.finalize(device="unsupported")
+
     def test_unique_tet_edges_and_reference_spring_material(self):
         builder = FEMBuilder(gravity=(0.0, 0.0, 0.0))
         builder.add_soft_mesh(

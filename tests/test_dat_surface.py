@@ -19,7 +19,7 @@ _point_triangle_distance, _segment_segment_distance = fixture.point_triangle_dis
 _dot = fixture.dot
 
 DEVICE = os.environ.get("NEWTON_TEST_DEVICE", "cpu")
-BOX = Path(__file__).parents[1] / "src/newton_solver_fem/examples/assets/tet_box.usda"
+BOX = Path(__file__).parent / "assets/tet_box.usda"
 
 # Rest distances are compared in FP32 by the detector and in float64 here. The test coordinates stay below
 # 0.7 m, where FP32 numbers are 6e-8 m apart, and a distance combines a handful of them.

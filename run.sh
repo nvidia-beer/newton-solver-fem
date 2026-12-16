@@ -10,7 +10,7 @@ if ! python3 -c 'import tomllib' >/dev/null 2>&1; then
 fi
 package=$("${python[@]}" -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["project"]["name"].replace("-", "_"))' "$project_dir/pyproject.toml")
 
-# Listing/help should also work before dependencies or GPU drivers are installed.
+# Listing and help need only the standard library.
 if [[ ${1:-} == --list || ${1:-} == --help || ${1:-} == -h ]]; then
     exec "${python[@]}" "$project_dir/src/$package/examples/__main__.py" "$@"
 fi

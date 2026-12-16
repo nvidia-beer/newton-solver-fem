@@ -562,7 +562,6 @@ class TestUncutSurface(unittest.TestCase):
                 else:
                     self.assertEqual(surface.rest_excluded, (0, 0))
 
-    @unittest.skipUnless(wp.get_device(DEVICE).is_cuda, "The Baymax counts are measured on a CUDA device.")
     def test_baymax_filters_equal_the_contact_surface(self):
         body = CutBody(*_baymax())
         surface = self.assert_equals_contact_surface(body, 2, 0.0025)
@@ -1482,7 +1481,6 @@ class TestAudit(unittest.TestCase):
         self.assertGreater(audit.crossings, 0)
 
 
-@unittest.skipUnless(wp.get_device(DEVICE).is_cuda, "The Baymax counts are measured on a CUDA device.")
 class TestBaymax(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

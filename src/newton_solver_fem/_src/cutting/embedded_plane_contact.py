@@ -120,7 +120,7 @@ def _prefix(array, count):
         return array.numpy()[:0].copy()
     rows = array[:count].numpy()
     # On the CPU the rows are a view of the source, which the caller goes on editing.
-    return rows.copy() if array.device.is_cpu else rows
+    return rows.copy()
 
 
 class EmbeddedPlaneContact:
@@ -154,8 +154,8 @@ class EmbeddedPlaneContact:
     bind it to the new objective; do not edit the snapshot during a solve.
     Pass ``model=...`` for CutModel snapshots so ``check_topology`` can reject
     stale contact after an in-place topology publication. That explicit host
-    check belongs at objective construction/refresh, never inside a captured
-    iteration. ``add_forces`` returns only the conservative force ``-dE/dq``;
+    check belongs at objective construction or refresh.
+    ``add_forces`` returns only the conservative force ``-dE/dq``;
     it is not the existing classic solver's compensated contact force API.
     """
 
@@ -166,6 +166,8 @@ class EmbeddedPlaneContact:
             raise ValueError("Plane height must be finite and stiffness finite and nonnegative")
         if reference_q.dtype != wp.vec3 or reference_q.ndim != 1:
             raise ValueError("Embedded plane contact requires a vec3 reference position array")
+        if not reference_q.device.is_cpu:
+            raise ValueError("Embedded plane contact requires CPU positions")
         if not np.isfinite(reference_q.numpy()).all():
             raise ValueError("Embedded plane reference positions must be finite")
         self.device, self.particle_count = reference_q.device, reference_q.size

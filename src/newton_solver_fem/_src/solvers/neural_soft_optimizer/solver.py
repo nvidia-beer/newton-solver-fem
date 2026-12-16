@@ -13,7 +13,6 @@ import math
 import platform
 import sys
 import types
-import warnings
 from collections.abc import Callable, Sequence
 
 import numpy as np
@@ -262,11 +261,10 @@ class SelfContact:
         gamma: Fraction of the room in front of a division plane, and of half the query radius, that the
             truncation lets an update use; in (0, 1).
         pair_capacity: Length of the detector's list of all tracked pairs; ``None`` takes the sum of the row
-            capacities, at most 1,048,576. More pairs than that are still guarded, from the rows and more
-            slowly, see :meth:`SolverNeuralSoftOptimizer.pair_list_overflow`.
-        bvh_constructor: Constructor of the detector's two hierarchies: "sah", "median" or "lbvh". The
-            tracked pairs do not depend on it. "sah" gives the shortest detections. "lbvh" builds faster on
-            CUDA and suits a solver that is built anew after few detections, as one is at every cut.
+            capacities, at most 1,048,576. CPU physics reads the rows if the list fills; Metal physics
+            rejects incomplete lists before use.
+        bvh_constructor: CPU hierarchy constructor: "sah", "median" or "lbvh" (an alias for "sah").
+            Metal builds its own Morton-ordered hierarchies.
     """
 
     query_radius: float = 0.010
@@ -285,15 +283,15 @@ _NETWORKS = ("auto", "tensor_core", "float32", "metal")
 
 
 def _network_class(device, weights: NetworkWeights, network: str = "auto"):
-    """Return the inference class for ``weights`` on ``device`` that the solver's ``network`` argument asks for.
-
-    That argument states the rule. The ``tensor_cores`` package writes the stages of the declaration as native CUDA
-    code; ``"float32"``, and ``"auto"`` on the CPU, do not import the module that asks for it.
-    """
+    """Select CPU inference by default and import MLX only on explicit request."""
     if network not in _NETWORKS:
         raise ValueError(f"The network must be one of {', '.join(map(repr, _NETWORKS))}, got {network!r}.")
+    if network == "tensor_core":
+        raise ValueError('network="tensor_core" is unavailable on this build. Use "float32" or "metal".')
+    if not device.is_cpu:
+        raise ValueError('Use a CPU Warp model and select network="metal" for Apple GPU inference.')
     if network == "metal":
-        if sys.platform != "darwin" or platform.machine() != "arm64" or not device.is_cpu:
+        if sys.platform != "darwin" or platform.machine() != "arm64":
             raise ValueError('network="metal" needs Apple Silicon macOS and a CPU Warp model.')
         try:
             from .inference.metal_network import MetalNetwork
@@ -304,29 +302,7 @@ def _network_class(device, weights: NetworkWeights, network: str = "auto"):
                 'network="metal" needs MLX: install the metal extra (uv sync --locked --extra metal).'
             ) from error
         return MetalNetwork
-    if network == "float32" or (network == "auto" and not device.is_cuda):
-        return ReferenceNetwork
-    from .inference import tensor_core_network
-
-    if network == "tensor_core":
-        tensor_core_network.check_support(device, weights)
-        tensor_core_network.load_kernels(device, weights)
-        return tensor_core_network.TensorCoreNetwork
-    try:
-        tensor_core_network.check_support(device, weights)
-    except ValueError:
-        return ReferenceNetwork
-    try:
-        tensor_core_network.load_kernels(device, weights)
-    except RuntimeError as error:
-        warnings.warn(
-            f"{error} The solver evaluates the network with its float32 kernels instead, which take longer; "
-            'network="float32" asks for them without this warning.',
-            RuntimeWarning,
-            stacklevel=3,
-        )
-        return ReferenceNetwork
-    return tensor_core_network.TensorCoreNetwork
+    return ReferenceNetwork
 
 
 def _no_surface_pairs(vertex_count: int, device):
@@ -471,7 +447,7 @@ class SolverNeuralSoftOptimizer(SolverBase):
        With self-contact all active particles are one piece. Without gradient terms this is the exact minimiser of the
        potential over these translations, and the momentum [kg m/s] of every piece along the balanced axes obeys the
        equations of motion after the step, ``p_out = exp(-c h) p_in + h m g``, whatever the iterations left undone;
-       docs/method.md, "Step order and CUDA graphs", has the derivation, and ``balance_momentum`` and ``balance_axes``
+       docs/method.md, "Step order", has the derivation, and ``balance_momentum`` and ``balance_axes``
        below say what the caller answers for beside gradient terms. Two limits: the positions are single precision, so
        the velocity of the centre of mass of a piece is off by up to ``ulp(|x|) / (2 h)`` per step and axis, ``x`` [m]
        being the coordinates of the piece along the balanced axes, and that error accumulates: keep the solid near the
@@ -514,14 +490,8 @@ class SolverNeuralSoftOptimizer(SolverBase):
 
     A loop that depends on a valid solid therefore reads :meth:`contact_overflow` and checks the volumes itself.
 
-    ``step`` launches kernels on buffers allocated here, and recorded in a ``wp.ScopedCapture`` it reads nothing
-    back, so on CUDA several steps can be recorded in one graph and replayed; the number of launches is fixed,
-    and a detection is a conditional node of the graph. Outside a capture ``wp.capture_if`` decides each
-    detection on the host: a step with self-contact then reads one flag after the predictor and one per
-    iteration. The network runs as tensor-core kernels in float16 on CUDA devices for which Warp compiles sm_80
-    or newer, for the declarations those kernels take, and as float32 Warp kernels for other declarations, older
-    CUDA devices and the CPU; ``network`` overrides that choice and names the kernels in use. The solver has to
-    live as long as a graph that recorded its steps.
+    With self-contact the host checks the travel budget after each projection. A step can refresh the
+    pairs after the predictor, after its continuation and after any network iteration.
 
     The model holds a single world. Masses, particle flags, rest shapes and materials are read at construction;
     ``model.particle_q`` is taken as the rest shape of the contact surface, whatever shape the rest matrices of
@@ -561,8 +531,7 @@ class SolverNeuralSoftOptimizer(SolverBase):
             the only truncation; with both off updates are applied whole.
         gradient_terms: Callables ``term(x, gradient)`` that add the gradient [N] of a further energy at the
             positions ``x`` [m] to ``gradient``; both are ``wp.vec3`` arrays of shape (N,), indexed like the
-            particles of the model. They are called in every iteration inside the step, so a term that is
-            recorded in a graph may only launch kernels on buffers of its own. With inactive particles the
+            particles of the model. They are called in every iteration inside the step. With inactive particles the
             iterate and its gradient are scattered to such arrays once per evaluation and the gradient is
             gathered once after the last term; the inactive rows of ``x`` hold the positions of the
             ``state_in`` of the step, and those of ``gradient`` hold no defined value: they are never cleared
@@ -581,12 +550,7 @@ class SolverNeuralSoftOptimizer(SolverBase):
             is balanced falls through that floor; the solver cannot check the axes against the terms. It
             needs ``balance_momentum`` and at least one axis, and it is refused where it names the up axis
             beside ``floor_stiffness``.
-        network: The kernels that evaluate the network. ``"auto"`` takes the tensor-core kernels where they apply
-            (``tensor_core_network.py`` names their limits) and the float32 kernels elsewhere; where the tensor-core
-            kernels apply and their native code does not build or load, it gives the reason as a ``RuntimeWarning`` and
-            takes the float32 kernels. ``"tensor_core"`` raises instead: ``ValueError`` with the reason where those
-            kernels do not apply and ``RuntimeError`` where they do not build. ``"float32"`` takes the float32 kernels,
-            which also evaluate weights beyond the float16 range. ``"metal"`` opts into Apple GPU inference
+        network: ``"auto"`` and ``"float32"`` use Warp on the CPU. ``"metal"`` opts into Apple GPU inference
             for the bundled width-96, depth-1 architecture, with Warp physics on the CPU by default.
         metal_physics: With ``network="metal"`` run the embedded self-contact step on the GPU as well.
             Pass the floor and holds through ``MetalPhysics`` instead of Warp gradient callbacks.
@@ -603,13 +567,11 @@ class SolverNeuralSoftOptimizer(SolverBase):
         contact: Self-contact penalty, or ``None`` without self-contact.
         contact_surface: The :class:`EmbeddedContactSurface` that self-contact acts on, or ``None``; the
             ``previous`` surface of the one built after the next cut.
-        iterations: Network iterations per step. A recorded graph keeps the number it was recorded with.
-        network: The inference backend, ``"tensor_core"``, ``"float32"`` or ``"metal"``: with
-            ``network="auto"`` the choice the solver made.
+        iterations: Network iterations per step.
+        network: The selected inference backend, ``"float32"`` or ``"metal"``.
         balance_gate: One int32 on the device, shape (1,). The balancing translation is applied in the steps in
             which it is nonzero. It is 1 after construction and after :meth:`reset`; the caller writes it
-            between steps or between launches of a recorded graph, which reads it at every replay. Without
-            ``balance_momentum`` it has no effect.
+            between steps. Without ``balance_momentum`` it has no effect.
     """
 
     def __init__(
@@ -718,9 +680,7 @@ class SolverNeuralSoftOptimizer(SolverBase):
         elif contact_surface is not None:
             raise ValueError("A contact surface belongs to self-contact: self_contact must not be None beside it.")
         network_class = _network_class(model.device, weights, network)
-        self.network = (
-            ("float32" if network_class is ReferenceNetwork else "tensor_core") if network == "auto" else network
-        )
+        self.network = "float32" if network == "auto" else network
 
         device = model.device
         self.potential = IncrementalPotential(
@@ -890,8 +850,8 @@ class SolverNeuralSoftOptimizer(SolverBase):
         wp.launch(_predict, count, inputs, [self._previous_qd, predicted], device=device)
         if truncation is not None:
             truncation.project(potential.start, self._proposal, x)
-            if self.contact is not None:
-                wp.capture_if(truncation.refresh, self._continue_predictor)
+            if self.contact is not None and truncation.refresh.numpy()[0]:
+                self._continue_predictor()
 
         for iteration in range(self.iterations):
             self._evaluate_gradient()
@@ -913,8 +873,8 @@ class SolverNeuralSoftOptimizer(SolverBase):
                 truncation.project(x, self._proposal, self._proposal)
                 inputs = [self._proposal, self._gradient, self._new_log_scale, self._max_log_scale]
                 wp.launch(_accept_projection, count, inputs, history, device=device)
-                if self.contact is not None:
-                    wp.capture_if(truncation.refresh, self._detect)
+                if self.contact is not None and truncation.refresh.numpy()[0]:
+                    self._detect()
 
         if self._balance is not None:
             balance = self._balance
@@ -970,8 +930,7 @@ class SolverNeuralSoftOptimizer(SolverBase):
         The free vertices are the active particles that are not fixed.
 
         The gradient includes the self-contact penalty with the pairs of the last detection and the gradient
-        terms as they are now. It is evaluated and read back here, so this is for the host between steps or
-        graph launches, not for a recorded graph, and it is meaningful once a step has run.
+        terms as they are now. Call between steps, after the first step has run.
         """
         if self._metal_step is not None:
             return self._metal_step.residual(self)
@@ -987,7 +946,7 @@ class SolverNeuralSoftOptimizer(SolverBase):
         one that the constructor makes at its ``state``, or without it at ``model.particle_q``, that of a
         :meth:`reset` and those of the steps. The first call therefore also returns what the detection of the
         construction dropped, whether its pairs are still in use or a :meth:`reset` has replaced them. The
-        counters are read back and cleared here, so this is for the host, not for a recorded graph.
+        counters are read back and cleared here.
         """
         if self.contact is None:
             return 0, 0
@@ -1000,11 +959,10 @@ class SolverNeuralSoftOptimizer(SolverBase):
     def pair_list_overflow(self) -> int:
         """Return the number of detections since construction that tracked more pairs than the pair list holds.
 
-        Nothing is dropped then: the truncation and the penalty read the detector's rows, which takes longer.
+        CPU physics then reads the detector's rows. Metal physics raises before consuming an incomplete list.
         A nonzero count asks for a larger ``SelfContact.pair_capacity``. The detection that the constructor
         makes, at its ``state`` or without it at ``model.particle_q``, is the first that is counted. The
-        counter is never cleared, not by :meth:`reset` either. It is read back here, so this is for the host,
-        not for a recorded graph.
+        counter is never cleared, not by :meth:`reset` either.
         """
         if self.contact is None:
             return 0
@@ -1019,7 +977,7 @@ class SolverNeuralSoftOptimizer(SolverBase):
         last gradient [N], its last update [m] and its previous velocity [m/s] from the row it had in
         ``previous``, a clone from the row of its source; a particle with neither keeps what the construction
         or ``reset`` gave it. The tracked pairs, their travel and ``balance_gate`` are not taken. The step
-        scale is read back and the rows are uploaded here, so this is for the host, not for a recorded graph.
+        scale and rows are transferred here between steps.
 
         Args:
             previous: Solver of a model with the same particles on the same device, built for the same step
@@ -1133,4 +1091,5 @@ class SolverNeuralSoftOptimizer(SolverBase):
         truncation.detect(x)
         truncation.project(x, self._proposal, self._proposal)
         wp.copy(x, self._proposal)
-        wp.capture_if(truncation.refresh, self._detect)
+        if truncation.refresh.numpy()[0]:
+            self._detect()

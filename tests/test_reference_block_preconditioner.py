@@ -90,23 +90,6 @@ class TestLinearFEMBlockPreconditioner(unittest.TestCase):
                 np.testing.assert_allclose(following.particle_qd.numpy(), current.particle_qd.numpy(), atol=1e-7)
                 np.testing.assert_array_equal(solver.dv.numpy(), np.zeros((1, 3)))
 
-    def test_captured_tiny_rhs_replays_with_live_force_and_stable_buffers(self):
-        if not wp.get_device(self.device).is_cuda:
-            self.skipTest("CUDA is unavailable")
-        dt = 1 / 240
-        model, solver = self.particle_solver(1e-25, dt)
-        current, following = model.state(), model.state()
-        solver.step(current, following, model.control(), None, dt)
-        pointers = solver.dv.ptr, solver._normalized_rhs.ptr, solver._rhs_maximum.ptr
-        with wp.ScopedCapture(device=self.device) as capture:
-            solver.step(current, following, model.control(), None, dt)
-        for gravity in (-9.81, 0.0, -4.0):
-            model.set_gravity((0, 0, gravity))
-            wp.capture_launch(capture.graph)
-            np.testing.assert_allclose(following.particle_qd.numpy()[0], (0, 0, gravity * dt), atol=1e-7)
-            np.testing.assert_allclose(solver.dv.numpy()[0], (0, 0, gravity * dt), atol=1e-7)
-            self.assertEqual(pointers, (solver.dv.ptr, solver._normalized_rhs.ptr, solver._rhs_maximum.ptr))
-
 
 if __name__ == "__main__":
     unittest.main()

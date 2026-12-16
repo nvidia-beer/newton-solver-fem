@@ -448,7 +448,6 @@ class TestNeuralSoftEnergy(unittest.TestCase):
         value = float(total.numpy()[0])
         self.assertGreater(value, 0.1)
         total.fill_(5.0)
-        # Double-precision sums whose order may differ between launches on a CUDA device.
         for calls in (1, 2, 3):
             potential.energy(x, total)
             self.assertAlmostEqual((float(total.numpy()[0]) - 5.0) / (calls * value), 1.0, delta=1.0e-12)
@@ -557,9 +556,7 @@ class TestNeuralSoftEnergy(unittest.TestCase):
         self.assertEqual(model.particle_mass.numpy()[3], 0.0)
         self.assertEqual(IncrementalPotential(model, DT).fixed.numpy()[3], 1)
 
-    def test_gradient_is_bitwise_repeatable_and_replays_from_a_captured_graph(self):
-        if not wp.get_device(DEVICE).is_cuda:
-            self.skipTest("Scheduling order and graph capture exist on CUDA devices only.")
+    def test_gradient_is_bitwise_repeatable_after_a_gravity_change(self):
         vertices, tets = box_mesh((12, 12, 12), 0.02, origin=(0.0, 0.0, 0.0))
         model = build_model(vertices, tets, uniform_materials(len(tets)))
         stiffness = area_lumped_stiffness(vertices, boundary_faces(tets)[0], 2.0e7)
@@ -587,31 +584,22 @@ class TestNeuralSoftEnergy(unittest.TestCase):
 
         assign(11)
         step()
-        with wp.ScopedCapture(device=DEVICE) as capture:
-            step()
-        # The replay must read the arrays, the gravity of the model among them, not the values they held while
-        # recording.
         assign(13)
         gravity = (1.5, -2.5, -7.0)
         model.set_gravity(gravity)
         clear()
         step()
-        eager = gradient.numpy(), velocity.numpy(), float(energy.numpy()[0])
+        eager = gradient.numpy().copy(), velocity.numpy().copy(), float(energy.numpy()[0])
         self.assertGreater(np.abs(eager[0]).max(), 1.0)
-        # Elements that share a node are spread over many threads: a sum whose
-        # order depended on their scheduling would differ between launches.
         for _ in range(8):
             gradient.zero_()
             potential.gradient(x, gradient)
             np.testing.assert_array_equal(gradient.numpy(), eager[0])
         clear()
-        wp.capture_launch(capture.graph)
+        step()
         np.testing.assert_array_equal(gradient.numpy(), eager[0])
         np.testing.assert_array_equal(velocity.numpy(), eager[1])
-        # The energy is an atomic sum in double precision; only its order may differ.
-        self.assertAlmostEqual(float(energy.numpy()[0]) / eager[2], 1.0, delta=1.0e-12)
-        # The replay wrote the displacement of the new gravity. That of the recorded one differs in every component
-        # by h^2 times 1.5 m/s^2 or more, 1e4 times the tolerance.
+        self.assertEqual(float(energy.numpy()[0]), eager[2])
         expected = DT * math.exp(-2.0 * DT) * qd.numpy().astype(np.float64) + DT**2 * np.array(gravity)
         np.testing.assert_allclose(potential.inertial_displacement.numpy(), expected, rtol=0.0, atol=4.0 * EPS * DT)
 

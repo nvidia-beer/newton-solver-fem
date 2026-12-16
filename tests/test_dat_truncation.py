@@ -413,16 +413,6 @@ class TestVertexAgainstTriangle(unittest.TestCase):
             dat.project(x, positions(self.X), x)
         with self.assertRaises(ValueError):
             dat.project(x, positions(self.X[:3]), wp.zeros(4, dtype=wp.vec3, device=DEVICE))
-        if wp.is_cuda_available():
-            # Warp 1.20 does not refuse every launch with an array of another device: a CPU launch that writes
-            # to a CUDA array ends the process. The class has to refuse it first.
-            elsewhere = "cpu" if wp.get_device(DEVICE).is_cuda else "cuda:0"
-            with self.assertRaises(ValueError):
-                dat.project(x, positions(self.X), wp.zeros(4, dtype=wp.vec3, device=elsewhere))
-            misplaced = RowsStandIn(surface, 0.05)
-            misplaced.vt_count = wp.zeros(misplaced.vt_count.shape[0], dtype=wp.int32, device=elsewhere)
-            with self.assertRaises(ValueError):
-                DivideAndTruncate(surface, misplaced, tets)
 
 
 class TestCommonTranslation(unittest.TestCase):
@@ -837,89 +827,18 @@ class TestPairList(unittest.TestCase):
         # Leaving out the last pair is seen only where its plane binds, which several pairs do.
         self.assertGreaterEqual(binding, 4)
 
-    def test_the_launch_over_the_pairs_has_threads_for_the_list_and_for_the_rows(self):
+    def test_serial_projection_handles_every_list_capacity_and_rows_only(self):
         surface, rows = self.surface, self.rows
         row_count = len(surface.vertex_ids) + len(surface.edge_ids)
         total = sum(len(entries) for kind in rows for row, entries in kind)
         self.assertEqual((row_count, total), (52, 111))
-        cuda = wp.get_device(DEVICE).is_cuda
-        # On CUDA one thread per entry of the list or per row, whichever are more: the rows are read when the
-        # list is too short for the pairs, and each then has a thread of its own. On the CPU one thread takes all.
-        for capacity, threads in ((total, 111), (row_count + 1, 53), (row_count, 52), (row_count - 1, 52), (1, 52)):
+        for capacity in (total, row_count + 1, row_count, row_count - 1, 1):
             with self.subTest(capacity=capacity):
                 detector = ListStandIn(surface, self.QUERY_RADIUS, *rows, listed=rows, capacity=capacity)
                 dat = DivideAndTruncate(surface, detector, self.tets)
-                self.assertEqual(dat._pair_threads, threads if cuda else 1)
+                self.assertEqual(dat._pair_threads, 1)
         dat = DivideAndTruncate(surface, RowsStandIn(surface, self.QUERY_RADIUS, *rows), self.tets)
-        self.assertEqual(dat._pair_threads, row_count if cuda else 1)
-
-
-class TestGraphCapture(unittest.TestCase):
-    def setUp(self):
-        if not wp.get_device(DEVICE).is_cuda:
-            self.skipTest("CUDA graph capture requires a CUDA device")
-
-    def replay(self, x, tets, triangles, targets, *, expect_truncation):
-        """Projections replayed from one captured graph against eager projections of a second instance."""
-        surface = SurfaceStandIn(len(x), triangles)
-        # Rows of the start positions, written on the host; the stand-in's detect does nothing, so that the
-        # truncation's own part of detect can be recorded.
-        vt_rows, ee_rows = BruteForceDetector(surface, 0.02).listed_rows(x)
-        graph_dat, eager_dat = (
-            DivideAndTruncate(surface, RowsStandIn(surface, 0.02, vt_rows, ee_rows), tets) for _ in range(2)
-        )
-        current, proposed = positions(x), positions(x)
-        graph_out, eager_out = (wp.zeros(len(x), dtype=wp.vec3, device=DEVICE) for _ in range(2))
-        graph_dat.project(current, proposed, graph_out)  # loads the kernels; the proposal is the current state
-        np.testing.assert_array_equal(graph_dat._travel.numpy(), np.zeros_like(x))
-        with wp.ScopedCapture(device=DEVICE) as capture:
-            graph_dat.project(current, proposed, graph_out)
-        with wp.ScopedCapture(device=DEVICE) as clear:
-            graph_dat.detect(current)
-
-        truncated = 0
-        for step, target in enumerate(targets):
-            proposed.assign(target)
-            wp.capture_launch(capture.graph)
-            eager_dat.project(current, proposed, eager_out)
-            # Bitwise in every case: each fraction is a minimum over pairs, which no thread order changes, and the
-            # mean is reduced in a fixed order.
-            np.testing.assert_array_equal(graph_out.numpy(), eager_out.numpy())
-            np.testing.assert_array_equal(graph_dat._travel.numpy(), eager_dat._travel.numpy())
-            np.testing.assert_array_equal(graph_dat.mean.numpy(), eager_dat.mean.numpy())
-            np.testing.assert_array_equal(graph_dat.refresh.numpy(), eager_dat.refresh.numpy())
-            truncated += int(np.count_nonzero(graph_dat._fraction.numpy() < 1.0))
-            self.assertFalse(np.array_equal(graph_out.numpy(), current.numpy()))
-            current.assign(graph_out.numpy())
-            if step == len(targets) // 2:
-                wp.capture_launch(clear.graph)
-                eager_dat.detect(current)
-                np.testing.assert_array_equal(graph_dat._travel.numpy(), np.zeros_like(x))
-                self.assertEqual(int(graph_dat.refresh.numpy()[0]), 0)
-        self.assertEqual(truncated > 0, expect_truncation)
-
-    def test_replayed_projection_without_active_pairs_equals_the_eager_one_bitwise(self):
-        rng = np.random.default_rng(51)
-        x, tets, triangles = two_cubes(0.1, 0.03)
-        targets = [None] * 6
-        state = x
-        for i in range(6):
-            # Sub-millimetre updates of 10 cm cubes that are 3 cm apart: no plane and no travel bound is reached.
-            targets[i] = (state + rng.normal(scale=2.0e-4, size=x.shape) + [0.01, 0.0, 0.3]).astype(np.float32)
-            state = targets[i]
-        self.replay(x, tets, triangles, targets, expect_truncation=False)
-
-    def test_replayed_projection_with_active_pairs_equals_the_eager_one_bitwise(self):
-        rng = np.random.default_rng(52)
-        x, tets, triangles = two_cubes(0.1, 0.004)
-        first_body = (np.arange(len(x)) < 9)[:, None]
-        targets = [None] * 6
-        state = x
-        for i in range(6):
-            push = np.where(first_body, 1.0, -1.0) * np.array([0.003, 0.0, 0.0])
-            targets[i] = (state + rng.normal(scale=0.002, size=x.shape) + push).astype(np.float32)
-            state = targets[i]
-        self.replay(x, tets, triangles, targets, expect_truncation=True)
+        self.assertEqual(dat._pair_threads, 1)
 
 
 if __name__ == "__main__":

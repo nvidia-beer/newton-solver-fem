@@ -10,7 +10,8 @@ import warp as wp
 
 from newton_solver_fem import FEMBuilder, SolverLinearFEM, hex_quadrature, load_mesh
 
-ASSETS = Path(__file__).parents[1] / "src/newton_solver_fem/examples/assets"
+ASSETS = Path(__file__).parent / "assets"
+BAYMAX = Path(__file__).parents[1] / "src/newton_solver_fem/examples/assets/tet_baymax.usda"
 ORIGINAL_ASSETS = ("tet_box", "tet_sphere", "tet_baymax", "hex_cube", "hex_pyramid", "hex_tire")
 
 
@@ -49,7 +50,7 @@ class Example:
             raise ValueError("substeps and iterations must be positive")
         self.dt = 1.0 / (60.0 * self.substeps)
         names = ORIGINAL_ASSETS if args.original_assets else ("tet_grid", "hex_grid")
-        paths = args.asset or [ASSETS / f"{name}.usda" for name in names]
+        paths = args.asset or [BAYMAX if name == "tet_baymax" else ASSETS / f"{name}.usda" for name in names]
         meshes = [mesh for path in paths for mesh in load_mesh(path)]
         meshes = [mesh for mesh in meshes if args.element == "showcase" or mesh.element_type == args.element]
         if not meshes:

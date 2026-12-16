@@ -87,7 +87,11 @@ class FEMBuilder(newton.ModelBuilder):
         self.fem_hex_materials.extend(materials.tolist())
 
     def finalize(self, *args, **kwargs):
-        model = super().finalize(*args, **kwargs)
+        device = args[0] if args else kwargs.get("device")
+        if device is not None and str(device) != "cpu":
+            raise ValueError(f"FEMBuilder requires a CPU device, got {device!r}")
+        with wp.ScopedDevice("cpu"):
+            model = super().finalize(*args, **kwargs)
         indices = np.asarray(self.fem_hex_indices, dtype=np.int32).reshape(-1, 8)
         signs = np.asarray(
             [[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1], [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]],

@@ -4,14 +4,10 @@
 """Replay line incisions or a held sphere and measure complete simulation frames.
 
 Run: python tests/benchmark_cut.py --frames 300 --output /tmp/fem_cut.json
-     python tests/benchmark_cut.py --solver neural --frames 300 --output /tmp/neural_cut.json
 
---solver cg measures the example soft_baymax_cg and --solver neural the example soft_baymax_neural, each at
-its own default budget. The two solvers have different floors and budgets, and the scripted strokes are fixed
-in space while the body moves, so they cut different material: --cuts_at_start applies the strokes before the
-first frame, where both solvers hold the same undeformed body. --interpenetration adds to every sample how far the surface has passed through
-the body. --self_collision runs the example with --self-collision, in place of --no-self-collision; for the
-neural solver every sample then holds the tracked and the dropped pairs of its self-contact.
+Measure the neural renderer with its default substeps and iterations. --cuts_at_start
+applies the strokes before the first frame. --interpenetration measures surface overlap;
+--self_collision reports tracked and dropped contact pairs.
 """
 
 import argparse
@@ -26,9 +22,8 @@ import numpy as np
 import warp as wp
 from newton.viewer import ViewerNull
 
-from newton_solver_fem.examples import _soft_baymax, example_soft_baymax_cg, example_soft_baymax_neural
-
-EXAMPLES = {"cg": example_soft_baymax_cg.Example, "neural": example_soft_baymax_neural.Example}
+from newton_solver_fem.examples import _soft_baymax
+from newton_solver_fem.examples.example_soft_baymax_neural import Example
 
 
 def _stroke(axis, coordinate, lower, upper):
@@ -37,19 +32,6 @@ def _stroke(axis, coordinate, lower, upper):
     quad[:, axis] = coordinate
     quad[:, other] = np.asarray((lower, (upper[0], lower[1]), upper, (lower[0], upper[1])))
     return quad[[[0, 1, 2], [0, 2, 3]]]
-
-
-def matrix_info(solver):
-    """Report sparse storage and cut-update counters outside measured intervals."""
-    matrix = solver.A_bsr
-    entries = int(matrix.offsets.numpy()[-1])
-    stream = getattr(solver, "_streaming", None)
-    return {
-        "candidate_blocks": entries,
-        "value_capacity_blocks": matrix.values.size,
-        "active_blocks": entries if stream is None else int(stream.active_counts.numpy().sum()),
-        "streaming_update": None if stream is None else dict(stream.last_update),
-    }
 
 
 def _statistics(values):
@@ -112,7 +94,6 @@ class _SphereReplay:
         self.example, self.radius, self.speed, self.cuts = example, radius, speed, cuts
         self.frame = 0
         self.original_cut = example.cut_sphere
-        self.graph = example.graph
         points = example.reference_positions + np.asarray((0.0, 0.0, example.args.drop_height))
         lower, upper = points.min(axis=0), points.max(axis=0)
         self.origin = np.asarray(
@@ -133,9 +114,8 @@ class _SphereReplay:
         # must retain real wall time inside the example's transaction.
         began = perf_counter()
         with patch.object(_soft_baymax, "perf_counter", perf_counter):
-            with wp.ScopedTimer("spherical_cut", print=False, use_nvtx=False):
-                accepted = self.original_cut(start, end, radius)
-                wp.synchronize_device(self.example.device)
+            accepted = self.original_cut(start, end, radius)
+            wp.synchronize_device(self.example.device)
         elapsed = 1000 * (perf_counter() - began)
         self.cuts.append(
             {
@@ -149,7 +129,7 @@ class _SphereReplay:
                 "fragments": self.example.fragment_count,
                 "surface_triangles": self.example._surface_count,
                 "revision": self.example.cut_revision,
-                "physics_graph_reused": self.example.graph is self.graph,
+                "physics_graph_reused": False,
                 "start": np.asarray(start).tolist(),
                 "end": np.asarray(end).tolist(),
                 "radius": radius,
@@ -179,12 +159,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--frames", type=int, default=300)
     parser.add_argument("--warmup", type=int, default=10)
-    parser.add_argument(
-        "--solver",
-        choices=tuple(EXAMPLES),
-        default="cg",
-        help="The example that is measured: soft_baymax_cg or soft_baymax_neural.",
-    )
+    parser.add_argument("--solver", choices=("neural",), default="neural")
     parser.add_argument(
         "--substeps", type=int, default=None, help="Substeps per frame; left out, the default of the solver."
     )
@@ -192,23 +167,20 @@ def main(argv=None):
         "--solver_iterations",
         type=int,
         default=None,
-        help="Cap of CG iterations or network iterations per substep; left out, the default of the solver.",
+        help="Network iterations per substep; left out, the default of the solver.",
     )
     parser.add_argument(
         "--self_collision",
         action="store_true",
-        help="Run the example with --self-collision, in place of --no-self-collision. With --solver neural "
-        "every sample then reports the pairs that the solver tracks and those that full rows dropped.",
+        help="Enable self-collision and report tracked and dropped contact pairs in each sample.",
     )
-    parser.add_argument("--profile", action="store_true", help="Mark the measured loop for Nsight Systems capture.")
+    parser.add_argument("--profile", action="store_true", help="Legacy profiler flag; unsupported on this build.")
     parser.add_argument("--no_cuts", action="store_true")
     parser.add_argument(
         "--cuts_at_start",
         action="store_true",
-        help="Apply the line strokes one after the other before the first frame, to the undeformed body, "
-        "so that every solver cuts the same material.",
+        help="Apply the line strokes to the undeformed body before the first frame.",
     )
-    parser.add_argument("--legacy", action="store_true", help="Compare with full sparse reconstruction after cuts.")
     parser.add_argument("--validate_every_frame", action="store_true")
     parser.add_argument(
         "--interpenetration",
@@ -221,6 +193,8 @@ def main(argv=None):
     parser.add_argument("--sphere_speed", type=float, default=1.0, help="Sphere advance [diameters/s].")
     parser.add_argument("--output", type=Path, default=Path("/tmp/fem_cut.json"))
     args = parser.parse_args(argv)
+    if args.profile:
+        parser.error("--profile is unavailable on CPU/Metal; omit it to measure synchronized frame times")
     if args.frames < 1 or args.warmup < 0:
         parser.error("frames must be positive and warmup must be nonnegative")
     if (
@@ -228,13 +202,11 @@ def main(argv=None):
         or min(args.sphere_radius, args.sphere_speed) <= 0
     ):
         parser.error("sphere radius and speed must be positive and finite")
-    if args.legacy and args.solver != "cg":
-        parser.error("--legacy compares the sparse matrix updates of SolverFEM and needs --solver cg")
     if args.cuts_at_start and (args.cutter != "line" or args.no_cuts):
         parser.error("--cuts_at_start applies the line strokes: it needs --cutter line and no --no_cuts")
     wp.init()
     viewer = ViewerNull()
-    Example, neural, arguments = EXAMPLES[args.solver], args.solver == "neural", []
+    arguments = []
     if args.substeps is not None:
         arguments += ["--substeps", str(args.substeps)]
     if args.solver_iterations is not None:
@@ -242,20 +214,16 @@ def main(argv=None):
     options = Example.create_parser().parse_args(
         arguments
         + ["--self-collision" if args.self_collision else "--no-self-collision"]
-        + (["--no-streaming_topology"] if args.legacy else [])
         + (["--gravity", "0", "--cutter_mode", "sphere"] if args.cutter == "sphere" else [])
     )
     started = perf_counter()
     example = Example(viewer, options)
     wp.synchronize_device(example.device)
     setup_ms = (perf_counter() - started) * 1000
-    # The sparse matrix belongs to SolverFEM; the neural solver has none.
-    initial_matrix = None if neural else matrix_info(example.solver)
     interpenetration = _load_interpenetration() if args.interpenetration else None
     fragment_geometry = None if interpenetration is None else interpenetration.FragmentGeometry()
     times, cuts, samples, epochs = [], [], [], {}
     control_times, total_times = [], []
-    initial_graph = example.graph
     replay = _SphereReplay(example, args.sphere_radius, args.sphere_speed, cuts) if args.cutter == "sphere" else None
     strokes = {
         30: _stroke(2, 0.3, (-0.12, -1.0), (0.12, 1.0)),
@@ -265,16 +233,13 @@ def main(argv=None):
     # Frame -> the strokes applied before it, in this order.
     sequence = {0: list(strokes.values())} if args.cuts_at_start else {frame: [s] for frame, s in strokes.items()}
     failure = ""
-    if args.profile:
-        wp.cuda_profiler_start()
     try:
         for frame in range(args.frames):
             frame_cut_start = len(cuts)
             control_ms = 0.0
             if replay is not None and not args.no_cuts:
                 start = perf_counter()
-                with wp.ScopedTimer("sphere_control", print=False, use_nvtx=False):
-                    replay.advance(frame, release=frame == args.frames - 1)
+                replay.advance(frame, release=frame == args.frames - 1)
                 wp.synchronize_device(example.device)
                 control_ms = 1000 * (perf_counter() - start)
                 if example.cut_error:
@@ -284,8 +249,7 @@ def main(argv=None):
                 example.test_final()
                 previous_revision = example.cut_revision
                 start = perf_counter()
-                with wp.ScopedTimer("finite_cut", print=False, use_nvtx=False):
-                    accepted = example.cut(stroke)
+                accepted = example.cut(stroke)
                 wp.synchronize_device(example.device)
                 cuts.append(
                     {
@@ -299,28 +263,22 @@ def main(argv=None):
                         "error": example.cut_error,
                         "fragments": example.fragment_count,
                         "revision": example.cut_revision,
-                        "physics_graph_reused": example.graph is initial_graph,
+                        "physics_graph_reused": False,
                     }
                 )
-                if not neural:
-                    cuts[-1]["matrix"] = matrix_info(example.solver)
                 control_ms += cuts[-1]["wall_ms"]
                 print(json.dumps({"cut": cuts[-1]}), flush=True)
                 if not accepted or example.cut_revision != previous_revision + 1:
                     reason = example.cut_error or "stroke missed the current material or published no topology change"
                     raise RuntimeError(f"Intended cut at frame {frame} did not commit: {reason}")
             start = perf_counter()
-            with wp.ScopedTimer("physics_frame", print=False, use_nvtx=False):
-                if replay is None:
-                    example.step()
-                else:
-                    # Input was already replayed above. This is the same
-                    # physics portion of Example.step, without a second clock.
-                    if example.graph is None:
-                        example.simulate()
-                    else:
-                        wp.capture_launch(example.graph)
-                    example.sim_time += example.frame_dt
+            if replay is None:
+                example.step()
+            else:
+                # Input was already replayed above. Run the physics without a second clock.
+                example._prepare_frame()
+                example.simulate()
+                example.sim_time += example.frame_dt
             wp.synchronize_device(example.device)
             times.append(1000 * (perf_counter() - start))
             control_times.append(control_ms)
@@ -358,35 +316,32 @@ def main(argv=None):
                         "frame": frame,
                         "min_J": float(determinant.min()) if len(determinant) else None,
                         "max_J": float(determinant.max()) if len(determinant) else None,
-                        # The lowest surface point [m]: the floors of the two solvers let the body sink differently.
+                        # The lowest surface point [m].
                         "min_z": float(skin[:, 2].min()) if len(skin) else None,
                         "max_speed": float(np.linalg.norm(example.state_0.particle_qd.numpy(), axis=1).max()),
                         "mass": float(example.model.cut_physical_mass.numpy().sum()),
                         "surface_triangles": example._surface_count,
                     }
                 )
-                if neural:
-                    # Root mean square over the active particles of the gradient [N] of the last step's potential.
-                    samples[-1]["residual"] = example.solver.residual()
-                    if example.solver.contact is not None:
-                        detector = example.solver.contact.detector
-                        example._count_dropped_pairs()
-                        samples[-1]["self_contact"] = {
-                            # Vertex-triangle and edge-edge pairs of the last detection.
-                            "tracked_pairs": [
-                                int(detector.vt_count.numpy().sum()),
-                                int(detector.ee_count.numpy().sum()),
-                            ],
-                            "fullest_rows": [
-                                int(detector.vt_count.numpy().max()),
-                                int(detector.ee_count.numpy().max()),
-                            ],
-                            # Pairs that full rows dropped since the start; the surface is not guarded there.
-                            "dropped_pairs": list(example.dropped_pairs),
-                            "pair_list_overflow": example.solver.pair_list_overflow(),
-                        }
-                else:
-                    samples[-1]["contact_rows"] = example.contact.active_rows.numpy().tolist()
+                # Root mean square over the active particles of the gradient [N] of the last step's potential.
+                samples[-1]["residual"] = example.solver.residual()
+                if example.solver.contact is not None:
+                    detector = example.solver.contact.detector
+                    example._count_dropped_pairs()
+                    samples[-1]["self_contact"] = {
+                        # Vertex-triangle and edge-edge pairs of the last detection.
+                        "tracked_pairs": [
+                            int(detector.vt_count.numpy().sum()),
+                            int(detector.ee_count.numpy().sum()),
+                        ],
+                        "fullest_rows": [
+                            int(detector.vt_count.numpy().max()),
+                            int(detector.ee_count.numpy().max()),
+                        ],
+                        # Pairs that full rows dropped since the start; the surface is not guarded there.
+                        "dropped_pairs": list(example.dropped_pairs),
+                        "pair_list_overflow": example.solver.pair_list_overflow(),
+                    }
                 samples[-1]["J_by_fraction"] = _volume_ratio_by_fraction(
                     determinant, example.model.cut_volume_fractions.numpy()[: example.fragment_count]
                 )
@@ -399,8 +354,6 @@ def main(argv=None):
     except Exception as error:
         failure = f"{type(error).__name__}: {error}"
     finally:
-        if args.profile:
-            wp.cuda_profiler_stop()
         axis_hit = None if replay is None else example._pick_cut_surface(replay.origin, replay.direction)
         warm = np.asarray(times[args.warmup :] or times)
         for epoch in epochs.values():
@@ -427,8 +380,6 @@ def main(argv=None):
             "self_collision": bool(options.self_collision),
             "substeps": options.substeps,
             "solver_iterations": options.solver_iterations,
-            "cg_iterations": options.solver_iterations,
-            "streaming_topology": None if neural else bool(options.streaming_topology),
             "cuts_at_start": args.cuts_at_start,
             "cutter": args.cutter,
             "gravity": options.gravity,
@@ -438,9 +389,8 @@ def main(argv=None):
             "sphere_axis_clear": axis_hit is None if replay is not None else None,
             "sphere_ray_origin": replay.origin.tolist() if replay is not None else None,
             "sphere_direction": replay.direction.tolist() if replay is not None else None,
-            "physics_graph_captured": initial_graph is not None,
-            "physics_graph_reused": example.graph is initial_graph,
-            "initial_matrix": initial_matrix,
+            "physics_graph_captured": False,
+            "physics_graph_reused": False,
             "validated_every_frame": args.validate_every_frame,
             "frames_completed": len(times),
             "step_ms": (
@@ -478,18 +428,9 @@ def main(argv=None):
                 "rendering, reporting and validation downloads are excluded. Sphere motion uses deterministic "
                 "1/60 s clock intervals; release publishes only the already displayed segment."
                 if replay is not None
-                else "Synchronized headless physics; cut wall times include geometry and publication into the existing physics graph."
+                else "Synchronized headless physics; cut wall times include geometry and solver construction for the changed model."
             ),
         }
-        if neural:
-            # The cap of CG iterations and the sparse matrix belong to SolverFEM.
-            for key in ("cg_iterations", "streaming_topology", "initial_matrix"):
-                del report[key]
-            if replay is None:
-                report["timing_scope"] = (
-                    "Synchronized headless physics; cut wall times include geometry, the solver built for the "
-                    "changed model and its newly recorded physics graph."
-                )
         args.output.write_text(json.dumps(report, indent=2) + "\n")
         print(json.dumps(report), flush=True)
         viewer.close()

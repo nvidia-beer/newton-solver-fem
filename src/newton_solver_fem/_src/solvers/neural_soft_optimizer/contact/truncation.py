@@ -10,7 +10,6 @@ import numpy as np
 import warp as wp
 
 from . import parallel
-from .detection import pair_threads
 from .separators import MIN_PLANE_SHARE, ee_division_plane, pair_separation_eps, plane_truncation_t, vt_division_plane
 
 _FP32_EPS = wp.constant(1.1920929e-7)
@@ -191,10 +190,8 @@ def _truncate_pairs(
     gamma: float,
     fraction: wp.array[float],
 ):
-    # The launch has ``threads`` threads, see detection.pair_threads. Thread k takes the entries k, k + threads,
-    # ... of the pair list: one pair at most on CUDA while the list holds no more pairs than the launch has
-    # threads, and the whole list in the single thread of the CPU. Every fraction is a minimum over the planes
-    # of its vertex, which no order of the pairs changes.
+    # Worker k takes entries k, k + threads, ... . Each vertex reduces its bounds by minimum,
+    # independent of the order of the pairs.
     thread = wp.tid()
     listed = pair_count[0]
     if listed <= pairs.shape[0]:
@@ -348,8 +345,6 @@ class DivideAndTruncate:
     surface's filters exclude, a pair dropped from a row that overflowed, and a pair for which no axis certifies
     a positive gap, which is left unconstrained. Momentum and energy are not preserved.
 
-    On CUDA both methods allocate nothing and read nothing back, so they may be recorded in a CUDA graph.
-
     Args:
         surface: Contact surface with ``vertex_count`` (V), ``faces`` (F,) vec3i, ``edges`` (E,) vec2i,
             ``vertices`` (S,) int32 and ``is_surface`` (V,) int32.
@@ -439,11 +434,9 @@ class DivideAndTruncate:
         else:
             self._pairs = wp.zeros(0, dtype=wp.vec2i, device=self.device)
             self._pair_count = wp.ones(1, dtype=wp.int32, device=self.device)
-        # Launch dimension of _truncate_pairs: for the entries of the list or for the rows, whichever are more,
-        # because the rows are read whenever the list had no room for the pairs of a detection. A surface without
-        # primitives has no pair, and a launch of no thread is none.
+        # A surface without primitives needs no pair projection.
         rows = surface.vertices.shape[0] + surface.edges.shape[0]
-        self._pair_threads = pair_threads(max(self._pairs.shape[0], rows), self.device) if rows > 0 else 0
+        self._pair_threads = int(rows > 0)
 
         # The mean is reduced in float64 in levels of _MEAN_FAN_IN terms, in a fixed order: blocks of consecutive
         # vertices, then blocks of consecutive sums until at most _MEAN_FAN_IN are left for one thread. A thread

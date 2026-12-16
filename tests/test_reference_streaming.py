@@ -3,7 +3,6 @@
 
 """Persistent tetrahedral assembly matches complete reconstruction after cuts."""
 
-import os
 import unittest
 
 import newton
@@ -105,7 +104,7 @@ def _matrix_pointers(matrix):
     return tuple(array.ptr for array in (matrix.offsets, matrix.columns, matrix.values))
 
 
-def _captured_pointers(solver):
+def _storage_pointers(solver):
     return (
         *_matrix_pointers(solver.A_bsr),
         *_matrix_pointers(solver._streaming.compact_matrix),
@@ -149,6 +148,7 @@ class TestLinearFEMStreaming(unittest.TestCase):
         solver = _solver(model, weights, streaming=True)
         positions = _deformed(model)
         solver.refresh_tangent(positions)
+        pointers = _storage_pointers(solver)
         self._check_matrix(solver, positions, _INITIAL)
 
         _edit(model, weights, _SPLIT)
@@ -173,18 +173,12 @@ class TestLinearFEMStreaming(unittest.TestCase):
         self.assertEqual(solver._streaming.last_update["active_elements"], 0)
         state, output = model.state(), model.state()
         solver.step(state, output, model.control(), None, solver.dt)
+        self.assertEqual(_storage_pointers(solver), pointers)
         np.testing.assert_array_equal(output.particle_q.numpy(), state.particle_q.numpy())
         np.testing.assert_array_equal(output.particle_qd.numpy(), 0.0)
 
     def test_split_shuffled_lineage_shared_edge_removal_cpu(self):
         self._check_split_and_removal("cpu")
-
-    @unittest.skipUnless(
-        os.environ.get("NEWTON_TEST_DEVICE", "cpu").startswith("cuda") and wp.is_cuda_available(),
-        "Set NEWTON_TEST_DEVICE=cuda:0 for CUDA",
-    )
-    def test_split_shuffled_lineage_shared_edge_removal_cuda(self):
-        self._check_split_and_removal("cuda:0")
 
     def test_moved_unchanged_tet_refreshes_current_tangent(self):
         model, weights = _model("cpu")
@@ -240,37 +234,6 @@ class TestLinearFEMStreaming(unittest.TestCase):
         with self.assertRaises(ValueError):
             solver.refresh_topology(positions, element_sources=_sources("cpu", (_CAPACITY, 1)))
         np.testing.assert_array_equal(_dense(solver.A_bsr), expected)
-
-    @unittest.skipUnless(
-        os.environ.get("NEWTON_TEST_DEVICE", "cpu").startswith("cuda") and wp.is_cuda_available(),
-        "Set NEWTON_TEST_DEVICE=cuda:0 for CUDA",
-    )
-    def test_original_capture_replays_after_multiple_edits(self):
-        device = "cuda:0"
-        model, weights = _model(device)
-        solver = _solver(model, weights, streaming=True)
-        state, output = model.state(), model.state()
-        wp.copy(state.particle_q, _deformed(model))
-        state.particle_qd.assign(state.particle_q.numpy() * (0.1, -0.05, 0.02))
-        control = model.control()
-        solver.refresh_tangent(state.particle_q)
-        solver.step(state, output, control, None, solver.dt)
-        pointers = _captured_pointers(solver)
-        with wp.ScopedCapture(device=device) as capture:
-            solver.refresh_tangent(state.particle_q)
-            solver.step(state, output, control, None, solver.dt)
-        for records, sources in ((_SPLIT, (1, 0, 0)), (_SPLIT[:2], (0, 1))):
-            _edit(model, weights, records)
-            solver.refresh_topology(state.particle_q, element_sources=_sources(device, sources))
-            wp.capture_launch(capture.graph)
-            reference_model, reference_weights = _model(device, records)
-            reference = _solver(reference_model, reference_weights)
-            expected = reference_model.state()
-            reference.refresh_tangent(state.particle_q)
-            reference.step(state, expected, reference_model.control(), None, reference.dt)
-            self.assertEqual(pointers, _captured_pointers(solver))
-            np.testing.assert_allclose(output.particle_q.numpy(), expected.particle_q.numpy(), rtol=2e-5, atol=2e-6)
-            np.testing.assert_allclose(output.particle_qd.numpy(), expected.particle_qd.numpy(), rtol=1e-4, atol=2e-5)
 
 
 if __name__ == "__main__":

@@ -121,6 +121,8 @@ class PlaneContact:
             raise ValueError("Plane height must be finite and stiffness finite and nonnegative")
         if reference_q.dtype != wp.vec3 or reference_q.ndim != 1:
             raise ValueError("Plane contact requires a one-dimensional vec3 reference position array")
+        if not reference_q.device.is_cpu:
+            raise ValueError("Plane contact requires CPU positions")
         self.device = reference_q.device
         self.height, self.surface_stiffness = float(height), float(stiffness)
         lumped = _lumped_areas(reference_q.numpy().astype(np.float64), np.asarray(surface_triangles))

@@ -17,6 +17,13 @@ from .knife import (
 )
 
 
+def cpu_device(device):
+    """Resolve a cutting device before allocating any of the geometry buffers."""
+    if device is not None and str(device) != "cpu":
+        raise ValueError(f"Cutting requires a CPU device, got {device!r}")
+    return wp.get_device("cpu")
+
+
 @wp.struct
 class FragmentArrays:
     parent: wp.array[int]
@@ -44,7 +51,7 @@ class FragmentDevice:
     def __init__(self, capacity, *, device, vertex_capacity=32, face_capacity=32):
         if min(capacity, vertex_capacity, face_capacity) < 4:
             raise ValueError("fragment, vertex and face capacities must be at least four")
-        self.device = wp.get_device(device)
+        self.device = device = cpu_device(device)
         self.capacity, self.vertex_capacity, self.face_capacity = capacity, vertex_capacity, face_capacity
         arrays = FragmentArrays()
         for name in ("parent", "source", "created", "vertex_count", "face_count"):
@@ -77,7 +84,7 @@ class FragmentDevice:
             setattr(self, name, getattr(arrays, name))
 
     def upload(self, fragments, nodes, positions, elements):
-        """Initialize or restore geometry outside a graph; never called per cut."""
+        """Initialize or restore geometry; never called per cut."""
         if len(fragments) > self.capacity:
             raise ValueError("fragment capacity exceeded")
         values = {
@@ -141,10 +148,10 @@ class FragmentDevice:
         self.error.zero_()
 
     def download(self, original_interfaces=None):
-        """Diagnostic CPU snapshot; the captured cutting path does not use this."""
+        """Diagnostic snapshot, not used during cutting."""
         count = int(self.count.numpy()[0])
         if int(self.error.numpy()[0]):
-            raise ValueError("GPU fragment edit exceeded its geometric capacity or failed validation")
+            raise ValueError("Fragment edit exceeded its geometric capacity or failed validation")
         original_interfaces = self.original_interfaces if original_interfaces is None else original_interfaces
         values = {
             name: getattr(self, name).numpy()[:count]

@@ -136,7 +136,7 @@ class CutAdjacency:
     Original interfaces have at most two incident parent tetrahedra. Auxiliary
     interfaces are local to one parent, and cut faces never connect material.
 
-    Initialize once before graph capture. :meth:`propose` and :meth:`commit`
+    Initialize once before the first edit. :meth:`propose` and :meth:`commit`
     only launch kernels on persistent buffers. A proposal does not change the
     accepted cache; call ``commit`` after the complete geometry/mechanics edit
     succeeds. Results use the wrapped adjacency's existing edge/count/overflow
@@ -160,9 +160,7 @@ class CutAdjacency:
         self._maximum_parent = int(parents.max()) if parents.size else -1
 
     def initialize(self, geometry, rest, elements):
-        """Build and retain the initial complete adjacency before graph capture."""
-        if self.device.is_capturing:
-            raise RuntimeError("Initialize cut adjacency before graph capture")
+        """Build and retain the initial complete adjacency."""
         if self.accepted_parents is not None:
             raise RuntimeError("Cut adjacency is already initialized")
         if self._maximum_parent >= elements.shape[0]:
@@ -178,8 +176,8 @@ class CutAdjacency:
         self.commit()
 
     def _stage(self, geometry):
-        # Different captured line/sphere graphs may use different geometry
-        # buffers. Record the chosen metadata on the device during each replay.
+        # Line and sphere edits may use different geometry buffers.
+        # Stage the metadata of the current proposal.
         wp.launch(
             _stage_metadata,
             geometry.capacity,

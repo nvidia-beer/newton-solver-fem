@@ -21,7 +21,7 @@ constant. FISTA extrapolation supplies acceleration in this fixed metric.
 The gradient restart criterion (y-lambda_new)^T D (lambda_new-lambda_old)
 resets extrapolation when it points uphill, preventing persistent oscillation
 on coupled active rows. The restart update also clears the nodal correction
-and reduction buffers; the launch structure stays fixed for CUDA graph capture.
+and reduction buffers.
 Internal rows retain equal-and-opposite impulses and mass-weighted momentum;
 fixed nodes supply external reactions. Tangential motion is unconstrained.
 
@@ -253,8 +253,8 @@ class CutContactProjection:
 
     ``sample_stiffness`` marks geometrically available rows before the force
     predictor disables inactive penalties. ``row_offset`` excludes floor rows.
-    Multipliers reset for every call, while all work buffers retain storage for
-    capture. The default 128 accelerated iterations remain a finite budget.
+    Multipliers reset for every call; work buffers are reused.
+    The default 128 accelerated iterations remain a finite budget.
     ``multipliers`` contains the accepted nonnegative dual solution; the final
     extrapolation coefficient is zero. ``maximum_violation`` reports the
     remaining linear row violation of the reconstructed float32 positions;

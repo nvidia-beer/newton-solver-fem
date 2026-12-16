@@ -30,7 +30,6 @@ fixture = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(fixture)
 
 DEVICE = fixture.DEVICE
-ON_CUDA = fixture.ON_CUDA
 CONTACT_RADIUS = fixture.CONTACT_RADIUS
 DT = 1.0 / 120.0
 # The weights that the examples step with.
@@ -321,7 +320,7 @@ class TestRestingPieces(unittest.TestCase):
         self.assertLess(np.abs(force.sum(axis=0)).max(), 1.0e-5 * scale)
         carried = force[upper].sum(axis=0)
         # The piece is at rest, so the pair forces balance its weight up to what the five iterations of a step
-        # leave of the gradient. Measured: 1.0002 of the weight on the CPU and 0.99994 on CUDA, and 0.2 % of it
+        # leave of the gradient. Measured: 1.0002 of the weight up the vertical, and 0.2 % of it
         # along the floor.
         self.assertAlmostEqual(carried[2] / weight, 1.0, delta=0.03)
         self.assertLess(np.abs(carried[:2]).max(), 0.03 * weight)
@@ -379,7 +378,7 @@ class TestSlidingPieces(unittest.TestCase):
         moved = offset() - start
         audit = body.contact_surface.audit(body.state.particle_q, radius=AUDIT_RADIUS)
         # Measured on the CPU: the centre of the upper piece is 14.4 mm off that of the lower one along the
-        # floor after this second (14.3 and 14.7 mm in two runs on CUDA), at 9.5 mm/s and rising, and has
+        # floor after this second, at 9.5 mm/s and rising, and has
         # left the lower piece after 2.3 s. The pair forces on it along the floor, 0.1 to 0.5 % of its weight,
         # gave 83 % of the impulse that moved it and the iterations the rest; nothing was shortened and
         # nothing crossed. The bound is twice the way.
@@ -398,8 +397,7 @@ class TestFallingPieces(unittest.TestCase):
     """
 
     def setUp(self):
-        # The runs that are compared step one body: on CUDA the cutter numbers the fragments of two bodies
-        # differently, and the sums of floats over them then run in another order.
+        # Reuse the body to keep fragment indices and summation order fixed.
         self.body, _ = sliced_block(lift=0.05)
         self.start = host(self.body.state)
 
@@ -535,21 +533,6 @@ class TestCollidingPieces(unittest.TestCase):
         for (q, qd), (q_again, qd_again) in zip(first, second, strict=True):
             self.assertEqual(q.tobytes(), q_again.tobytes())
             self.assertEqual(qd.tobytes(), qd_again.tobytes())
-
-    @unittest.skipUnless(ON_CUDA, "CUDA graph capture requires a CUDA device")
-    def test_replays_of_a_recorded_frame_equal_eager_steps_bit_for_bit(self):
-        _, eager = self.collide()
-        solver = self.solver()
-        body = self.body
-        with wp.ScopedCapture(device=DEVICE) as capture:
-            for _ in range(2):
-                solver.step(body.state, body.state, None, None, DT)
-        for q, qd in eager:
-            wp.capture_launch(capture.graph)
-            replayed_q, replayed_qd = host(body.state)
-            self.assertEqual(replayed_q.tobytes(), q.tobytes())
-            self.assertEqual(replayed_qd.tobytes(), qd.tobytes())
-        self.assertEqual(solver.contact_overflow(), (0, 0))
 
 
 if __name__ == "__main__":

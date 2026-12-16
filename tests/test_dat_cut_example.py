@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The cutting example gives the neural soft optimizer self-contact on the cut body unless ``--no-self-collision``.
 
-The body is a cube of six tetrahedra in place of the Baymax of the example, so the checks run on any device;
-the hold on the sliced Baymax itself runs on CUDA.
+The body is a cube of six tetrahedra in place of the Baymax of the example.
 """
 
 import dataclasses
@@ -23,7 +22,6 @@ from newton_solver_fem.examples import _soft_baymax
 from newton_solver_fem.examples import example_soft_baymax_neural as cutting
 
 DEVICE = os.environ.get("NEWTON_TEST_DEVICE", "cpu")
-ON_CUDA = wp.get_device(DEVICE).is_cuda
 SETTINGS = cutting.SELF_CONTACT
 # The cube starts with its lower face this far above the floor [m].
 DROP = 0.01
@@ -216,68 +214,6 @@ class TestNeuralCutSelfContact(unittest.TestCase):
             example.state_0.particle_q.assign(moved)
             with self.assertRaisesRegex(AssertionError, "left the scene"):
                 example.test_final()
-
-
-@unittest.skipUnless(ON_CUDA, "Baymax takes seconds per frame on the CPU")
-class TestHoldOnSlicedBaymax(unittest.TestCase):
-    """A hold lifts the piece of a sliced Baymax that it grips; the other piece stays on the floor."""
-
-    # Frames in which Baymax comes to rest on the floor, between the hold and the slice, and after the lift.
-    REST, HELD, LIFTED = 150, 10, 40
-    # The target of the hold jumps up by this much [m].
-    LIFT = 0.15
-
-    def test_a_lifted_hold_leaves_the_piece_it_does_not_grip_on_the_floor(self):
-        args = cutting.Example.create_parser().parse_args(["--self-collision"])
-        with wp.ScopedDevice(DEVICE):
-            viewer = ViewerNull()
-            try:
-                example = cutting.Example(viewer, args)
-                for _ in range(self.REST):
-                    example.step()
-                count = len(example.reference_positions)
-                mass = example.model.cut_physical_mass.numpy().astype(np.float64)
-                q = example.state_0.particle_q.numpy().astype(np.float64)
-                centre = mass[:count] @ q[:count] / mass[:count].sum()
-                top = float(q[:count, 2].max())
-                origin = np.array((centre[0], centre[1], top + 1.0), dtype=np.float32)
-                point = example._begin_pick(origin, np.array((0.0, 0.0, -1.0), dtype=np.float32))
-                self.assertIsNotNone(point)
-                for _ in range(self.HELD):
-                    example.step()
-                self.assertTrue(example.cut(horizontal_blade(float(centre[2]), reach=1.0)))
-                labels = example.cutter.material_components.numpy()[: example.fragment_count]
-                nodes = example.model.tet_indices.numpy()[: example.fragment_count]
-                pieces = [np.unique(nodes[labels == label]) for label in np.unique(labels)]
-                self.assertEqual(len(pieces), 2)
-                anchors = np.unique(example.holds.nodes.numpy()[example.holds.enabled.numpy() != 0])
-                held = [piece for piece in pieces if np.isin(anchors, piece).all()]
-                free = [piece for piece in pieces if not np.isin(anchors, piece).any()]
-                self.assertEqual((len(held), len(free)), (1, 1))
-                held, free = held[0], free[0]
-                example.step()
-                start = example.state_0.particle_q.numpy().astype(np.float64)
-                target = np.asarray(point, dtype=np.float32) + np.array((0.0, 0.0, self.LIFT), dtype=np.float32)
-                example._move_pick(target)
-                rises, highest = [], []
-                for _ in range(self.LIFTED):
-                    example.step()
-                    q = example.state_0.particle_q.numpy().astype(np.float64)
-                    rises.append(float(np.median(q[free, 2] - start[free, 2])))
-                    highest.append(float(q[np.concatenate((held, free)), 2].max()))
-                mass = example.model.cut_physical_mass.numpy().astype(np.float64)
-                lifted = float(mass[held] @ (q[held, 2] - start[held, 2]) / mass[held].sum())
-                # Measured in 48 runs of 2 s with holds that jump, are dragged or stay: the nodes of the piece
-                # without a hold rise by at most 1.9 mm in the median, and the highest node of the body reaches
-                # 0.455 m. Without the rest exclusion of the example, in 13 such runs with this jump, the body
-                # left the scene in 5, 20 to 92 m up, and the same nodes rose by 17 to 113 mm in the other 8.
-                self.assertLess(max(rises), 0.005)
-                self.assertLess(max(highest), top + self.LIFT + 0.05)
-                # The held piece follows its hold: measured, its centre has risen 125 mm by then.
-                self.assertGreater(lifted, 0.1)
-                example.test_final()
-            finally:
-                viewer.close()
 
 
 if __name__ == "__main__":

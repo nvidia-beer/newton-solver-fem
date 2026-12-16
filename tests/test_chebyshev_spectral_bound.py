@@ -14,32 +14,28 @@ from newton_solver_fem._src.solvers.fem.chebyshev import ChebyshevJacobi
 
 
 class ChebyshevSpectralBoundTests(unittest.TestCase):
-    def test_captured_refresh_uses_both_live_bounds(self):
+    def test_refresh_updates_both_live_bounds_in_place(self):
         device = wp.get_device(os.environ.get("NEWTON_TEST_DEVICE", "cpu"))
-        if not device.is_cuda:
-            self.skipTest("CUDA graph replay requires CUDA")
         rng = np.random.default_rng(44)
         count, matrix, inverse = grid_system(4, rng, device)
-        captured = ChebyshevJacobi(aslinearoperator(matrix), inverse, degree=4, ratio=256, device=device)
+        reused = ChebyshevJacobi(aslinearoperator(matrix), inverse, degree=4, ratio=256, device=device)
         reference = ChebyshevJacobi(aslinearoperator(matrix), inverse, degree=4, ratio=256, device=device)
         rhs = wp.array(rng.normal(size=(count, 3)), dtype=wp.vec3, device=device)
         actual, expected = wp.empty_like(rhs), wp.empty_like(rhs)
-        captured.refresh(matrix)
-        captured.matvec(rhs, actual, actual, 1.0, 0.0)
-        addresses = captured.bound.ptr, captured.coefficients.ptr
-        with wp.ScopedCapture(device=device) as capture:
-            captured.refresh(matrix)
-            captured.matvec(rhs, actual, actual, 1.0, 0.0)
+        reused.refresh(matrix)
+        reused.matvec(rhs, actual, actual, 1.0, 0.0)
+        addresses = reused.bound.ptr, reused.coefficients.ptr
         values = matrix.values.numpy()
         for scale in (1.0, 0.5, 3.0):
             matrix.values.assign(scale * values)
             rhs.assign(rng.normal(size=(count, 3)).astype(np.float32))
             reference.refresh(matrix)
             reference.matvec(rhs, expected, expected, 1.0, 0.0)
-            wp.capture_launch(capture.graph)
-            self.assertEqual(addresses, (captured.bound.ptr, captured.coefficients.ptr))
-            np.testing.assert_allclose(captured.bound.numpy(), reference.bound.numpy(), rtol=2e-6)
-            np.testing.assert_allclose(captured.coefficients.numpy(), reference.coefficients.numpy(), rtol=2e-6)
+            reused.refresh(matrix)
+            reused.matvec(rhs, actual, actual, 1.0, 0.0)
+            self.assertEqual(addresses, (reused.bound.ptr, reused.coefficients.ptr))
+            np.testing.assert_allclose(reused.bound.numpy(), reference.bound.numpy(), rtol=2e-6)
+            np.testing.assert_allclose(reused.coefficients.numpy(), reference.coefficients.numpy(), rtol=2e-6)
             np.testing.assert_allclose(actual.numpy(), expected.numpy(), rtol=2e-6, atol=1e-6)
 
     def test_bound_dominates_exact_spectrum_with_cross_blocks_and_fixed_nodes(self):

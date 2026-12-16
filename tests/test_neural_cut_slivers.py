@@ -366,34 +366,20 @@ class TestNeuralCutSlivers(unittest.TestCase):
                 else:
                     np.testing.assert_array_equal(soft.numpy(), expected)
 
-    def test_both_steps_repeat_bit_for_bit_also_in_a_recorded_graph(self):
+    def test_both_steps_repeat_bit_for_bit(self):
         model, tets, fan, squashed = squashed_fan()
         potential = IncrementalPotential(model, DT)
         first, second = vectors(squashed), vectors(squashed)
-        on_cuda = wp.get_device(DEVICE).is_cuda
-        if on_cuda:
-            with wp.ScopedCapture(device=DEVICE) as capture:
-                potential.raise_volumes(second)
-            second.assign(squashed)
         for _ in range(12):
             potential.raise_volumes(first)
-            if on_cuda:
-                wp.capture_launch(capture.graph)
-            else:
-                potential.raise_volumes(second)
+            potential.raise_volumes(second)
         self.assertGreater(determinants(first.numpy(), tets, model.tet_poses.numpy())[fan].min(), 0.049)
         self.assertEqual(first.numpy().tobytes(), second.numpy().tobytes())
 
         model, points, _, _ = cut_like_model()
         potential, x, _ = self.deformed(model, points)
         iterate, first, second = vectors(x), vectors(np.zeros_like(points)), vectors(np.zeros_like(points))
-        if on_cuda:
-            with wp.ScopedCapture(device=DEVICE) as capture:
-                potential.soft_node_steps(iterate, second)
-            second.zero_()
-            wp.capture_launch(capture.graph)
-        else:
-            potential.soft_node_steps(iterate, second)
+        potential.soft_node_steps(iterate, second)
         potential.soft_node_steps(iterate, first)
         self.assertGreater(np.abs(first.numpy()[0]).max(), 1.0e-4)
         self.assertEqual(first.numpy().tobytes(), second.numpy().tobytes())
@@ -497,8 +483,7 @@ class TestNeuralCutSlivers(unittest.TestCase):
             det = determinants(body.state.particle_q.numpy(), body.fragments, poses)[slivers]
             lowest, highest = min(lowest, det.min()), max(highest, det.max())
         # The block falls 5 cm and lands within the first 15 steps. Measured: det F of the slivers stays in 0.78
-        # to 1.10 over the 60 steps in 8 runs on CUDA and in 0.78 to 1.06 on the CPU. Without the steps of the
-        # soft nodes the largest was 1.43 to 3.2 in 9 runs on CUDA and 1.61 on the CPU, the smallest 0.35 to 0.83.
+        # to 1.06 over the 60 steps on the CPU. Without the soft node steps the maximum was 1.61.
         self.assertGreater(lowest, 0.7)
         self.assertLess(highest, 1.25)
 

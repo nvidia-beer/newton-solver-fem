@@ -14,7 +14,7 @@ def cylindrical_cut_planes(start, end, radius):
     The regular polygon is inscribed in the requested circular cross section:
     no removed point lies outside the selected radius. Its two flat end planes
     are exactly at ``start`` and ``end``. This computes tool geometry only; the
-    current tissue is intersected and clipped on the GPU.
+    cutter intersects and clips the current tissue.
     """
     start, end = np.asarray(start, dtype=np.float64), np.asarray(end, dtype=np.float64)
     if (

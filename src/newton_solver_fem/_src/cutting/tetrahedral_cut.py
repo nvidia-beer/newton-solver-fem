@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""GPU incisions and material removal for piecewise-linear virtual tetrahedra.
+"""Incisions and material removal for piecewise-linear virtual tetrahedra.
 
 Clipping changes material domains, not their affine interpolation. Each fragment
 keeps four original basis positions; disconnected regions receive exact copies.
@@ -17,7 +17,6 @@ import warp as wp
 from . import fragment_connectivity_gpu as connectivity_kernels
 from .adjacency import CutAdjacency
 from .fragment_adjacency import FragmentAdjacency
-from .fragment_connectivity_gpu import FragmentConnectivityGPU
 from .fragment_device import (
     FragmentArrays,
     FragmentDevice,
@@ -28,6 +27,7 @@ from .fragment_device import (
     _reset_lineage,
     _reset_stage,
     _validate_patch,
+    cpu_device,
 )
 from .fragment_merge import FragmentMerger
 from .knife import _knife_polygons, make_tetrahedral_fragments
@@ -210,11 +210,11 @@ def _count_changed(changed: wp.array[int], status: wp.array[int]):
         wp.atomic_add(status, 7, 1)
 
 
-class _BoundedConnectivity(FragmentConnectivityGPU):
+class _BoundedConnectivity(connectivity_kernels.FragmentConnectivityGPU):
     """Use bounded incident groups instead of a dense node-by-fragment table."""
 
     def __init__(self, elements, node_count, *, fragment_capacity, edge_capacity, max_copies, group_capacity, device):
-        self.device = wp.get_device(device)
+        self.device = cpu_device(device)
         self.node_count, self.max_copies = int(node_count), int(max_copies)
         self.fragment_capacity, self.edge_capacity = int(fragment_capacity), int(edge_capacity)
         pool_count = node_count * max_copies
@@ -269,7 +269,7 @@ class LinearCutSurface:
 
 
 class LinearTetCut:
-    """Captured local geometry edits with transactional publication.
+    """Local geometry edits with transactional publication.
 
     ``propose`` leaves published geometry unchanged. After checking metadata,
     the caller copies coordinates/velocities using ``candidate.clone_sources``,
@@ -305,7 +305,7 @@ class LinearTetCut:
         fragment_capacity = max(16, 2 * len(topology)) if fragment_capacity is None else int(fragment_capacity)
         if fragment_capacity < len(topology) or min(node_copies, group_capacity, max_patches) < 1:
             raise ValueError("capacities must be positive and contain the input mesh")
-        self.device = wp.get_device(device)
+        self.device = cpu_device(device)
         self.node_count, self.node_copies = len(points), int(node_copies)
         self.capacity, self.max_patches = fragment_capacity, int(max_patches)
         self.rest = wp.array(points, dtype=wp.vec3d, device=self.device)
@@ -385,9 +385,7 @@ class LinearTetCut:
         # The errors and counts of the last proposed edit, ``_STATUS``, gathered on the device by the edit
         # itself so that the host reads them back at once.
         self._status = wp.zeros(len(_STATUS), dtype=int, device=self.device)
-        self._graphs = {}
         self._sphere = None
-        self._sphere_graph = None
         self._pending = None
         self._interface_value = 1
         self._pending_interface_stride = 0
@@ -542,7 +540,7 @@ class LinearTetCut:
     def propose(self, positions, polygons):
         """Propose one or more finite blade polygons; return compact diagnostics.
 
-        One metadata readback occurs after the captured geometry transaction:
+        One status read follows the geometry transaction:
         the edit gathers its errors and counts on the device.
         The caller owns sparse solver rebuilding and state transfer timing.
         """
@@ -561,15 +559,8 @@ class LinearTetCut:
         self.polygons.assign(values)
         self.polygon_sizes.assign(sizes)
         wp.copy(self._input_positions, positions)
-        key = len(patches)
         while True:
-            if self.device.is_cuda:
-                if key not in self._graphs:
-                    self._capture(key)
-                graph, pending = self._graphs[key]
-                wp.capture_launch(graph)
-            else:
-                pending = self.launch(self._input_positions, len(patches))
+            pending = self.launch(self._input_positions, len(patches))
             status = self._read_status()
             error = status[0]
             if error not in (1, 2) or not self._grow_geometry(error):
@@ -609,7 +600,7 @@ class LinearTetCut:
         return self._complete_geometry(target)
 
     def prepare_sphere(self, work_capacity=256):
-        """Reserve local clipping scratch and capture an empty spherical edit.
+        """Reserve local clipping scratch and run an empty spherical edit.
 
         ``work_capacity`` is the length of the work list: the number of material fragments that the surface
         of one convex tool, a sphere or a cylinder, may cross in one edit. A fragment that lies wholly inside
@@ -625,9 +616,9 @@ class LinearTetCut:
         """Replace only local clipping storage, keeping accepted material intact."""
         from .sphere import SphereSubtractor  # noqa: PLC0415
 
-        previous = self._sphere, self._sphere_graph
-        if previous[0] is not None:
-            scratch = previous[0].scratch[0]
+        previous = self._sphere
+        if previous is not None:
+            scratch = previous.scratch[0]
             if scratch_vertex_capacity is None:
                 scratch_vertex_capacity = scratch.vertex_capacity
             if scratch_face_capacity is None:
@@ -639,20 +630,14 @@ class LinearTetCut:
                 work_capacity=work_capacity,
                 scratch_vertex_capacity=scratch_vertex_capacity,
                 scratch_face_capacity=scratch_face_capacity,
-                validate_volume=previous[0].validate_volume if previous[0] is not None else False,
+                validate_volume=previous.validate_volume if previous is not None else False,
                 device=self.device,
             )
-            self._sphere_graph = None
             self._sphere.assign((1.0e10, 1.0e10, 1.0e10), 1.0)
             self._launch_sphere()
-            if self.device.is_cuda:
-                wp.synchronize_device(self.device)
-                with wp.ScopedCapture(device=self.device) as capture:
-                    self._launch_sphere()
-                self._sphere_graph = capture.graph
             self.discard()
         except (MemoryError, RuntimeError, ValueError):
-            self._sphere, self._sphere_graph = previous
+            self._sphere = previous
             self.discard()
             raise
 
@@ -666,7 +651,7 @@ class LinearTetCut:
         else:
             return False
         self.discard()
-        names = ("geometry", "buffers", "scratch", "clipped", "adjacency", "_graphs", "_sphere", "_sphere_graph")
+        names = ("geometry", "buffers", "scratch", "clipped", "adjacency", "_sphere")
         previous = {name: getattr(self, name) for name in names}
 
         def storage(capacity):
@@ -690,10 +675,8 @@ class LinearTetCut:
             geometry.original_interfaces = self.geometry.original_interfaces
             self._run(_copy_geometry, self.capacity, [self.geometry.arrays, geometry.arrays])
             self.geometry, self.buffers, self.scratch, self.clipped = geometry, buffers, scratch, clipped
-            self.adjacency, self._graphs = adjacency, {}
-            # Accepted fragment IDs and edges are unchanged; only the projected
-            # face workspace needs replacing. Subsequent graphs use the new
-            # buffers while the existing FEM graph keeps its original arrays.
+            self.adjacency = adjacency
+            # Accepted IDs and edges remain unchanged; only the face workspace grows.
             self._cut_adjacency.adjacency = adjacency
             if self._sphere is not None:
                 self._prepare_subtractor(len(self._sphere.work))
@@ -724,19 +707,16 @@ class LinearTetCut:
     def propose_sphere(self, positions, start, end, radius):
         """Subtract a swept polyhedral sphere of radius [m] from current material.
 
-        The inscribed icosahedron follows the complete start-to-end segment;
-        tissue geometry and connectivity remain on the GPU. Publication uses
-        the same transaction as a finite line incision.
+        The inscribed icosahedron follows the complete start-to-end segment.
+        Publication uses the same transaction as a finite line incision.
 
         A sphere whose surface crosses more material fragments than the
         work list holds, 256 unless ``prepare_sphere`` reserved more, doubles
         the list until it holds them and is proposed again, as a cylinder is:
         whether a sphere is taken does not depend on the edits before it.
-        Every entry of the list reserves the scratch of fifty clipped copies
-        of a fragment, about 1.2 MiB. Where the list cannot grow, or the
-        device has less memory free than the longer list takes, the edit is
-        refused with a ``ValueError`` that names the fragments it crosses and
-        the length of the list.
+        Each entry reserves scratch for fifty clipped copies of a fragment,
+        about 1.2 MiB. If allocation fails, a ``ValueError`` reports the
+        number of fragments crossed and the length of the list.
         """
         from .sphere import spherical_sweep_planes  # noqa: PLC0415
 
@@ -748,7 +728,7 @@ class LinearTetCut:
         return self._propose_convex(positions, start, end, radius, planes)
 
     def prepare_cylinder(self, work_capacity=256):
-        """Reserve a cylindrical edit using the shared convex subtraction graph."""
+        """Reserve a cylindrical edit using the shared convex subtraction buffers."""
         self.prepare_sphere(work_capacity=work_capacity)
 
     def propose_cylinder(self, positions, start, end, radius):
@@ -756,7 +736,7 @@ class LinearTetCut:
 
         A long through-hole may touch more tetrahedra than a local sphere edit.
         If necessary, grow only clipping scratch and retry before publication.
-        Further edits within that reserve reuse the same captured graph.
+        Further edits within that reserve reuse the same buffers.
         """
         from .cylinder import cylindrical_cut_planes  # noqa: PLC0415
 
@@ -788,20 +768,11 @@ class LinearTetCut:
                         capacity *= 2
                     capacity = min(capacity, maximum)
                     self.discard()
-                    needed = capacity * self._sphere.entry_bytes
-                    if self.device.is_cuda and needed > self.device.free_memory:
-                        # On a device that shares its memory with the host, the reservation would not fail:
-                        # it would take the memory of everything else.
-                        reason = (
-                            f"a list of {capacity} entries takes {needed / 2**30:.1f} GiB, "
-                            f"and the device has {self.device.free_memory / 2**30:.1f} GiB free"
-                        )
-                    else:
-                        try:
-                            self._prepare_subtractor(capacity)
-                            continue
-                        except (MemoryError, RuntimeError) as failure:
-                            reason = f"a longer list could not be reserved ({failure})"
+                    try:
+                        self._prepare_subtractor(capacity)
+                        continue
+                    except (MemoryError, RuntimeError) as failure:
+                        reason = f"a longer list could not be reserved ({failure})"
                 self.discard()
                 raise ValueError(
                     f"the tool crosses {required} material fragments and its work list holds {held}: {reason}. "
@@ -812,33 +783,19 @@ class LinearTetCut:
 
     def _launch_convex(self, positions):
         wp.copy(self._input_positions, positions)
-        if self.device.is_cuda:
-            wp.capture_launch(self._sphere_graph)
-        else:
-            self._launch_sphere()
+        self._launch_sphere()
 
     def _convex_diagnostics(self, status):
         self._pending_interface_stride = 50 * self.capacity
         return self._diagnostics(self.buffers[0], status)
 
-    def _capture(self, patch_count):
-        self.launch(self._input_positions, patch_count)
-        wp.synchronize_device(self.device)
-        with wp.ScopedCapture(device=self.device) as capture:
-            pending = self.launch(self._input_positions, patch_count)
-        self._graphs[patch_count] = capture.graph, pending
-
     def prepare(self, patch_counts=(1, 2)):
-        """Compile and capture empty edits during setup, avoiding first-cut JIT."""
+        """Compile empty edits during setup, avoiding first-cut JIT."""
         self.polygon_sizes.zero_()
         for count in patch_counts:
             if not 1 <= count <= self.max_patches:
                 raise ValueError("knife patch count exceeds reserved capacity")
-            if self.device.is_cuda:
-                if count not in self._graphs:
-                    self._capture(count)
-            else:
-                self.launch(self._input_positions, count)
+            self.launch(self._input_positions, count)
         self.discard()
 
     @property

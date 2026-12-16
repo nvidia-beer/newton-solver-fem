@@ -48,34 +48,26 @@ evaluates its forces once; it retains the linearly implicit update.
 
 `SolverFEM.displacement_increment` exposes the solved correction in metres.
 The existing `velocity_increment` remains $d/h$ in m/s and is still the writable
-warm start used by capture snapshots. A solve converts that guess to displacement
+warm start. A solve converts that guess to displacement
 units, normalizes its own RHS when needed, and restores both physical increments
 afterward. Reset, timestep changes and topology refresh clear both increments.
 The ordinary `state_in.particle_f` workspace retains its impulse units.
 
 The omitted geometric Hessian terms make this a linearly implicit update,
 not a converged nonlinear equilibrium. Block-Jacobi Krylov solves never form
-a dense global matrix. The showcase refreshes the tangent each frame and uses
-10 substeps/50 CG iterations; cutting uses 4/30 at 60 Hz. Tet showcase/bear
-meshes also carry unique-edge springs. Hex showcase masses use a node-0/node-6
-volume estimate and per-node floor $15h\,\mathrm{kg/s}$; cutting instead
-integrates occupied volume. These example mass prescriptions differ.
+a dense global matrix. For cut cells, mass is integrated over occupied volume.
 
 The fast-path Krylov relative residual tolerance is the public
 `linear_solver_tolerance` setting, defaulting to $10^{-2}$, with zero absolute
-tolerance. Each solve retains its caller-selected iteration cap. On supported
-CUDA devices, `linear_solver_use_cuda_graph=True` and `check_every=0` use Warp's
-conditional graph loop to stop at the same residual target without a host
-synchronization per iteration. Unsupported devices or an explicit opt-out use
-the ordinary path. Persistent Krylov workspaces are allocated without running
-a discarded solve. The differentiable branch retains its separate checked
+tolerance. Each solve retains its caller-selected iteration cap.
+The differentiable branch retains its separate checked
 fixed-matrix solve contract.
 
 The non-differentiable CPU CG path exposes the same operator as one public
 Warp reduction batch spanning all scalar degrees of freedom. This avoids
 redundant lane work in the installed Warp CPU tiled reduction; the matrix,
 preconditioner, right-hand side, iteration cap and tolerance stay unchanged.
-Existing batched operators, other Krylov methods and CUDA retain their original
+Existing batched operators and other Krylov methods retain their original
 paths. Reduction order can differ, so parity is checked against the physical
 solution and true residual rather than bitwise equality.
 
@@ -94,55 +86,16 @@ and after integration; tangent/topology reassembly also restores fixed positions
 This option currently excludes differentiable stepping,
 streaming topology and component scaling; no gradient support is claimed for it.
 
-On CUDA, a separate sparse value buffer stores $PAP+I-P$ for Warp's native
-packed 3x3 sparse multiply on supported CUDA devices. Its values refresh when
-the matrix is written, including captured tangent refreshes; solve preparation
-only checks storage. Changed sparse storage rebuilds the cached operator. The original $A$ remains
-available to the predictor. The projected value buffer shares the original
-index buffers. CPU and unsupported sparse layouts retain the masked multiply.
+The CPU operator masks constrained entries during the sparse multiply;
+the predictor still has access to the original matrix.
 
 `refresh_tangent(positions, dt)` updates stiffness in place after its first
 sparse-pattern preparation. For a non-differentiable, non-streaming solver,
-changing `dt` outside tapes/capture also rebuilds mass, spring and triangle
-terms and clears the numerical velocity/displacement increments. Subsequent steps must
-use that timestep; caller-owned CUDA graphs must be recaptured. Differentiable
-and streaming solvers retain their construction-timestep contract. A changed
-model allocation requires a new solver, while same-storage sparse updates
-must preserve captured buffer lifetime.
-
-### Sparse solve acceleration
-
-The CUDA conditional CG path can solve the exact free-free submatrix $A_{ff}$
-when stationary fixed nodes exist (`linear_solver_compact=True`, the default).
-Gather/scatter operations preserve the full physical matrix for the predictor.
-CPU, host-check solves, other Krylov methods, and unsupported layouts retain the
-full projected solve. A fixed-node topology refresh rebuilds derived operators;
-recapture step graphs after such a structural change.
-
-`linear_solver_chebyshev_degree >= 2` opts into stronger preconditioning on the
-conditional CUDA CG path with `block_diag`. Without a compact solve,
-[ChebyshevJacobi](../src/newton_solver_fem/_src/solvers/fem/chebyshev.py)
-applies a fixed polynomial of $D^{-1}A$ to $D^{-1}r$. The upper spectral bound is
-the minimum of two global bounds: the block Frobenius row-sum maximum and the
-scalar absolute row-sum maximum. Fixed rows/columns are excluded. The lower end
-is the upper bound divided by `linear_solver_chebyshev_ratio` (default 256).
-Coefficients and inverse blocks refresh in place when the matrix changes.
-
-For eligible compact packed solves, a block factorized sparse approximate
-inverse is preferred: $B=G^T G$, with $G_i A_{P_iP_i}G_i^T=I$ on each row's lower
-sparsity pattern. Its factors use symmetric half-precision storage with float32
-accumulation. Patterns exceeding the supported tile size fall back to fused
-Chebyshev. The latter uses a symmetrically scaled half-precision matrix copy
-inside the preconditioner. The Krylov operator and residual remain float32;
-these approximations affect preconditioning, not the assembled physical matrix.
-Degree zero retains plain block Jacobi. Measure degree zero versus degree four
-on the actual workload before enabling stronger preconditioning.
-
-At most eight compatible nondifferentiable CG workspaces are retained across
-revisited tolerances/settings. Keys include sparse storage, projected operator,
-preconditioner, and numerical settings; explicit invalidation drops the cache.
-Streaming, component scaling, host-check solves, and taped/gradient solves do
-not use this cache. The existing checked differentiable solve is unchanged.
+changing `dt` outside a tape also rebuilds mass, spring and triangle
+terms and clears the numerical velocity/displacement increments. Subsequent
+steps must use that timestep. Differentiable and streaming solvers retain
+their construction-timestep contract. A changed model allocation requires
+a new solver.
 
 After sparse-slot preparation, Tet4 tangent evaluation also accumulates its
 blocks directly into the stored matrix, removing their separate assembly read
@@ -225,14 +178,13 @@ the largest uncut tetrahedron, rounded up to a power of two ($b=44$ and
 $1.1\cdot10^{-16}$ kg for the Baymax pool), and a positive share counts as at
 least one unit. Cached element blocks are
 subtracted/added in reserved sparse adjacency, and active rows are compacted
-without moving captured storage. Capacity failures roll back. Tiny components
+without reallocating storage. Capacity failures roll back. Tiny components
 use mass scaling; a bounded volume guard limits distortion.
 
 ### Embedded surface self-contact
 
-`soft_baymax_cg` disables self-contact by default. Pass
-`--self-collision` to enable the response and displacement guard described below;
-floor contact and the volume safeguard remain active in either mode.
+This section describes the contact API for `SolverFEM`. The neural renderer
+uses [embedded self-contact](#self-contact-of-a-cut-body) instead.
 
 `CutSurfaceContact` handles nonincident surfaces within the same connected
 piece and between separated pieces. Each triangle supplies three vertex/triangle
@@ -336,7 +288,7 @@ An approaching zero-gap pair can reduce $\alpha$ to zero. A bound on the embedde
 displacement after removing $T$, relative to the query radius, covers unqueried pairs;
 queries and anchors are refreshed every substep. Candidate traversal has no
 fixed-size pair buffer that silently discards overflow. Surface capacities and
-topology arrays remain fixed during graph replay.
+topology arrays remain fixed during each step.
 
 The original FEM sparse equation generates the proposal; a truncated state no
 longer satisfies that unconstrained equation exactly. Common scaling can damp
@@ -368,15 +320,10 @@ assembly are fixed; cut topology and contact creation are discrete. Clamps and
 contact switches have branch-local derivatives. Checked forward/transpose
 solves require $\|Ax-b\|\le2\cdot10^{-5}\|b\|+10^{-10}$; failures raise errors.
 This differentiates a converged fixed-matrix solve, not finite CG iterations.
-Use unique taped states; rebuild graphs after model changes. Ordinary untaped
+Use unique taped states and keep the model fixed. Ordinary untaped
 stepping allocates no adjoint/trajectory storage. `SolverLinearFEM` is an alias.
 
-The 1,986-node/5,354-tet bear uses 80 substeps at 60 Hz. Eight sinusoidal inputs
-produce $u_e(t)=0.3\tanh(\sum_k W_{ek}\sin(5t+2\pi k/8))$; Adam minimizes
-$\sum_n(|\bar v_y|+|\bar v_z|-\bar v_x)$ with arithmetic mean vertex velocity.
-Frame checkpoints recompute substeps during backward; display runs fresh
-inference. Material parameters stay fixed. See [validation](validation.md)
-for gradient checks, measured performance and reproducible commands.
+See [validation](validation.md) for checks and reproducible commands.
 
 ## Neural soft optimizer
 
@@ -391,6 +338,12 @@ which was released for cloth; the
 [paper mapping](papers.md#neural-deformable-optimizer-and-divide-and-truncate)
 lists what was taken over and every deliberate difference. Quantities are SI,
 positions and gradients are FP32 unless stated, and the model holds one world.
+
+Unless marked CPU or Metal, numerical case studies below are historical
+observations from earlier builds on different hardware. They explain
+algorithm choices and failure modes, not expected results on macOS.
+See [validation](validation.md#baymax-metal-inference-2026-12-16) for the
+Apple Silicon measurements and their workloads.
 
 ### Incremental potential
 
@@ -437,23 +390,21 @@ per element. It forms $F$, takes the volume term from the current edges alone
 ($\mathrm{cof}(F)D_m^{-T}=\mathrm{cof}(D_s)/(6V)$ and $J=\det D_s/(6V)$) and
 writes the four corner gradients, the columns of $VPD_m^{-T}$ and their
 negative sum, to slots of its own: corner $c$ of element $e$ of $T$ lies at
-$cT+e$, so that neighbouring threads write neighbouring memory: with the four
-corners of an element side by side the kernel took three times as long on the
-GB10. `_nodal_gradient` runs per node and adds the inertia term, the floor
+$cT+e$, so that neighbouring threads write neighbouring memory.
+`_nodal_gradient` runs per node and adds the inertia term, the floor
 term and the corner slots of the node in a stored order. One thread thus sums
 each row in a fixed order, and the gradient is bitwise repeatable on a device,
 which an atomic scatter is not. `energy` sums $G$ in float64 from the FP32
 positions through 64 partial sums and is repeatable to rounding only.
 
 FP32 positions limit how small the gradient can become. On Baymax (8,965
-nodes, 38,730 tetrahedra, $E=25$ kPa) the gradient at the rest positions is
-$2.3\cdot10^{-6}$ N at most and $3.4\cdot10^{-7}$ N in the root mean square
-for the model as the examples build it (positions rounded to single precision
-before the rest shapes are formed), and $1.1\cdot10^{-4}$ N and
-$1.6\cdot10^{-5}$ N where the rest shapes are formed from the
-double-precision positions (the body 0.2 m above the origin, `cuda:0`; the
-CPU gives $2.6\cdot10^{-6}$ N and $3.6\cdot10^{-7}$ N for the first pair and
-the same second pair). Moving every coordinate of a slightly deformed state
+nodes, 38,730 tetrahedra, $E=25$ kPa, 0.2 m above the origin), the CPU
+gradient at the rest positions was at most $2.6\cdot10^{-6}$ N, or
+$3.6\cdot10^{-7}$ N in the root mean square, with the positions rounded
+to single precision before forming the rest shapes as in the examples.
+With rest shapes formed from double-precision positions, the corresponding
+values were $1.1\cdot10^{-4}$ N and $1.6\cdot10^{-5}$ N.
+Moving every coordinate of a slightly deformed state
 by one FP32 quantum changes the float64 gradient by up to $1.4\cdot10^{-4}$ N,
 or $1.7\cdot10^{-5}$ N in the root mean square, about 80 times the arithmetic
 error of the kernels. A residual below about $10^{-5}$ N in the root mean
@@ -537,111 +488,14 @@ that moved against gravity, or a share above $\kappa$, where the drop is that
 of VBD. The factor therefore limits the feedback of the drop and does not
 remove it.
 
-The measurements are of a drop of the uncut Baymax from 0.2 m as a plain
-tetrahedral model, without the cutter, with the floor as `PlaneContact` and
-the momentum balance on (8,965 vertices, CUDA, the bundled weights) over 900
-frames; the runs of the distances to the reference further down are 180
-frames long. In a set of runs the first is that drop
-as it is, and every other run differs from it by one FP32 unit in one
-coordinate of one vertex, changed after frame 9, in the free fall, or after
-frame 37, after the landing; in the runs of the distances it is always after
-frame 9. A run of 900 frames counts as settled when no vertex is faster than
-5 mm/s after any of its last 150 frames. There are three modes: with
-self-contact; self-contact with a penalty stiffness of 0;
-and the inversion guard alone, without self-contact. $2\times5$ stands for
-2 substeps per frame of 5 iterations each, the default of
-`soft_baymax_neural`.
-
-At $2\times5$ all 33 runs settled with the factor in each of the three modes,
-and none had a vertex faster than 0.2 mm/s in the last 150 frames. Without
-the factor 23, 21 and 30 of the 33 settled; in the others the fastest vertex
-moved at 5 mm/s to 0.33 m/s and was one of five at the tip of an arm, of 0.6
-to 19 mg, among them the two lightest of the mesh, whose median vertex has
-307 mg. Four states that still moved at frame 450 without the factor came to
-rest when the factor continued them, and moved at 0.02 to 0.18 m/s in the
-last 150 frames without it. The body at rest with the factor, given a
-vertical velocity of 0.05 to 2 m/s at 21 to 283 vertices, or of 0.8 m/s at
-all of them, after frame 400, came to rest again in all 12 cases, 9 with
-self-contact and 3 with the guard alone. In six variations of the scene with
-self-contact (a drop from 0.4 m, an elastic modulus of 10 or 60 kPa, a
-damping of 2 1/s, a density of 80 kg/m³, a gravity of 1.62 m/s²) 5 of 5 runs
-each settled with the factor, and 1 to 5 of 5 without it.
-
-At other budgets the factor was not always enough. All runs settled with it
-at $1\times5$, $1\times10$, $2\times10$ and $4\times5$ in both modes with
-self-contact and at $1\times5$, $1\times10$ and $2\times10$ with the guard
-alone (12 runs each, which had all settled without it as well); at $6\times5$
-with self-contact and with the guard alone (6 runs each, of which 2 and 0
-settled without it); and in 4 of 4 runs each at $3\times5$, $2\times8$ and
-$4\times3$ with self-contact and at $3\times5$, $8\times5$, $2\times8$ and
-$2\times3$ with the guard alone. Three regimes did not come to rest:
-
-- With the inversion guard alone, 10 of 12 runs settled at $4\times5$ (3 of
-  12 without the factor) and 2 of 4 at $4\times3$ (0 of 4). The other four
-  kept a vibration of the body with the fastest vertex at 0.13 to 0.17 m/s.
-  In the one examined over frames 451 to 900, 157 vertices were faster than
-  0.02 m/s in the median, the fastest was most often one of 44 mg, and some
-  vertex had $s\ge\kappa$, and with it the drop of VBD, after 98 of the 450
-  frames.
-- With self-contact at $8\times5$, 7 of 8 runs settled (0 of 8 without the
-  factor, which moved at 0.04 m/s). The eighth moved at 0.32 m/s in the last
-  150 frames, its fastest vertices the five at the tip of the arm. Over its
-  frames 451 to 900 the largest step scale was 3.8 µm in the median, so the
-  five updates of a step can exceed the 5.3 µm of the condition above, and
-  some vertex had $s\ge\kappa$ after 254 of the 450 frames.
-- With self-contact at $2\times3$, 0 of 4 runs settled, with the factor
-  (fastest vertex at 1.0 m/s; in the run examined 8,897 of the vertices were
-  faster than 0.02 m/s in the median) or without it (0.8 to 0.9 m/s). With
-  the guard alone 4 of 4 settled at that budget.
-
-A predictor without any drop, an experiment and not an option of the solver,
-brought each of the three to rest: the vibrating state of one run at
-$4\times5$, continued from frame 450, and 2 of 2 runs each at $8\times5$ and
-$2\times3$. The drop is therefore their source, and the factor limits it
-without removing it. With $\kappa=1$, tried as a variant, all runs of the
-first two regimes settled (12, 4 and 8). The motion with it was measured in
-6 runs per mode and budget, as the mean distance to the reference of the
-next paragraph, and is given here against the distance with $\kappa=0.5$
-from there. With self-contact it was farther from the reference at each of
-the three budgets: 35.6 against 33.6 mm at $2\times5$, 117.5 against 100.4
-mm at $1\times5$ and 22.0 against 21.8 mm at $4\times5$. With the guard
-alone it was nearer at $2\times5$ and $4\times5$, 94.9 against 95.7 mm and
-42.5 against 42.8 mm, and farther at $1\times5$, 202.5 against 196.5 mm.
-Over the free fall of frames 1 to 12 at $1\times5$ it was 18.2 against 10.2
-mm with self-contact and 18.1 against 10.2 mm with the guard alone.
-
-The factor changes the motion as well. The reference is an explicit
-integration of the same drop with 1,600 steps per frame and with neither
-self-contact nor an inversion guard, so the distances compare the predictor
-with and without the factor and are not errors of the solver. The mean over
-the first 180 frames of the root mean square distance of the vertices to it,
-with the factor against without, in 8 runs at $2\times5$ and 6 at every other
-budget: with self-contact 33.6 against 34.0 mm at $2\times5$ (-0.9 %), 51.4
-against 51.0 mm at $1\times10$ (+0.8 %), 23.1 against 23.2 mm at $2\times10$
-(-0.5 %), 21.8 against 21.7 mm at $4\times5$ (+0.1 %) and 100.4 against 98.9
-mm at $1\times5$ (+1.5 %); with the guard alone, in the same order, 95.7
-against 97.6 mm (-1.9 %), 102.5 against 102.5 mm (-0.0 %), 41.7 against 41.9
-mm (-0.4 %), 42.8 against 43.8 mm (-2.1 %) and 196.5 against 192.0 mm
-(+2.3 %). At $1\times5$ the factor costs the most and gains nothing: over the
-free fall of frames 1 to 12 the distance is 10.2 against 9.6 mm (+6 %), and
-all runs settled there without it.
-
-In 22 further runs of 900 frames, 20 with the factor (both modes with
-self-contact at $2\times5$, $4\times5$, $1\times10$, $1\times5$ and
-$2\times10$) and 2 without, each checked after 249 of its frames, no pair
-crossed that Divide and Truncate protects. Between filtered neighbours, which
-it does not protect, 3 to 5 crossings were counted over the checks of three
-of the ten runs at stiffness 0, and none in the runs with the penalty. In
-these runs and in the 670 runs of the settle counts no tetrahedron was
-inverted at the end of a frame and no pair was dropped. A launch of
-`_predict` takes 0.2 µs longer with the factor (6.8 against 6.6 µs, minima of
-20,000 alternated launches each, in both of two such measurements; the median
-difference of a pair of launches was 0.16 and 0.18 µs). The time of a frame
-at rest did not resolve the factor: by minimum, 10th percentile and median of
-900 frames, the solver with the factor took 0.5 to 1.7 % longer than the one
-without when it was built first in the process and 0.4 to 1.0 % less when it
-was built second, and two builds of the solver without the factor differed by
-up to 1.1 % (other jobs kept the GPU at 95 % load).
+In a historical sensitivity study, the uncut Baymax fell from 0.2 m with
+`PlaneContact`, momentum balance and the bundled weights. Perturbing one
+coordinate by one FP32 unit changed whether the body settled. With two
+substeps of five iterations and self-contact, 33 of 33 trials settled with
+the factor and 23 without. Settling meant no vertex exceeded 5 mm/s in
+the last 150 of 900 frames. At two substeps of three iterations, none of
+four trials settled with or without the factor. These observations motivate
+the default budget but are not a stability guarantee.
 
 [The network](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/inference/network.py)
 reads nine features per vertex,
@@ -656,9 +510,7 @@ including the self-contact penalty $E_c$ and the caller's gradient terms;
 $r^-$ is the gradient at the previous iterate; $u^-$ [m] is the displacement
 that the previous iteration applied after truncation; $s_a=e^{\ell_a}$ [m] is
 the step scale of world axis $a$; and $\rho$ is the root mean square of $r$
-over the free components. Of the two sets of kernels below, the tensor-core
-kernels divide by the largest entry first, so the squares stay inside the
-FP32 range, and the FP32 kernels add the squares in float64. Dividing by
+over the free components. CPU Warp adds the squares in float64. Dividing by
 $\rho$ makes the input independent of the scale of $G$, that is of mass,
 stiffness, step size and units.
 
@@ -696,17 +548,10 @@ The network adds its increment, which is below 1, before the cap applies, so
 no component of an update exceeds $eR$ or $eL$, and the scale cannot grow
 until positions overflow.
 
-The two Warp inference classes evaluate the network on the solver's buffers
-without a copy. Both only launch kernels, allocate nothing and read nothing back, so
-`wp.ScopedCapture` records either of them together with the other kernels of a
-step in one CUDA graph, and both give the same bits when an evaluation is
-repeated. With `network="auto"`, its default, the solver takes the second
-where it applies and the first otherwise; where the native code of the second
-does not build or load, it warns with Warp's message (`RuntimeWarning`) and
-takes the first. `network="float32"` and `network="tensor_core"` ask for one
-of them, the latter raising where it cannot run, and the attribute `network`
-of the solver names the one in use. Neither needs torch. The trainer computes
-the same function in the torch module that is differentiated
+`network="auto"` (the default) and `network="float32"` both use
+`ReferenceNetwork` on the CPU. The solver's `network` attribute names the
+implementation in use. Inference does not need PyTorch. The trainer
+differentiates the corresponding PyTorch module
 ([Training](#training)).
 
 On Apple Silicon, `network="metal"` selects
@@ -747,153 +592,24 @@ The common momentum correction uses an FP32 mass-weighted reduction.
 This path does not differentiate through inference, projection or cuts.
 
 [ReferenceNetwork](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/inference/network.py)
-is written in the Warp language in FP32, on the CPU and on CUDA, and takes any
+is written in Warp in FP32, runs on the CPU and takes any
 declaration whose linear layers, the last one of the direction aside, have a
 multiple of four units. It launches one kernel per step, a linear layer
 together with the activation or the addition behind it. A thread of a linear
 layer computes four outputs for four vertices and sums them as four separate
-vectors: as one matrix the same sums took 1.6 times as long on the CPU. The
-two sums over vertices, the squares of the gradient and the pooled features,
+vectors. The two sums over vertices, the squares of the gradient and the pooled features,
 are taken per block of 128 vertices in float64 and the blocks added in index
 order.
-[TensorCoreNetwork](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/inference/tensor_core_network.py)
-serves, on CUDA devices for which Warp compiles sm_80 or newer, the
-declarations within the limits of its kernels, the bundled family at widths 32
-to 256 in steps of 32 and at any depth among them
-([A variant of the network](#a-variant-of-the-network)). Its module holds no
-native code. From each stage of the declaration the `tensor_cores` package
-writes one fused kernel ([Networks on tensor cores](#networks-on-tensor-cores)).
-The bundled network of depth 1 has two: the first stage (encoder, first
-LayerNorm) and the second (neighbour mean, projection, perceptron, output
-LayerNorm, sum over all vertices, direction head). Their
-matrix products are the tensor-core instruction `mma.sync` with FP16 operands
-and FP32 sums. What is no layer per vertex is Warp code of that module in
-FP32: the kernel `_gradient_statistics` (per block of 256 vertices the
-largest component of the gradient and the sum of its squares), $\rho$ and the
-features, which the kernel of the first stage computes before its layers,
-`_scale_hidden` (first layer of the scale head) and `_step` (its last layer,
-$\ell^+$, update). Weights and stored activations are FP16; sums, biases and
-the scale head are FP32. `_stages` of the module first folds the affine part
-of a LayerNorm into the linear layer behind it, in float64, where that layer
-alone reads the LayerNorm and no other step names the layer: in the bundled
-family the second LayerNorm of a block and the output LayerNorm, the latter
-into the first layer of the scale head as well. An evaluation of the bundled
-network is five launches: `_gradient_statistics`, the two stages,
-`_scale_hidden` and `_step`; another declaration has one launch per stage. A
-sum over the vertices of a block, and a sum over the inputs of a layer of the
-scale head, is taken by one
-thread per term as a Warp tile (`wp.tile_sum(wp.tile(x))[0]`), in FP32 and in
-the same order in every run; the squares of the gradient are taken relative
-to its largest component, and in the kernel of the first stage every lane of a
-warp takes every 32nd block and the warp reduces what its lanes hold with
-`warp_max` and `warp_sum` of the `tensor_cores` package. Only the pooled
-features are added atomically, by the stage with the `"pool"`, as integers of
-$2^{-32}$, which add exactly in any order; the step `("clear_pool", 96)` that
-`_stages` puts into the first stage sets them to zero, and nothing else has to
-be cleared. A network of one stage has no stage in front of its `"pool"`, and
-its evaluation clears the sums before the launches. The scale head is added in
-FP32: where products of its last layer leave the FP32 range, with weights of
-about $10^{19}$ in both layers, the sum over a block meets infinities of both
-signs and $\ell^+$ is NaN, where the FP32 kernels stay finite. Sums per
-connected piece of a cut body are not built. They need the
-vertices visited piece by piece: an index array that puts every block inside
-one piece, one launch that reduces the blocks of a piece and the last layer
-of the scale head in a launch over the pieces. The kernels of the two stages
-rely on features of Warp, as found in 1.20.1, that Warp marks
-experimental or keeps for its own use, listed in the docstring of
-[native.py](../src/newton_solver_fem/_src/tensor_cores/native.py) of that
-package. The Warp kernels of the module take their sums as Warp tiles
-(`wp.tile`, `wp.tile_sum`, `wp.tile_max`) in launches of whole blocks, as
-Warp asks that every thread of a block reach a tile: a thread past the last
-vertex adds zero in `_gradient_statistics` and writes no update in `_step`;
-they, `warp_max`, `warp_sum` and the step `"clear_pool"` were run with Warp
-1.20.0 and 1.20.1 only. Every kernel was run on one
-device, an NVIDIA GB10 (sm_121). There one evaluation on the Baymax mesh
-takes 0.056 to 0.057 ms with the tensor-core kernels and 0.79 to 0.87 ms with
-the FP32 kernels (minima of two runs of 3,000 alternating rounds with Warp
-1.20.0, a round replaying a graph of 20 evaluations of the first and a graph
-of 2 of the second, while other jobs used the GPU): the FP32 kernels take 14
-to 15 times as long. On the CPU of that machine the FP32 kernels take 0.13 s
-(median of 30 evaluations in each of two runs with Warp 1.20.0, the smallest
-samples 0.12 and 0.13 s, at load averages of 10 and 24 on its 20 cores).
-Against the FP32 kernels the outputs differ by the FP16 rounding: over the 6,000
-evaluations of the first 600 frames of
-that drop of the uncut Baymax (bundled weights, 8,965 vertices, 2 substeps of 5
-iterations, Warp 1.20.0), both sets of kernels reading the same inputs, $D$,
-taken as $u_{ia}e^{-\ell_a^+}$, differs by
-$1.4\cdot10^{-4}$ to $1.7\cdot10^{-3}$ in the root mean square and by
-$0.6\cdot10^{-3}$ to $1.3\cdot10^{-2}$ at the worst entry, $\ell^+$ by
-$1.9\cdot10^{-4}$ to $9.6\cdot10^{-3}$ and $u$ by 0.09 % to 1.2 % of its
-Euclidean norm, with medians of $1.6\cdot10^{-4}$, $1.5\cdot10^{-3}$,
-$6.3\cdot10^{-4}$ and 0.32 %. Random inputs understate the difference of
-$\ell^+$, which comes from the FP16 weights: the FP32 kernels given the
-weights that the tensor-core kernels hold are within $2.1\cdot10^{-4}$ of
-them in $\ell^+$ over those evaluations. In 15 draws on the same graph with
-200 fixed rows and gradient scales $10^{-3}$, 1 and 50 the difference of
-$\ell^+$ stays below $6\cdot10^{-6}$, while $D$ differs by $4.3\cdot10^{-4}$
-in the root mean square and by $1.9\cdot10^{-3}$ to $2.9\cdot10^{-3}$ at the
-worst entry.
 
-The two stages stand in the place of four hand-written native kernels, which
-are not in the tree; this paragraph is all that is told of them. On equal
-inputs the stages give the bits of those kernels. Over 5,659 evaluations on
-224 meshes of 1 to 20,000 vertices, with Warp 1.20.0 and with 1.17.0,
-the second stage, given the rows that the old encoder stored, gave the
-direction and the pooled sums of the old kernel in every bit. The first stage
-stored the rows of
-the old encoder in every bit in 873 evaluations on 26 meshes of 1 to 30,011
-vertices, with Warp 1.20.0. A test keeps digests
-of the rows, the direction and the sums that the old kernels gave for two
-fixed inputs on the GB10
-([test_neural_soft_tensor_core.py](../tests/test_neural_soft_tensor_core.py)). A whole
-evaluation is not equal in every bit, because the scale head, whose FP32
-sums are tiles of 96 threads, rounds differently in the last place of an
-FP32 number: over the 6,000 evaluations of the first 600 frames of the
-Baymax drop, 1,235 differed from the old kernels in some bit,
-$\ell^+$ by at most $1.9\cdot10^{-6}$ and $u$ by at most 0.0001 % of its
-norm. An evaluation takes 1.3 to 1.4 % longer than with the old kernels when
-it is replayed from a graph (56.7 against 55.9 and 56.5 against 55.8 µs by
-the smallest sample, the mean of three instances of each, in two runs that
-alternated them in one process while other jobs held the GPU at 75 to 96 %)
-and 8 to 9 % shorter when its kernels are launched one by one, five launches
-against four. A frame of the drop takes the same time with both
-within 0.5 % (1.529 against 1.521 ms by the smallest and 1.652 against 1.653
-ms by the median of the frames of 49 passes of 300 frames, one body of
-each stepped in turn while other jobs used the GPU; two bodies with the
-same kernels differed by 0.1 % and 0.5 %). The sums of the Warp kernels are
-tiles with one thread per term because a loop over the terms in one thread
-costs 39 to 53 ns per term (from the times of loops of 0, 96, 192 and 384
-terms in a layer of 96 units, by the smallest sample of 3,000 alternating
-rounds of graphs of 16 launches, in two runs while other jobs held the GPU
-at 94 %).
-Two more forms cost about 1 µs per evaluation each and are avoided: a local
-vector indexed by a variable, which the compiler keeps in memory, so the
-kernel of the first stage takes the vertex arrays as (N, 3) floats, and a
-branch that the lanes of one warp take differently, so `_feature` selects its
-source. The blocks of `_gradient_statistics` have 256 vertices
-(`VERTEX_BLOCK`): on the Baymax mesh, 8,965 vertices, an evaluation takes the
-same time within 0.2 µs with 128, 256 and 512, as larger blocks cost in this
-launch what fewer blocks save in `_gradient_rms`, and with 1024 this launch
-takes 0.5 µs more.
-
-Warp compiles for one architecture per device. Where it emits PTX, that is
-the lowest architecture among the CUDA devices of the machine that is sm_75
-or newer, unless `wp.config.ptx_target_arch` names another. Beside an sm_75
-card a newer one therefore runs the FP32 kernels until that setting is 80 or
-more before the first kernel is compiled. This is read from the source of
-Warp 1.20.1; no machine with two such cards ran it.
-
-Both classes pass a fault in their inputs on instead of ending it as a step at
-the floor of the scale. With a free vertex, a NaN in $r$, $r^-$ or $u^-$ of a
+The CPU reference propagates non-finite inputs rather than masking them
+with the floor of the scale.
+With a free vertex, a NaN in $r$, $r^-$ or $u^-$ of a
 free vertex or in $\ell$, and an infinite entry of $r$ of a free vertex, make
 $\ell^+$ NaN on every axis and the update of every free vertex NaN, as in the
 float64 reference of the tests: the features of a row are then NaN, and with
 them the mean over all vertices. The divisor $s_a$ is bounded below by the
 smallest normal FP32 number; that bound and the floor of $\ell^+$ keep a NaN,
-which a maximum would replace by the bound. The pooled sum of the tensor-core
-kernels is an integer and cannot hold a NaN, so the stage that pools counts the
-warps with a NaN row, and the mean that `_scale_hidden` reads is NaN where
-the count is not zero. An infinite
+which a maximum would replace by the bound. An infinite
 entry of $r^-$ or $u^-$ saturates $\sigma$ and leaves the outputs finite, and
 the update of a fixed vertex is zero in every case. With every vertex fixed no
 feature reads $\ell$, and a NaN in it stays on its own axis; the float64
@@ -903,8 +619,7 @@ reference, which divides the zero of a fixed row by $s_a$, has NaN on three.
 
 A network is a `NetworkDeclaration(stages, units)` of
 [declaration.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/declaration.py). `stages` are tuples of steps in the
-vocabulary of the stages of the `tensor_cores` package
-([Networks on tensor cores](#networks-on-tensor-cores)), and `units` gives
+vocabulary below, and `units` gives
 the number of units of every `"linear"` by its name and of `"scale_head.0"`,
 the first layer of the scale head. A stage carries one row $x$ per vertex
 from its first step to its last:
@@ -942,66 +657,29 @@ file carries the declaration: `save_weights` writes format version 2, an
 `.npz` with the declaration as JSON text beside the arrays, and
 `load_weights` reads it and the files of version 1, which held `width` and
 `depth` and load as `NetworkDeclaration.bundled(width, depth)`; the bundled
-file is one of those. Whatever takes a weights file therefore takes a variant, and both sets
-of kernels read the declaration, so the inference of every declaration is
-Warp:
+file is one of those. The CPU kernels support linear layers whose widths
+are multiples of four, apart from the final direction layer. Metal inference
+is restricted to the bundled width-96, single-block architecture.
 
-- The FP32 kernels take any declaration whose linear layers, the last one of
-  the direction aside, have a multiple of four units, on the CPU and on CUDA.
-- The tensor-core kernels take a declaration within these limits: rows of a
-  multiple of 32 columns in a slot and of a multiple of 16 at a LayerNorm; a
-  layer of more than 256 units only with an activation and a layer of at most
-  256 units behind it; the `"pool"` right behind a LayerNorm that has no name
-  or is folded into the layer behind it; a scale head of at most 1,024 units;
-  in every stage a `"linear"`, and a `"store"`, the `"pool"` or the
-  `"output"` as its last step; no stage that stores to a slot it reads; rows
-  of one size in all slots that a stage reads and stores. The slots are one
-  array indexed by their number, so the largest number sets its length.
-  The bundled family fits at widths 32 to 256 in steps of 32 and at any depth,
-  and the second network fits. For the rest
-  `tensor_core_network.check_support(device, weights)` raises `ValueError`
-  with the reason; `network="tensor_core"` passes it on, and `network="auto"`
-  takes the FP32 kernels.
+When adding a step, update the declaration, its readers and the float64
+reference in [neural_soft_reference.py](../tests/neural_soft_reference.py).
+`EVERY_STEP` there exercises all step kinds.
 
-With drawn weights the tensor-core kernels followed the FP32 kernels on a
-grid of 729 vertices within $2.0\cdot10^{-3}$ of the direction at the worst
-entry and $4.1\cdot10^{-4}$ in the root mean square, and within
-$1.4\cdot10^{-4}$ of $\ell^+$, over the bundled family at widths 64 and 256,
-the second network and a declaration with every kind of step, each with
-three sets of weights, and nine drawn declarations of one to three stages
-([test_neural_soft_tensor_core.py](../tests/test_neural_soft_tensor_core.py)).
-
-A new kind of step is written once per reader of the declaration, in the
-places below. A reader that has no lines for a step of the vocabulary raises
-a `ValueError` that names the reader and the step; none passes it over. The
-tests compare every reader on `EVERY_STEP` of
-[neural_soft_reference.py](../tests/neural_soft_reference.py), a declaration
-that holds every kind of step, and one of them fails until the new kind
-stands in it.
-
-1. Its name and the number of its arguments in `STEPS` of
-   [stage.py](../src/newton_solver_fem/_src/tensor_cores/stage.py), the
-   vocabulary, and what it does to the columns of the row in `_shapes` of
-   declaration.py. A step that reads a slot is also named in `SLOT_READERS`
-   of stage.py: by it the declaration checks the rows that the step finds
-   there, and the FP32 kernels keep the memory of a slot until the last step
-   that reads it. An activation is named in `ACTIVATIONS` of stage.py.
+1. Register the step and its argument count in `STEPS` in `stage.py`,
+   and its effect on column counts in `_shapes` in `declaration.py`.
+   Include slot readers in `SLOT_READERS` so the declaration validates
+   the stored rows and the FP32 kernels retain a slot through its last
+   read. Register activations in `ACTIVATIONS`.
 2. The FP32 kernels: one kernel in
    [network.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/inference/network.py) and one branch of the loop over the steps in
    `ReferenceNetwork.__init__`. An activation is one branch of `activate` in
-   [mlp.py](../src/newton_solver_fem/_src/tensor_cores/mlp.py) instead, which
+   `mlp.py` instead, which
    the kernels of network.py call with the position of the name in
    `ACTIVATIONS`.
 3. The float64 definition that the tests compare every reader with: one
    branch of `float64_stages` in neural_soft_reference.py, or one entry of
    its `FUNCTIONS` for an activation, and the step in `EVERY_STEP`.
-4. The tensor-core kernels, where the step is to run on them: a piece of
-   native code in
-   [tensor_cores.cuh](../src/newton_solver_fem/_src/tensor_cores/tensor_cores.cuh)
-   and a branch of `_write` in stage.py. Until then `_write` refuses a stage
-   that holds the step, so `check_support` refuses the declaration and
-   `network="auto"` evaluates it with the FP32 kernels.
-5. The torch module that is trained: one branch of the loop over the steps in
+4. The torch module that is trained: one branch of the loop over the steps in
    `TorchNetwork.forward` of
    [torch_network.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/training/torch_network.py).
    An activation needs none where `torch.nn.functional` has a function of
@@ -1009,40 +687,14 @@ stands in it.
    pass of its own.
 
 A variant is trained like the bundled network ([Training](#training)):
-`Trainer(..., declaration=...)` trains the declaration it is given, the
-example `train_neural_soft_optimizer` takes `--declaration FILE` and trains
-the `DECLARATION` of
-that Python file, and `--train-steps` of `soft_baymax_neural` trains the
+`Trainer(..., declaration=...)` trains the declaration it is given, and
+`--train-steps` of `soft_baymax_neural` trains the
 network that the weights of `--weights` declare. Muon trains every weight
 matrix but the last one of the direction and of the scale head, AdamW the
 rest; a new network starts with those two last layers at no step, whatever
 its stages are. The trainer does not ask whether the kernels of the solver
-take the declaration: `SolverNeuralSoftOptimizer` refuses weights that
-neither set of its kernels takes when it is built, with the reason, so a new
-declaration is best handed to the solver once before a long run.
-
-Measured on an NVIDIA GB10. `train_neural_soft_optimizer` trained the second
-network
-from a copy of `tools/network_variant.py` outside the package for 3,000 steps
-of its pool, at 85 steps/s where the bundled network took 53 to 58.
-Interrupted after 1,234 steps and resumed at its checkpoint of step 1,000,
-the run wrote the bytes of an uninterrupted one. `soft_baymax_neural
---no-self-collision --weights` then ran the file without torch, 120 frames
-across two scripted cuts with finite positions, on the tensor-core kernels
-and on the FP32 kernels; a frame of the uncut falling body took 1.38 ms
-against 1.56 ms for
-the bundled network on tensor cores and 3.66 ms against 9.84 ms on the FP32
-kernels (the smallest of 120 frames, the two alternated frame by frame).
-3,000 steps are 0.6 % of the default schedule and make neither network a
-good optimizer: the convergence statistic of the second network ended at
--0.14, -0.35 and -0.31 for 10, 20 and 30 iterations and that of the bundled
-network at -0.29, -0.36 and -0.34 after the same steps from the same seed.
-In the example without self-contact the uncut Baymax then lands in frame 26
-with the second
-network and in frame 31 with the bundled one, where the bundled weights land
-it in frame 15, and rests with a residual of 0.05 to 0.44 N and of 0.57 to
-0.83 N, where the bundled weights leave $1.2\cdot10^{-5}$ N. A longer run of
-the second network was not made.
+take the declaration. Test the declaration with the intended inference
+implementation before a long training run.
 
 ### Self-contact detection and penalty
 
@@ -1065,66 +717,30 @@ segment to segment, is below the query radius $r_q$. Two `wp.Bvh` hold the
 triangle and the edge boxes; their topology is built at rest, with the
 surface-area heuristic unless `bvh_constructor` names another constructor,
 and a detection refits them, which allocates nothing. The recorded pairs do
-not depend on the constructor. On CUDA the heuristic builds on the host and
-`"lbvh"` on the device: the detector of Baymax is built in 2.3 ms with
-`"lbvh"` against 10.9 ms, and its detections are about a tenth longer
-afterwards. Both hierarchies of the uncut Baymax are built in 8 ms by the
-heuristic and in 0.5 ms by `"lbvh"`; a detection is then 8 to 11 % shorter
-with the heuristic along the whole drop of 600 frames, the body toppled and at
-rest included, which pays for the build after some 300 detections. `"median"`
-builds in 6 ms on CUDA and detected no faster than the heuristic. On the CPU,
-where Warp has no `"lbvh"`, both names build with the heuristic, in 12 ms.
-On CUDA and in serial CPU execution, one launch (`_detect`) fills one row per boundary vertex with triangle ids and
+not depend on the constructor. On the CPU Warp uses the surface-area
+heuristic for both `"sah"` and `"lbvh"`.
+
+In serial execution `_detect` fills one row per boundary vertex with triangle ids and
 one row per boundary edge with the ids of higher-numbered edges, so each
 unordered edge pair is stored once. A row first keeps the boxes that its
-traversal meets and tests them afterwards; on CUDA the threads take the rows
-along a Morton curve of the rest positions, so that the rows of a warp
-traverse alike. Rows are sorted and therefore depend on the positions alone.
+traversal meets and tests them afterwards. If the scratch space for boxes
+fills up, the traversal starts again and tests each candidate as it visits
+it. The rows are sorted before use.
 A row holds at most `vt_capacity` or `ee_capacity` entries: of a longer row
 the lowest ids are kept and the others are counted in `overflow`, which the
 solver returns from `contact_overflow()`.
 
-The launch has this shape because of how a traversal runs on CUDA; the times
-are those of a detection on the Baymax drop with Warp 1.20.0. A traversal is a
-long chain of dependent reads, and the threads of a warp wait for each other.
-A launch is therefore bound by its slowest rows and by how far the threads of
-a warp stay in step, not by the number of rows: vertex rows and edge rows in
-one launch cost the slower kind, not the sum of both. Three things follow.
-The traversal loop only keeps the boxes it meets, and the filter and distance
-tests run in a loop of their own after it: with a distance test in a branch of
-the traversal loop, even one that no row takes, the threads of a warp run one
-after the other, and a detection takes 0.89 instead of 0.27 ms uncut and 4.6
-instead of 1.1 ms after three cuts. A row keeps up to 256 boxes; the rows of
-the uncut drop meet up to 61 at a query radius of 10 mm, those of the Baymax
-cut three times up to 207. A row that meets more traverses a second time and
-tests every box where it meets it; its hits are the same set and the sorted
-row is the same row. Such a row costs two traversals: after three cuts 1,300
-rows meet more than 64 boxes and none more than 256, and with 64 kept the
-detection takes 1.9 ms. The boxes are kept in device memory, 1 KiB for every
-row, and not in a vector of the thread, which is cleared for every row: 0.46
-instead of 0.24 ms uncut with vectors of 256 ids. And the Morton order puts
-rows that are neighbours in space, and so traverse alike, into one warp:
-another 5 to 15 % less.
-
 The same launch appends every row to one list of pairs, `pairs`, from an
 atomic counter: $(v,f)$ for a vertex and a triangle, $(-1-i,j)$ for two edges
-$i<j$. The planes of the truncation and the penalty read this list, on CUDA
-with one thread per pair, where a launch over the rows lasts as long as its
-longest row. Such a launch has at most 262,144 threads, which share a longer
-list: a CUDA launch whose threads find no entry costs the same up to this
-number, 4 to 5 us, and more beyond it, 16 us for 1,048,576 threads and 85 us
-for 4,194,304 (measured on one device). The order of the list is that of the
-thread schedule; neither the fractions nor the penalty gradient depend on it.
+$i<j$. Both truncation and the penalty use this list; neither the fractions
+nor the penalty gradient depend on its order.
 The list has `pair_capacity` entries, by default the sum of the row capacities
 and at most 1,048,576, which are 8 MB: the detections of the uncut Baymax drop
 record up to 9,195 pairs, those of a Baymax squashed flat under noise 303,024.
 `pair_count` counts every pair of the rows whether the list had
 room for it or not, and a count above the capacity makes both readers take
-the rows instead, on CUDA with one thread per row: no pair is dropped and the
-fractions and the gradient keep their bits, but the launches are slower. On a
-Baymax pressed into itself, with 35,000 to 304,000 pairs, a projection then
-took 1.5 to 3.7 times and a penalty gradient 1.1 to 6.7 times as long as from
-the list in three runs on a shared GPU, longer the more pairs there were.
+the rows instead. List overflow alone therefore drops no pair and
+preserves the fractions and gradient.
 `list_overflow` counts the detections that ended so; the solver returns it
 from `pair_list_overflow()`.
 
@@ -1176,8 +792,8 @@ closest triangle point, or $w=(1-s,s,t-1,-t)$ for the closest points of two
 edges. Closest points are recomputed at every evaluation. The weights sum to
 zero and $\sum_iw_iX_i$ is parallel to $n$, so a pair exerts neither net
 force nor net torque. The largest load is $kr_c$, and $N=0$ at $d=0$, where
-no direction exists. There is no friction. Many threads push on one vertex,
-in an order that changes between runs. The gradient does not depend on it:
+no direction exists. There is no friction. Many pairs may push on a vertex.
+The gradient does not depend on their order:
 `_add_pushes` rounds each push on a vertex to a whole number of units of
 $kr_c/2^b$ and adds the 64-bit integers, which is exact in any order, and
 `_add_gradient` turns the sum of a vertex into FP32 and adds it to the
@@ -1187,9 +803,7 @@ the rows could hold $2^{21}$ pairs
 or more, so that not even full rows at the largest load on one vertex
 overflow 64 bits: $b=39$, half a unit $9\cdot10^{-13}$ of the largest load,
 for Baymax with the default row capacities. The number of units in 1 N is
-divided in FP32: a double-precision division in the launch over the pairs
-cost it 15 us on the GPU it was measured on, against 5 us for all the rest of
-it.
+computed in FP32.
 
 Only recorded pairs contribute, and the rows are frozen between detections.
 An unrecorded pair was at least $r_q$ apart at the last detection. By the
@@ -1265,8 +879,8 @@ offset plane, $s_0\ge0>s_1$, it keeps $t=\gamma s_0/(s_0-s_1)$, the fraction
 $\gamma$ of the way to it. A vertex that is already closer than $\varepsilon$,
 $s_0<0$, may only move away: $t=1$ if $s_1\ge s_0$ and $t=0$ otherwise. $t_i$
 is the smallest fraction over all planes of the vertex, taken with
-`wp.atomic_min` by `_truncate_pairs`, on CUDA one thread per pair of the
-detector's list, or per row where the list is incomplete. A minimum does not
+`wp.atomic_min` by `_truncate_pairs` over the detector's list, or over
+the rows where the list is incomplete. A minimum does not
 depend on the order of the pairs.
 
 **Travel ball.** In `_apply` a boundary vertex keeps only the part $\tau_i$
@@ -1387,7 +1001,7 @@ truncates 0, 0 and 5. The guard thus costs convergence wherever thin
 tetrahedra rotate or shear quickly, and a state reached with it differs from
 the unguarded solve.
 
-### Step order and CUDA graphs
+### Step order and momentum balance
 
 `step` ignores `control` and `contacts` and does, in this order:
 
@@ -1439,19 +1053,16 @@ the truncation has not accounted for; so the total momentum obeys the law and
 that of each body does not. No vertex moves relative to another of its piece,
 so the volumes and, with self-contact, the pairs and their travel are
 untouched up to one rounding of each coordinate, as for the common translation
-of the truncation. The sum of a piece is formed in double precision over
-blocks of 128 of its vertices, which one thread adds in index order, so that a
-step keeps the same bits in every run. The assumption is that the potential
+of the truncation. CPU Warp sums over blocks of 128 vertices in double
+precision and adds the block sums in index order. The assumption is that
+the potential
 does not change under these translations: the option is refused with a fixed
 particle. It is off by default; `soft_baymax_neural` switches it on.
 
 Measured with the bundled weights and five iterations per step: of two boxes
 0.22 m apart, one at rest on the floor and one landing, the resting one
 drifted 8.0 mm sideways in 120 steps of 1/120 s under one translation for
-both and 3.5 µm under one for each (CPU); and of a Baymax cut through where it
-rests, the two parts of 4.5 and 3.0 kg moved 9 to 22 mm sideways in 60 frames
-under one translation and 0.1 to 0.6 µm under one each, the whole body 0.1 to
-0.3 µm under either (CUDA, two runs each, alternated in one process).
+both and 3.5 µm under one for each (CPU).
 
 Beside `gradient_terms` the translations are the same, so after them the
 momentum of every piece along the balanced axes is $e^{-ch}p_c+h\,m_c\,g$
@@ -1473,8 +1084,8 @@ in two ways:
   axis is refused beside `floor_stiffness`.
 - `balance_gate` is one `int32` on the device, 1 after construction and after
   `reset`. The translation is applied in the steps in which it is nonzero; the
-  kernel that translates reads it, so a recorded graph follows it at every
-  replay. While a term pushes along a balanced axis, as a hold does while it
+  kernel reads it on every step. While a term pushes along a balanced
+  axis, as a hold does while it
   is held, the caller sets it to 0. In such a step the term acts on the
   momentum, and so does the impulse that the iterations left: nothing is
   guaranteed for it.
@@ -1483,10 +1094,10 @@ A step with the gate at 1 has the bits of the step without a gate, and a step
 with the gate at 0 those of a solver built without the balance. Measured with
 the bundled weights on a box at rest on the floor that a term pulls along the
 floor with 1 m/s² times its mass, over eight steps of 1/120 s with five
-iterations: with the gate at 1 the centre of mass gains $1.1\cdot10^{-5}$ of
-the velocity that the pull alone would give on CUDA and $3\cdot10^{-6}$ on the
-CPU, where the rounding of the positions allows $5.4\cdot10^{-5}$; with the
-gate at 0 it gains 0.68 of it on the CPU and 0.72 on CUDA, the rest being what
+iterations on the CPU: with the gate at 1 the centre of mass gains
+$3\cdot10^{-6}$ of the velocity that the pull alone would give, where
+rounding of positions allows $5.4\cdot10^{-5}$; with the gate at 0 it
+gains 0.68 of it, the rest being what
 five iterations leave undone.
 
 Two limits remain. Positions are single precision and are rounded after the
@@ -1523,20 +1134,10 @@ the surface may pass through itself
 and only the inversion guard truncates; with `prevent_inversion=False` as
 well, updates are applied whole.
 
-`step` launches kernels on buffers allocated at construction. Recorded in a
-`wp.ScopedCapture` it branches on no device data on the host and reads nothing
-back, so on CUDA several steps can be recorded in one graph and replayed, with
-either network: the number of launches is fixed, and every detection is a
-`wp.capture_if` node on the `refresh` flag. Outside a capture `wp.capture_if`
-copies that flag to the host and waits for the device: an eager step with
-self-contact reads one flag after the predictor and one per iteration (2, 3
-and 6 copies were counted with 1, 2 and 5 iterations on cuda:0), and an eager
-step without self-contact reads nothing. A recorded graph keeps the iteration
-count it was recorded with and follows `model.gravity`. `residual()`, `contact_overflow()` and
-`pair_list_overflow()` copy from the device and belong between graph launches.
-[test_neural_soft_solver.py](../tests/test_neural_soft_solver.py)
-compares the step with a composition of the public pieces and a replayed
-graph with eager steps, for the tensor-core kernels and for the FP32 kernels.
+The Warp step uses buffers allocated at construction. With self-contact,
+the solver checks `refresh` after projection to decide whether to detect
+again. `contact_overflow()` counts pairs dropped from full rows;
+`pair_list_overflow()` counts detections whose flat list ran out of room.
 
 ### Inactive particles and cut bodies
 
@@ -1554,10 +1155,7 @@ arrays, the terms add there, and the gradient is gathered once, so a term adds
 to the same numbers as on full rows; the inactive rows of the positions hold
 those of `state_in`, and those of the gradient hold no defined value: they are
 never cleared and never read. With every particle active nothing is gathered or
-scattered, no launch is added and the steps keep the bits they had: compared
-in one process with the modules before the change on the Baymax drop over 90
-frames on CUDA, eager and replayed, with and without self-contact, the balance
-and a gradient term, and on a box on the CPU.
+scattered.
 [test_neural_soft_inactive_particles.py](../tests/test_neural_soft_inactive_particles.py)
 compares the active rows of a pool model bit for bit with the same mesh as an
 ordinary model.
@@ -1582,8 +1180,8 @@ the embedded surface, passed as a gradient term with
 
 On a cut body the potential is that of `SolverFEM`. On a deformed Baymax after
 an incision and after a slice the gradient equals minus
-`eval_tetrahedral_forces` with the stretch clamp off to $1.6\cdot10^{-6}$ of
-the largest entry on CUDA and $1.9\cdot10^{-6}$ on the CPU (tested to
+`eval_tetrahedral_forces` with the stretch clamp off to $1.9\cdot10^{-6}$ of
+the largest entry on the CPU (tested to
 $10^{-5}$), and the inertia of the rows is `model.cut_physical_mass`: the
 change of the gradient under a translation gives it back to
 $2.8\cdot10^{-6}$ of the largest mass (tested to $10^{-4}$).
@@ -1655,19 +1253,16 @@ fragments at a node ask alike. A fragment with a small share of its
 tetrahedron cannot resist the nodes that it shares with larger ones; the
 sweep is a safeguard for it, no part of $G$ and no bound, and the truncation
 remains what keeps $\det F$ positive. Both steps launch kernels on buffers of
-the potential, are recorded in the CUDA graph of the step and repeat bit for
-bit. A model without cut fragments launches neither and keeps its bits:
-compared in one process with the modules before the change over 40 frames, a
-box and the Baymax drop with every particle active, with and without the
-guard, the balance, self-contact and a gradient term, eager and replayed on
-CUDA; on the CPU the box likewise, the Baymax drop over 4 frames and the
-uncut pool with its floor term over 6.
+the potential. A model without cut fragments launches neither. The
+CPU comparison with the earlier solver found bitwise agreement on a box,
+the Baymax drop over four frames and the uncut pool with its floor term
+over six frames.
 
-Measured on the cutting benchmark of [Limits](#limits) (Baymax dropped from
+In a historical cutting study (Baymax dropped from
 0.2 m, an incision at frame 30, slices at frames 90 and 150, 300 frames of two
-substeps with five iterations, no self-contact, the balance on) in 48 runs
-without the two steps and 47 with them, alternated in the same processes,
-with $\det F$ read after every frame:
+substeps with five iterations, no self-contact, the balance on), 48 runs
+without the two steps alternated with 47 runs with them in the same
+processes. Each run measured $\det F$ after every frame:
 
 | Over the 300 frames | Without | With |
 |---|---|---|
@@ -1679,8 +1274,7 @@ with $\det F$ read after every frame:
 | Median residual of frames 150 to 300 [N] | $6\cdot10^{-5}$ to $2.8\cdot10^{-2}$, median $1.4\cdot10^{-4}$ | $9\cdot10^{-5}$ to $1.4\cdot10^{-3}$, median $4.0\cdot10^{-4}$ |
 
 No fragment was at or below zero after any frame of either series, and no run
-of either had the held elements with a residual of 0.1 N that
-[Limits](#limits) counts for earlier states of the solver. In 67 further runs
+of either had held elements with a residual of 0.1 N. In 67 further runs
 with the steps the smallest $\det F$ of the first row lay in 0.58 to 0.65 in
 65, at 0.33 in one and, read after every substep, at 0.024 in one.
 
@@ -1704,14 +1298,7 @@ the 238 runs with the steps; one run without them had one (-9.03, a cut at the
 landing). Neither step is
 enough alone: in 10 runs without the sweep the fragments from a hundredth to
 a half fell to $6\cdot10^{-4}$ to $2.7\cdot10^{-2}$, and in 10 runs without
-the Newton steps the largest $\det F$ was 3.5 to 15. The cost of the two
-steps, in runs in which a frame of the cut body took 2.5 ms: 2.52 ms with
-them against 2.47 ms without at the minimum, 2.53 against 2.49 ms at the
-tenth percentile and 3.77 against 3.75 ms in the median of 1,500 replays
-each, alternated on a shared device, 1.7 % more; a second measurement of the
-added launches alone gave 2.2 to 2.3 % of that frame. The frame of the uncut
-pool launches the same kernels with the steps as without, 1.93 against
-1.94 ms in those runs.
+the Newton steps the largest $\det F$ was 3.5 to 15.
 [test_neural_cut_slivers.py](../tests/test_neural_cut_slivers.py) holds both
 steps against a float64 reference and a block with an incision $10^{-4}$ m
 above a layer of nodes, whose slivers stay at $\det F$ of 0.78 to 1.10
@@ -1734,17 +1321,15 @@ shows; over the last 30 frames it was $4.5\cdot10^{-4}$ to
 $7.6\cdot10^{-4}$ N against $1.1\cdot10^{-5}$ N, 40 to 70 times, and 110
 times at two substeps of ten iterations. The force of the floor on the soft
 rows stays in it, and the embedded surface rests deeper: its lowest sample
-was 0.54 mm under the floor against 0.27 mm. No test pins that the sweep runs
-before the truncation; a variant with the sweep after it passed every test
-and turned fragments (to $\det F$ of -0.23) in 4 of 8 runs, so the order in
+was 0.54 mm under the floor against 0.27 mm. A variant with the sweep after
+truncation inverted fragments (to $\det F$ of -0.23) in 4 of 8 runs, so the order in
 `step` must be kept. The tenth was chosen before the steps
 were built into the solver, on runs in which a hundredth left samples of the
 embedded surface more than 1 mm under the floor at the end of 17 of 35 runs,
 against none of 24 with a tenth and 2 of 35 without soft nodes; why is not
 explained, and it was not measured again. Without the balance the smallest
 $\det F$ was 0.03 to 0.17 in 8 runs, below the 0.05 of the sweep, against
-$10^{-4}$ to $10^{-3}$ without the two steps. With self-contact on a cut body
-the steps ran in the tests only.
+$10^{-4}$ to $10^{-3}$ without the two steps.
 
 A cut changes the model, so the solver is built anew for it at the state of
 the cut body: the `state` of the constructor is the restart that
@@ -1777,62 +1362,24 @@ first series), where a second solver after `reset` differs from the first by
 medians of the residual agree to 0.4 % (ratio 0.999, 21 runs each). The
 history thus helps the first substep after a cut during fast motion, costs
 2 to 3 % in the next substeps and makes no measured difference after them.
-Whether it changes how often elements end up held by the inversion guard, as
-described under [Limits](#limits), is open: in runs of 300 frames with that
-cut it happened in 2 of 22 with the history and 3 of 22 with `reset` alone, in
-none of a further 10 of each, and with the torch network that the tensor-core
-kernels replaced in 10 of 41 against 2 of 37 (Fisher's exact test,
-$p = 0.03$).
+Whether history affects how often the inversion guard holds elements
+nearly flat remains open. In 300-frame runs with that cut, this happened
+in 2 of 22 runs with history, 3 of 22 with `reset` alone and none of a
+further 10 of each.
 
 Building the solver is work on the host: the rows, the edges of the network
-and the pieces of the balance are found with NumPy. For the Baymax of about
-40,000 fragments after a cut, `soft_baymax_neural` builds the floor term and the
-solver, hands over the history and records the frame in 32 to 39 ms (minimum
-to median of 12 such rebuilds for each of three cuts on CUDA, under a load
-average of 7 to 8 while three to six processes used the device; the pieces
-take 2.2 to 2.3 ms of them) and in 54 to 58 ms in a second series, in which
-other jobs held the device at 96 %. In four runs of the cutting benchmark all
-that `Example.cut` does after the geometry of the cutter, this rebuild
-included, took 35 to 51 ms in 11 of 12 cuts and 77 ms in one, while one or
-two other processes used the device: the time of a frame with a cut follows
-the load of the machine. The potential orders the corners of its nodes by one
-sort of packed integers in 2.4 ms, where NumPy's stable sort takes 6.3 ms.
-
-Where a solver that is built anew so often has self-contact, its detector is
-built each time as well: for the surface of the uncut Baymax in 2.3 ms on CUDA
-with `bvh_constructor="lbvh"` against 10.9 ms with the default `"sah"`.
+and the pieces of the balance are found with NumPy. A solver with
+self-contact also rebuilds its detector. Measure cut and rebuild costs
+separately from ordinary live steps.
 
 `EmbeddedPlaneContact` adds the pushes of its samples on a node as whole
 numbers of a fixed unit, and `CutModel` adds the node masses the same way, so
-neither depends on the order of the CUDA threads or of the cutter's lists: two
-solvers of one body step to equal bits, and two instances of
-`soft_baymax_neural`, in one process and in two, agree in every position and velocity for
-300 frames on `cuda:0`, with self-contact as without, while nothing is cut and
-no hold is held
-([test_neural_cut_model.py](../tests/test_neural_cut_model.py),
-[test_cut_example_neural.py](../tests/test_cut_example_neural.py)). A hold
-ends that: it adds its pull with atomic additions in single precision
-(`MaterialHolds`), and the example's balance of the pieces that no hold holds
-(`FreePieceBalance`) sums in the order of the threads. Two runs on CUDA
-differ from the first or the second frame after a hold is taken: for a hold
-taken on the resting body by $4\cdot10^{-7}$ to $3\cdot10^{-5}$ m in that
-frame in ten of eleven pairs of runs and by 2 mm in one (two of the eleven
-with self-contact), and by $5\cdot10^{-6}$ to $1.6\cdot10^{-5}$ m for one
-taken in the fall, which grew to 1 to 5 mm in 24 frames (three pairs, one
-with self-contact); on the CPU
-two runs with a hold taken in the fall agree over the 12 frames that were
-compared. An accepted cut ends it as well: the cutter compacts its fragments
-and surface triangles with atomic counters, so two runs that make the same cut
-hold the same tetrahedra in another order, their single-precision sums run in
-another order, and the steps amplify the difference: $2\cdot10^{-6}$ to
-$3\cdot10^{-6}$ m in the first frame after the first stroke of the benchmark
-(five pairs of runs) and, with self-contact, $1.3\cdot10^{-4}$ to
-$3\cdot10^{-4}$ m in eleven of twelve pairs and 1.6 mm in one, and the next
-stroke of the two runs makes other fragments
-(40,150 against 40,155 in one pair). A replayed graph is compared with eager
-steps frame by frame from the same state and history and ends every frame at
-the same positions, after a cut as well (16 runs of each of two cuts over 60
-frames).
+neither depends on the order of the contributions. In contrast, the
+ordering of floating-point additions can matter for `MaterialHolds`,
+`FreePieceBalance` and the compacted fragment lists. Two CPU runs with a
+hold taken during the fall agreed over the 12 frames compared. Do not
+assume that agreement across implementations: small differences in
+positions can change which material the next stroke cuts.
 
 ### Self-contact of a cut body
 
@@ -1848,7 +1395,7 @@ Without `contact_surface` the solver builds what it built before: old and new
 modules, loaded in one process, gave bit-equal positions, velocities, pair
 counts, fractions and travel over 60 to 240 steps of a ring in self-contact
 under the bundled weights and under two networks that ignore the gradient,
-on CUDA and on the CPU.
+on the CPU.
 
 **Contact proxies.** The surface welds published corners with one binding
 into $S$ vertices. A vertex that carries no cut face is its own proxy. A
@@ -2083,14 +1630,14 @@ $\varepsilon/2$.
 
 **Measured on the test block.** A block of 4 by 3 by 3 cells is sliced
 horizontally
-([test_dat_cut_solver.py](../tests/test_dat_cut_solver.py), CPU and CUDA).
+([test_dat_cut_solver.py](../tests/test_dat_cut_solver.py), CPU).
 Under a network with random weights that ignores the gradient, no edge of
 the proxy surface passed through a triangle of a pair that the filters leave
 in 300 steps, where the same network without self-contact, with the
 inversion guard alone, gave 33,932 such crossings; the surface first folded
 within its filter rings at step 131. At rest on the lower half, the centre of
 the upper half settled 0.12 mm under its height at the cut, the pair forces
-on it summed to 1.0002 of its weight on the CPU and 0.99994 on CUDA, and to
+on it summed to 1.0002 of its weight on the CPU, and to
 0.2 % of it along the floor, where nothing opposes them: at a mass damping
 of 60 /s each half slid at 0.5 mm/s, away from the other. At 5 /s, the
 damping of `soft_baymax_neural`, the centre of the upper half was 4.8, 14.4
@@ -2103,14 +1650,14 @@ iterations the rest, in the same direction
 (`TestSlidingPieces` bounds the way of the first second). Dropped from 5 cm
 the halves showed no crossing, tracked or filtered, in 60 frames.
 
-**Measured in the example.** `soft_baymax_neural` builds the surface, unless
-`--no-self-collision` is given, from the surface that the cutter
-publishes, at the start and at every accepted cut, with the surface of the
-solver in use as `previous` and the node copies of the cut, for
-`SelfContact(rest_exclusion_radius=5e-4, vt_capacity=384, ee_capacity=576,
-bvh_constructor="lbvh")`. The numbers below are from a CUDA device shared
-with other work, at two substeps of five iterations whose last one gives the
-soft nodes their Newton steps, in four scenarios: the cutting benchmark (an
+**Example settings.** Unless `--no-self-collision` is given,
+`soft_baymax_neural` builds its contact surface from the published cut
+boundary at startup and after each accepted cut. It passes the previous
+surface and the node copies to the new surface, with a rest exclusion
+radius of 0.5 mm and VT/EE row capacities of 384/576.
+
+The following historical contact audit used two substeps of five
+iterations with soft-node Newton steps in four scenarios: a cutting benchmark (an
 incision at frame 30 and slices at frames 90 and 150 of 300, three runs);
 the six strokes of `tools/video_scenarios.py` over 300 to 480 frames (twelve
 runs, two of them with rows of 192 and 288 and two with 512 and 768); a
@@ -2122,10 +1669,9 @@ times, and after every frame from the fifth stroke on in four of the runs of
 the strokes. Of the twelve runs of the strokes the last stroke, the plane
 z = 0.22 m, was accepted in 6 and passed above the body in 5, and in 1 the
 cutter refused the fifth and the sixth stroke for want of node copies. Those
-runs had four copies of a node and the last stroke before frame 255; with the
-eight copies that the example reserves now and that stroke before frame 240,
-all six strokes were accepted in 20 of 20 runs
-([usage](usage.md#self-contact-of-the-neural-soft-optimizer)).
+runs had four copies of each node and the last stroke before frame 255.
+The [current example](usage.md#self-contact-of-the-neural-soft-optimizer)
+reserves eight copies and makes the stroke before frame 240.
 
 - No pair was dropped with rows of 384 and 576 or more, in ten runs of the
   strokes: the fullest rows that were recorded, in seven of them, held 187
@@ -2161,38 +1707,6 @@ all six strokes were accepted in 20 of 20 runs
   deeper than 1 mm. Without self-contact the deepest vertex reached 53 and
   75 mm for this solver and 50 and 114 mm for `SolverFEM` in one run of the
   benchmark and one of the strokes.
-- Times are of runs of their own: the pipeline with self-contact alternated
-  frame by frame in one process with this solver without self-contact, and
-  in a second process with `SolverFEM` at four substeps of 30 CG iterations
-  without self-contact, three runs each of the benchmark and of the strokes
-  on `cuda:0` while one to four other processes used the device at 0 to
-  96 %. A frame took 1.2 to 2.8 times as long as this solver without
-  self-contact by the shortest frame of a topology over the three runs and
-  1.6 to 5.0 times by the median of a run, and 0.38 to 0.63 and 0.42 to 1.28
-  times as long as `SolverFEM`. These are the four topologies of the
-  benchmark and those of the strokes up to the fifth stroke; the sixth
-  passed above the body with self-contact in four of the six runs of the
-  strokes. Self-contact added 0.4 to 2.8 ms to the shortest frame of a
-  topology, which was 1.9 to 4.4 ms. After the fifth stroke, at 100,000 to
-  128,000 listed pairs in the median, a frame took 3.2 to 7.9 ms by the
-  minimum and 7.4 to 15.1 ms by the median of a run, and one of `SolverFEM`
-  6.5 to 7.7 ms and 7.0 to 11.9 ms.
-  On the benchmark alone, three runs with self-contact, four without and
-  three of `SolverFEM`, each in a process of its own and started one after
-  the other on `cuda:0` while one or two other processes used the device,
-  give by the shortest frame of a topology over the runs 1.9 ms with
-  self-contact against 1.5 ms without on the uncut pool and 2.7 to 3.2 ms
-  against 1.8 ms on the three cut topologies, 1.3 and 1.5 to 1.8 times as
-  long, where `SolverFEM` takes 4.4 ms and 5.3 to 5.6 ms.
-  `Example.cut` took 0.16 to 0.22 s in the 9 cuts of those runs with
-  self-contact, 0.04 to 0.08 s in the 12 without and 0.30 to 0.76 s in the 9
-  of `SolverFEM`. Measured before the rest exclusion and not
-  again: a query radius of 5 mm at $\gamma=0.7$ was slower by the median in
-  every topology; 7.5 mm at 0.79 and 15 mm at 0.89 differed from the default
-  by at most 16 % at the minimum and 14 % at the median, in either
-  direction, in one run; and `SolverFEM` with `--self-collision` took 1.7 to
-  2.0 s per frame before the incision and 8 to 14 s after it in one run of
-  60 frames, and left the body without motion.
 - Before the first cut no node kept less than half of its update in the
   last projection of a frame. After the incision of the benchmark some node
   did in 4 to 12 of the 60 frames, at most 13 nodes of 9,270, and none
@@ -2214,11 +1728,10 @@ all six strokes were accepted in 20 of 20 runs
 
 ### Cutting example
 
-`soft_baymax_neural` steps the pool model of the cutter with this solver;
-the cutter, `CutModel`, the holds and the drawing are those of the cutting
-pipeline, which `soft_baymax_cg` steps with `SolverFEM`. A frame is `--substeps` steps of
-`--solver_iterations` network iterations, two of five by default, and on CUDA
-one recorded graph. Two gradient terms act beside the potential of the
+`soft_baymax_neural` steps the cutter's `CutModel` with the neural solver.
+A frame is `--substeps` steps of
+`--solver_iterations` network iterations, two of five by default.
+Two gradient terms act beside the potential of the
 fragments:
 
 - The floor is `EmbeddedPlaneContact`,
@@ -2233,8 +1746,7 @@ fragments:
 - The holds add the energy of their springs
   (`MaterialHolds.add_energy_gradient`), and every substep first advances
   their targets (`advance_targets`) at the positions that it starts from. The
-  term reads the arrays of the holds at every evaluation, so the recorded
-  frame follows a hold that is made, moved or released later. A hold of this
+  term reads the current hold arrays at every evaluation. A hold of this
   pipeline has the force limit $F_{\max}=m\,(g+9.81\ \mathrm{m/s^2})$ with the
   mass $m$ of the uncut body, 147 N in the default scene: its target is drawn
   back to within $F_{\max}/k$ of its grip at those positions, $k$ being the
@@ -2243,8 +1755,7 @@ fragments:
   were up to 1.08 times that long in 20 runs with self-contact and up to 1.17
   times in eleven without, with the head of the
   body asked 1 m under the floor, a request that threw the body without the
-  limit ([usage](usage.md#holds-of-the-neural-soft-optimizer)). The holds of
-  `SolverFEM` keep no limit.
+  limit ([usage](usage.md#holds-of-the-neural-soft-optimizer)).
 - While a hold exists the example keeps `balance_gate` at 0, because the
   balance would cancel the pull of the hold along the floor, and sets it to 1
   again when the last hold is released. A hold whose material an edit removes
@@ -2252,19 +1763,15 @@ fragments:
   ends without one. The gate is one switch for all pieces,
   so in such a step the solver balances none. Without self-contact the example
   then gives every piece $c$ that carries no anchor of a hold the translation
-  of [step 5](#step-order-and-cuda-graphs) itself (`FreePieceBalance` of the
+  of [step 5](#step-order-and-momentum-balance) itself (`FreePieceBalance` of the
   examples): around every step it sums $m_j\tilde x_j$ and $m_jX_j$ over the
   piece in double precision, moves its positions by
   $-P\sum_{j\in c}m_j(X_j-\tilde x_j)/\sum_{j\in c}m_j$ and its velocities by
   that over $h$. The momentum of such a piece along the floor is then
-  $e^{-ch}p_c+h\,m_c\,g$ after every step, as with the gate at 1. Measured: a
-  hold that dragged the body 0.1 m in two seconds left the two arms that had
-  been cut off within 0.006 mm of where their own momentum took them, and
-  without this balance they followed the body by 84 to 90 mm (CUDA, eight runs
-  each, four and four in one process); and of a cube cut in two, the half
-  without a hold ended a second of free fall within 3 µm of the fall of its
-  centre while the other half was dragged 46 mm (CPU and CUDA). The piece
-  that a hold grips is
+  $e^{-ch}p_c+h\,m_c\,g$ after every step, as with the gate at 1.
+  On the CPU, for a cube cut in two, the half without a hold ended a
+  second of free fall within 3 µm of the fall of its centre while the
+  other half was dragged 46 mm. The piece that a hold grips is
   balanced by neither, so nothing is guaranteed for its momentum: under the
   request 1 m below the floor the body slid 0.4 to 0.6 m along the floor in
   two seconds. With self-contact the pieces share one translation and the
@@ -2274,10 +1781,9 @@ The floor term copies the surface it is built for, and the solver holds the
 rows of its model. At every accepted cut the example therefore builds a floor
 term and a solver for the published model, the solver at the live state
 (`state`), hands it the history of the solver before with `adopt_history` and
-the node copies of the cut, and records the frame again. It does so before the
-cutter commits the cut and replaces the solver and the graph in use after it,
-so a stroke that meets no material, a cut that the cutter rejects and an edit
-that fails keep them. A hold made before a cut holds the same material after
+the node copies of the cut. It builds these before the cutter commits the
+cut and replaces the old solver only after a successful commit. A rejected
+stroke leaves the solver in place. A hold made before a cut holds the same material after
 it: on a cube cut under its hold the grip point did not move at the cut, and
 without self-contact the piece cut off fell, in 0.2 s to within 0.2 µm of the
 free fall of its centre, while the held one stayed
@@ -2285,60 +1791,10 @@ free fall of its centre, while the held one stayed
 self-contact, where no piece is balanced by itself, the piece cut off ended
 1.4 mm from that fall in one run.
 
-Measured on the cutting benchmark, an incision at frame 30 and slices at
-frames 90 and 150 over 300 frames, without self-contact, with this solver at
-two substeps of five iterations and `SolverFEM` at four substeps of 30 CG
-iterations. Times, from four runs of this solver and three of `SolverFEM`,
-each in a process of its own and started one after the other on `cuda:0`
-while one or two other processes used the device at 0 to 93 %: the shortest
-frame without a stroke over the runs takes 1.5 ms
-on the uncut pool and 1.8 ms on each of the three cut topologies of 39,700 to
-40,400 fragments, against 4.4 ms and 5.3 to 5.6 ms for `SolverFEM`, which is
-2.9 to 3.0 times as long; the median over the frames without a stroke of the
-quietest run of each is 1.9 ms against 6.3 ms. `Example.cut` takes 0.04 to
-0.06 s in 11 of the 12 cuts and 0.08 s in one with the new solver and its
-graph, and 0.30 to 0.34 s in five of the 9 cuts and 0.69 to 0.76 s in four
-with the matrix and the contact topology of `SolverFEM`. The other numbers
-are from nine runs with the two pipelines alternated frame by frame in one
-process on a CUDA device shared with other work. The lowest surface point
-stayed 0.24 to 1.6 mm under the floor
-after landing, where `SolverFEM` at that budget sinks 33 to 40 mm; the centre
-of mass moved at most 2.1 µm sideways. The median of the residual over the
-frames of a topology was 0.014 to 0.016 N before the incision, 0.027 N after
-it, 0.034 to 0.035 N after the first slice and 0.0001 to 0.0022 N after the
-second in the nine runs. Read every tenth frame from frame 59 on, $\det F$ of
-the fragments of this solver lay between 0.026 and 1.45 over the nine runs,
-and at the last frame its smallest value was 0.050 to 0.15 and its largest
-1.32 to 1.34 from run to run; with `SolverFEM`, its stretch clamp and its
-volume guard it lay between 0.28 and 1.34. Nine earlier runs of the same
-measurement, on a busier device and before the last iteration of a step on a
-cut model gave the nodes of small fragments their own step and raised small
-volumes, had $\det F$ between $1.2\cdot10^{-4}$ and 28, and in three of the
-runs four to seven fragments held below $\det F=0.01$ at a residual of 0.007
-to 0.009 N to the last frame, as [Limits](#limits) describes.
-
-With the three strokes applied before the first frame the pipelines cut the
-same undeformed body, and the tetrahedra that no stroke touched, 37,475 with
-96.6 % of the volume, can be compared by their centroids. Against `SolverFEM`
-at 32 substeps of up to 400 CG iterations without material damping, in one
-run, the volume-weighted mean distance was 5.6 mm for this solver and 3.2 mm
-for `SolverFEM` at four substeps of 30 during the fall (frame 11), 38 to
-63 mm and 42 to 74 mm during the impact (frames 20 to 26), and 16.7 mm and
-26.7 mm at rest (frame 119); `SolverFEM` at 16 substeps of 200 was 2.0 mm
-from the reference at rest. Most of the distance of `SolverFEM` at rest is
-the depth it sinks into its floor, which falls with its budget: 37 mm at four
-substeps of 30, 10.7 mm at 16 of 200 and 5.2 mm at 32 of 400. In that run the
-residual of this solver was 0.36 to 0.63 N from frame 59 on and its lowest
-surface point 7 to 20 mm under the floor. In five later runs with these
-strokes, on the solver with the two steps of the last iteration named above,
-the smallest $\det F$ at frame 30, during the impact, was $1.6\cdot10^{-4}$ to
-$2.1\cdot10^{-4}$ among the fragments below a hundredth of their tetrahedron,
-$2.7\cdot10^{-3}$ to $9.6\cdot10^{-3}$ among those of a hundredth to a half
-and $1.5\cdot10^{-3}$ to $2.4\cdot10^{-2}$ among the others, whole ones
-included; the largest $\det F$ was 1.9 and the residual 0.10 to 0.12 N. Five
-runs before those steps had $1.0\cdot10^{-4}$ to $2.3\cdot10^{-4}$ below a
-half, $0.9\cdot10^{-4}$ to $1.6\cdot10^{-3}$ among the others and a largest
-$\det F$ of 14 to 25.
+The [six-cut workload](validation.md#parallel-cpu-contact-with-metal-inference)
+measures simulation separately from topology edits. It checks finite
+states, signed volumes and contact overflows. These checks cannot tell
+whether a detached piece falls at the right rate; see [Limits](#limits).
 
 ### Training
 
@@ -2368,13 +1824,11 @@ is a torch module built from the declaration of the network: a `Linear` per
 `"linear"` step and a `LayerNorm` per named `"layer_norm"`, under the names
 of the weights file, and a `forward` that walks the stages of
 [Predictor and network](#predictor-and-network) on the episodes of a batch,
-packed one after the other. It is the third reader of a declaration, beside
-the FP32 and the tensor-core kernels of the solver, and the only one that
-needs torch: `Trainer` imports it when it is built, nothing else in the
-package does, and the weights it leaves run in the Warp kernels alone. The
-arrays of the pool reach torch through `wp.to_torch` without a copy, on CUDA
-on Warp's stream of the device: the module reads the gradients that the
-kernels wrote and writes the proposals that they evaluate.
+packed one after the other. The trainer imports torch only when built.
+The CPU Warp kernels use the same declaration for inference without torch.
+The pool arrays reach torch through `wp.to_torch` without a copy:
+the module reads the gradients the kernels wrote and writes the proposals
+they evaluate.
 
 The update of a free vertex is $u_i=e^{s}\odot d_i$ with the direction
 $d_i$ and the new logarithm of the step scale $s=\max(s_0+\Delta,-20)$ per
@@ -2394,7 +1848,8 @@ zero stays zero. The module adds the two sums over the vertices of an
 episode, the mean square of the gradient and the pooled row, in float64, as
 the kernels do.
 
-Measured on an NVIDIA GB10 and on its CPU, for the bundled weights, the
+In [historical CPU checks](validation.md#training-on-pytorch-2026-12-13)
+for the bundled weights, the
 [second network](#a-variant-of-the-network) and drawn declarations with drawn
 weights on meshes of up to 2,431 vertices: the module in float64 differs from
 the float64 reference of the tests by at most $3.5\cdot10^{-15}$ of the step
@@ -2404,8 +1859,8 @@ and by one FP32 spacing of the logarithm of the scale, while each lies
 within $1.7\cdot10^{-6}$ of the reference. Against the backward pass written
 by hand in Warp kernels, which this trainer replaced, on the same FP32 inputs
 of pools with up to 9,261 vertices per mesh, the parameter gradients differ
-by at most $1.2\cdot10^{-6}$ of the largest entry of an array on `cuda:0` and
-$1.9\cdot10^{-6}$ on the CPU; torch in float64 lies within $1.1\cdot10^{-6}$
+by at most $1.9\cdot10^{-6}$ of the largest entry of an array on the CPU;
+torch in float64 lies within $1.1\cdot10^{-6}$
 of that pass and within $2.4\cdot10^{-6}$ of the module in FP32.
 [test_neural_soft_torch_network.py](../tests/test_neural_soft_torch_network.py)
 checks the module against the reference and the FP32 kernels, the two rules,
@@ -2478,65 +1933,18 @@ $\epsilon=10^{-8}$ and the same decoupled decay. These are the defaults of
 
 The rounding of that iteration belongs to the method, and it makes a Muon
 step sensitive to the order of its sums. At steps 2, 10, 30 and 60 of a run
-on the pool of `train_neural_soft_optimizer`, 62 to 75 of the 96 singular
+on the original training pool, 62 to 75 of the 96 singular
 values of what
 the iteration starts from for the largest matrix lay below $2^{-9}$ of the
 largest one, the bfloat16 rounding of that value, and one step of the
 iteration multiplies a small singular value by about $a$. A Muon step in
 bfloat16 differed there from the same step iterated in float64 without
-rounding by 25 to 49 % of the move of the worst matrix in the 2-norm, and
-from one state a step of torch on the CPU differed from the step on CUDA by
-6.0 % of the largest move of a matrix in the median over the first 60 steps
-and by 25 % at most; for the AdamW parameters the figures are
-$4.0\cdot10^{-6}$ and $1.1\cdot10^{-3}$. Runs on two devices therefore part
-within a few steps. On one device a run repeated bit for bit wherever it was
-measured: two trainers built alike compared after each of 20 steps, on
-pools of three blocks of 64, 343 and 2,197 vertices with and without
-self-contact, 12 runs on the CPU and 12 on `cuda:0`, and whole runs in two processes
-each, which are named with the checkpoint below. torch
-does not promise this on CUDA; a trainer restored from a checkpoint holds
-the saved state bit for bit and continued like the saving one in the same
-measurements.
+rounding by 25 to 49 % of the move of the worst matrix in the 2-norm.
+Small rounding differences can therefore grow over multiple training steps.
 
-The trainer in Warp kernels that this one replaced and this one ran
-`train_neural_soft_optimizer` over the same schedule of 3,000 steps on an
-NVIDIA GB10, from
-eight seeds each. From one seed the two draw the same episodes and follow
-each other at first: after 100 steps their convergence statistics differ by
-at most 0.0009 over the three budgets and after 300 steps by at most 0.010,
-with the same number of degenerate episodes in every record; between step
-400 and step 1,100 they part, as two devices do. At the end the statistic
-for 10, 20 and 30 iterations was -0.38, -0.51 and -0.63 with the Warp
-trainer and -0.38, -0.50 and -0.65 with this one in the mean over the seeds,
-while the two trainers differ on one seed with a standard deviation of 0.08,
-0.16 and 0.18: the seeds differ more than the trainers. Every episode stayed
-valid in every run. 3,000 steps are 0.6 % of the default schedule, and their
-weights are not ones to use, with either trainer. Dropped as the uncut Baymax
-of the example without self-contact, the eight files of the Warp trainer left
-a residual of
-$6\cdot10^{-3}$ to 1.5 N at frame 300 and those of this trainer
-$1.6\cdot10^{-5}$ to 1.2 N, where the bundled weights leave
-$1.2\cdot10^{-5}$ N; the body still moved faster than 0.1 m/s at frame 400
-with six and with four of the eight, and with one file of this trainer it
-left the scene.
-
-The bundled weights are of neither of the two: an earlier trainer in torch
-made them in 140,000 steps
-([assets](../src/newton_solver_fem/examples/assets/README.md)). This trainer
-ran that recipe once, `--scenes baymax --steps 140000 --budgets 5 10 20
---seed 317`. Every episode stayed valid, and the statistic for 5, 10 and 20
-iterations was -0.80, -1.24 and -1.88 in the mean of the last ten records.
-Dropped as the uncut Baymax, its weights land the body in frame 15 and pass
-the final check as the bundled weights do, with a residual at rest of 1.16
-to $1.49\cdot10^{-5}$ N without self-contact, where the bundled weights
-leave 1.16 to $1.21\cdot10^{-5}$ N, and of 1.71 to $1.85\cdot10^{-5}$ N
-with it, where they leave $1.15\cdot10^{-5}$ N. Sixty frames
-after the last of three strokes the residual was $3.2\cdot10^{-3}$ N
-against $1.8\cdot10^{-3}$ N without self-contact, and 0.32 N against
-0.011 N with it, where the cut pieces still moved
-([the numbers](validation.md#training-on-pytorch-2026-12-13)). It is one
-run of one seed, and the bundled weights stay. The default schedule of
-500,000 steps has not been run with this trainer.
+An earlier PyTorch trainer made the bundled weights in 140,000 steps
+([asset provenance](../src/newton_solver_fem/examples/assets/README.md)).
+The initialization and trainer have changed since that run.
 
 The defaults of the schedule in `TrainingConfig` are the values of NeDO's
 released training configuration, among them 500,000 steps, one horizon
@@ -2545,18 +1953,10 @@ tetrahedra, the region of 4 m and the seed 20261210 are this package's own;
 NeDO's configuration has the seed 317. The network is no part of the
 schedule and has one name, the declaration that the trainer is given:
 `Trainer(..., declaration=...)`, by default `NetworkDeclaration.bundled()`,
-width 96 and depth 1, the size of NeDO's network. The example
-`train_neural_soft_optimizer` builds
-the bundled family at `--width` and `--depth` or takes the `DECLARATION` of
-`--declaration FILE`, and refuses a size beside a file. `Trainer` refuses a
+width 96 and depth 1, the size of NeDO's network. `Trainer` refuses a
 mesh that does not fit the region and a self-contact slot whose rows are full
-at rest. The example keeps the shares of the schedule, 1 % and 20 %,
-for other run lengths; its own defaults are the recipe of the bundled
-weights, 140,000 steps, 5, 10 or 20 iterations, the seed 317 and the ranges
-of `--scenes baymax` ([usage](usage.md#training-the-neural-soft-optimizer)).
-`SceneDistribution.draw` draws the material, the loads
-and the start state of an episode, by default from these ranges, which are
-`--scenes broad`:
+at rest. `SceneDistribution.draw` draws an episode's material, loads and
+initial state from these default ranges:
 
 | Quantity | Draw |
 | --- | --- |
@@ -2582,15 +1982,14 @@ a suture phantom pad, a mesh of another project that is not bundled here
 finds 7,651,530 pairs at rest, of which rows of 256 hold 2,888,622; with the
 lengths that follow the mesh (1.56 mm, 0.23 mm, 0.39 mm) the fullest rows
 hold 38 vertex-triangle and 50 edge-edge pairs, as many as those of Baymax at
-half size (35 and 59). No mesh with self-contact of the pool of
-`train_neural_soft_optimizer`
-is finer than 8 mm in the 18 seeds that were looked at (the smallest median
+half size (35 and 59). No mesh with self-contact in the original training
+pool was finer than 8 mm in the 18 seeds examined (the smallest median
 edge is 8.14 mm, which is also the smallest of the default seed 317), so the
 default pool is trained with the three lengths as
 they are set. `Trainer`
 refuses a slot whose rows are full at a detection at rest, with the counts;
-`contact_capacity` sets the rows. Detection takes the same time at any
-capacity, and the default of 256 was sized on Baymax at half size (median
+`contact_capacity` sets the rows. The default of 256 was sized on
+Baymax at half size (median
 edge 9 mm): its fullest rows, with 35 and 59 pairs at rest against 13 and 24
 at full size, held 121 and 126 in the first 3,000 steps of a run on the
 default pool, and crushed bodies still overflow them in bursts, 425,038 pairs
@@ -2619,11 +2018,9 @@ Training and the solver differ in these known ways:
 - Training shortens the query radius, the contact radius and the rest
   exclusion on a mesh whose median edge is below 8 mm; the solver uses the
   lengths it is given.
-- Training runs the torch module in FP32; the solver runs the FP16
-  tensor-core kernels where they apply (the bundled family at widths 32 to
-  256 in steps of 32, on a CUDA device for which Warp compiles sm_80 or
-  newer) and its FP32 kernels elsewhere, and its attribute `network` names
-  which.
+- Training runs the PyTorch module in FP32 on the CPU. Inference uses
+  FP32 Warp kernels by default. Opting into Metal introduces FP16 weights
+  and activations with FP32 reductions.
 
 A checkpoint is one uncompressed `.npz` archive, 10.9 MB for the default
 pool. It is written under a `.partial` name, flushed to the disk and then
@@ -2670,34 +2067,16 @@ rests. A parameter without optimizer entries starts anew, as all do before
 the first step. Where a refusal shows only after a part of the state
 was taken over, the trainer restores the state it had before the call, the
 way a checkpoint is restored, and continues as if the call had not been made.
-[Usage](usage.md#training-the-neural-soft-optimizer) describes the
-tool and its narrower `--scenes baymax` ranges.
 
 Every draw of a run comes from one NumPy generator, every floating-point sum
 of the episodes' kernels runs in a fixed order, and the self-contact pushes
-are added as integers. No module option of Warp is changed for this, so the
-kernels that the solver shares are compiled as before. What torch adds on
-CUDA, the gathers over neighbours and episodes and their backward passes,
-repeated as well wherever it was measured, without a promise of torch that it
-always does: two runs of one seed took the same steps bit for bit, and a run
-resumed from a checkpoint, also one taken in the middle of time steps,
-continued as the uninterrupted run, on one device with one installation of
-Warp, NumPy and torch. On `cuda:0` of an NVIDIA GB10, two processes of
-`train_neural_soft_optimizer` wrote the same weights file and the same
-checkpoint, byte for
-byte, after 300 steps of its pool, and so did a third that was
-interrupted after 230 steps and resumed at its checkpoint of step 200; 3,000
-steps of the [second network](#a-variant-of-the-network) gave the same two
-files whether the run was interrupted after 1,234 steps and resumed at step
-1,000 or ran through; and two processes of
-`soft_baymax_neural --train-steps 200` wrote the same weights file.
-[test_neural_soft_training.py](../tests/test_neural_soft_training.py) repeats
-this on small pools on the CPU and on CUDA. It does not hold between devices:
-the runs part within a few steps, as said above, and the small run of the
-tests ended with a convergence statistic between -1.21 and -1.07 on the CPU
-and between -1.24 and -1.04 on `cuda:0` over ten seeds. Another GPU or
-driver was not tried; the runs were made with torch 2.10.0+cu130, and the
-tests pass with torch 2.15.0 as well.
+are added as integers. In twelve historical CPU comparisons on small
+pools, two identically initialized trainers agreed bit for bit after each
+of 20 steps. The convergence statistic of a small CPU run ranged from
+−1.21 to −1.07 across ten seeds. See
+[test_neural_soft_training.py](../tests/test_neural_soft_training.py) for
+the checkpoint and resume checks. Identical trajectories across machines
+or library versions are not guaranteed.
 
 **Further training in the example.** `soft_baymax_neural --train-steps N`
 continues given weights with this trainer
@@ -2721,17 +2100,6 @@ run from initial weights:
   cosine over the N steps. A weights file holds the network alone, so Muon
   and AdamW start with zero moments.
 
-Measured on `cuda:0`, one run per N from the bundled weights and the body
-then without and with self-contact
-([the numbers](usage.md#training-the-weights-further)): after 200 and
-after 2,000 steps the uncut Baymax lands and comes to rest as with the bundled
-weights, with a residual at rest between 12 % below and 6 % above theirs.
-After 20,000 steps that residual is 13 to 21 % lower. What the trained
-weights do after a cut was not measured. The trainer held
-0.75 GiB of Warp's memory pool during the training and nothing of it once the
-weights were returned, before the body was built; torch reserved 0.8 GiB and
-keeps it until the process ends.
-
 ### Limits
 
 - **Filtered pairs.** Pairs within two rings of each other, the default
@@ -2740,7 +2108,7 @@ keeps it until the process ends.
   passed through triangles at once, all among filtered pairs and none among
   protected ones. `filter_rings=1` protects all but incident and rest-close
   pairs; at a 15 mm query radius it tracks 266,566 pairs on the rest Baymax
-  instead of 5,707, and a projection at rest takes 1.4 to 1.5 times as long.
+  instead of 5,707.
 - **Full rows.** A pair dropped from a full detector row is neither truncated
   nor penalised, and a full row keeps its lowest ids, not its nearest pairs.
   `contact_overflow()` counts the dropped pairs; a nonzero count asks for
@@ -2763,421 +2131,59 @@ keeps it until the process ends.
   for 30 to 1,000 CG iterations. Compare the solvers by their trajectories
   against a refined reference, and report the residual of $G$ as this
   solver's own convergence measure.
-- **Lone small bodies.** A lone body without interior nodes, or of fewer than
-  about 30 nodes, does not come to rest at cells of 1 cm and more and is
-  thrown off the floor at cells of 5 cm; its mechanical energy grows. Every
-  update is accepted, and on such a body the bundled weights raise the step
-  scale to its cap. Dropped from 0.2 m with the settings of
-  `soft_baymax_neural`, over 720 steps of 1/120 s on `cuda:0`, the kinetic, gravitational,
-  elastic and floor energy of one tetrahedron of 5 cm rose to 47 times its
-  start and its centre to 2.1 m, and that of a cube of 5 cm in six tetrahedra
-  to 1,014 times and 1.1 m. The size of the growth is no constant of the
-  solver. The numbers above are of the tensor-core kernels, and that run
-  repeats on the device; with the FP32 kernels the same run gives 57 and
-  58 times on `cuda:0` and 47 and 1,961 times on the CPU. The energy of a
-  cube of 5 cm in 48 tetrahedra, which has a node inside (27 nodes), stayed
-  at or below its start in each of these runs, and `SolverFEM` lands and
-  rests the six tetrahedra.
-- **Repeatability.** With either network, steps repeat bit for bit on a
-  device, with self-contact as without: the fractions are minima over the
-  pairs and the penalty gradient is summed in integers. Three instances of
-  the Baymax drop with self-contact agreed in every array after each of 600
-  frames on one CUDA device, and so did a fourth whose pair list was too
-  short.
+- **Lone small bodies.** A small body without interior nodes may fail
+  to settle. Every update is accepted, and the bundled weights can raise
+  the step scale to its cap. Dropped from 0.2 m with the settings of
+  `soft_baymax_neural` over 720 steps of 1/120 s on the CPU, the total
+  kinetic, gravitational, elastic and floor energy reached 47 times its
+  initial value for a single 5 cm tetrahedron and 1,961 times for a 5 cm
+  cube of six tetrahedra. For the same cube in 48 tetrahedra (27 nodes,
+  including an interior node), the energy stayed at or below its initial
+  value. `SolverFEM` lands and rests the six tetrahedra.
+- **Repeatability.** The pair fractions are minima and the penalty sums
+  are integers. This does not make the entire trajectory independent of
+  rounding, especially across [Warp and Metal](validation.md#experimental-metal-physics-2026-12-16).
 - **Cut bodies.** Without a `contact_surface` a cut body has no self-contact:
   the lips of a cut and the parts of the body pass through each other, and
   the momentum of each part is balanced by itself. With self-contact the parts
   share one translation, so each can drift along the floor as the iterations
-  leave it; see [Step order and CUDA graphs](#step-order-and-cuda-graphs). The
-  floor of a cut body is a gradient term whose pushes are summed in integers.
-  Two runs of one cut body repeat bit for bit while no hold is held; on CUDA
-  two runs that make the same cut differ from the first frame after it,
-  because the cutter lists its fragments and surface triangles in the order
-  of its threads, and their next cut makes other fragments
-  ([Inactive particles and cut bodies](#inactive-particles-and-cut-bodies)
-  gives the sizes). The inversion guard keeps every fragment at a
-  positive volume and no more. The nodes that a cut leaves with less than a
+  leave it; see [Step order and momentum balance](#step-order-and-momentum-balance).
+  The Warp floor term sums pushes in integers. The inversion guard aims to
+  keep fragment volumes positive, not to prevent severe compression.
+  The nodes that a cut leaves with less than a
   tenth of their stiffness take a Newton step of their own in the last
-  iteration of a step, and the cut fragments a volume sweep
-  ([Inactive particles and cut bodies](#inactive-particles-and-cut-bodies)):
-  on the cutting benchmark the smallest $\det F$ over the 300 frames was 0.05
-  in each of 47 runs with them and $6\cdot10^{-5}$ to $7\cdot10^{-3}$ in 48
-  without, of which 16 ended with a fragment below 0.01. That is measured and
-  no bound: a sweep covers a part of the way, and without the balance
-  $\det F$ fell to 0.03. Soft nodes that share fragments return in an
-  oscillation over tens of steps, the residual over the last 30 frames at rest
-  is 40 to 70 times the one without the two steps ($5\cdot10^{-4}$ N), and
-  with self-contact they ran in the tests and in 16 runs of the example. A
-  piece that a stroke cuts off does not fall as it should. Of 140 pieces of 6
-  to 160 rows, cut off in the air or from the lying body (39 strokes, 240
-  frames after each cut, no self-contact), 23 came to rest on the floor; 45
-  hovered, 21 rose (to 1.16 m from 0.65 m), 24 fell slowly and 27 went 1 to
-  3.2 mm under the floor. With self-contact 8 of 47 came to rest, in each of
-  two runs. Larger pieces cut off in the air land late: 18 pieces of 207 to
-  2,015 rows (47 g to 0.86 kg) reached the floor 29 to 59 frames after the
-  free fall of the step has them there. Four pieces of 9 to 102 nodes
-  (0.013 g to 8.5 g) shaved off at frame 6 of the fall, in one run of 300
-  frames per pipeline on `cuda:0`: three had not landed at the end, those of
-  9, 20 and 49 nodes 21 to 543 mm above the floor at 4 mm/s without
-  self-contact and those of 9, 20 and 102 nodes 132 to 507 mm above it with
-  self-contact, and the fourth landed 113 and 221 frames after its free
-  fall; `SolverFEM` landed every one in 25 to 31 frames, as free fall
-  does. The cause: nothing in a step gives a
-  piece its own momentum along the normal of the floor. The network divides by
-  the gradient of all rows and gives the rows of a light piece the motion of
-  the body, the truncation works about the mean displacement of all vertices,
-  and the balance acts along the floor only. A remedy, one translation per
-  piece along that normal, was measured on a copy of the solver and is not
-  part of it. The runs counted below are older: they had neither these steps nor
-  self-contact and one translation for all parts of the body, as the balance
-  was before each part had its own; they were not repeated since. On the
-  cutting benchmark
-  (Baymax dropped from 0.2 m, an incision at frame 30 and slices at frames 90
-  and 150, 300 frames of two substeps with five iterations, the balance on)
-  the smallest $\det F$ among the fragments below a hundredth of their
-  tetrahedron was $10^{-5}$ to $4\cdot10^{-2}$ at the end of 16 runs;
-  `soft_baymax_cg` with `SolverFEM`, its stretch clamp and its volume guard keeps every
-  fragment above 0.12 through the same strokes. In 17 of 122 runs of that drop
-  with the incision, with or without the slices, some elements were held at
-  $10^{-4}$ and kept the median of the residual over sixty frames or more at
-  0.1 to 0.2 N, ten times the nodal weight; in the run that was examined they
-  were ten fragments near one end of the incision. None of 26 runs without the
-  balance did (Fisher's exact test, $p = 0.04$); that difference is not
-  explained. With the guard given only the fragments of at least a hundredth
-  or of at least half of their tetrahedron, an experiment and not an option of
-  the solver, none of 12 runs with the balance did, which at the rate above
-  happens by chance once in six, and 2 to 9 of the smaller fragments were
-  inverted at the end. On these benchmark strokes the solver as it is now
-  kept no such residual, in none of the 48 runs without the two steps and
-  none of the 114 with them. With other strokes or budgets it does: in 52 of
-  166 runs without the two steps and in 14 of 238 with them, as
-  [Inactive particles and cut bodies](#inactive-particles-and-cut-bodies)
-  counts.
+  iteration of a step, followed by a volume sweep over cut fragments.
+  The [historical cutting study](#inactive-particles-and-cut-bodies)
+  found fewer collapsed fragments but larger residuals at rest. A sweep
+  covers only part of the requested displacement, and soft nodes that
+  share fragments can oscillate for tens of steps.
+
+  Small pieces may hover or land late. The network normalizes by the
+  gradient of all rows and uses one step scale per axis for the whole
+  body. Truncation works about the mean displacement of all vertices,
+  and momentum balance acts only along the floor. Nothing enforces a
+  separate vertical momentum equation for each detached piece.
 - **Scope.** One world, Tet4 only, a frictionless floor and frictionless
   self-contact. With self-contact the translation of the momentum balance is
   shared by all bodies of the world.
   The features are in world axes with one step scale per axis, so the network
   is not rotation-equivariant.
 - **Gradients.** No differentiation through a step of this solver is
-  claimed. Every kernel is built with `enable_backward=False`, the step keeps
-  no tape, and training differentiates only the network, with the analytic
+  claimed. The step keeps no tape, and training differentiates only the
+  network, with the analytic
   $\partial G/\partial X$ as its upstream gradient.
 
-## Networks on tensor cores
+## Float32 perceptrons inside a step
 
-[tensor_cores](../src/newton_solver_fem/_src/tensor_cores/__init__.py) is the
-part of this package that evaluates networks on the tensor cores of a CUDA
-device from Warp, without torch. It is for small networks inside a simulation
-step: a multi-layer perceptron (MLP) over 262,144 rows ran 20 and 31 times as
-fast on it as with tuned FP32 layer kernels, as measured below. The price is
-FP16 operands, which keep about three digits, and a CUDA target of sm_80 or
-newer. `TensorCoreMLP` is ready to use, and a network of another shape is
-declared in Python as lists of steps, without native code of its own. The
-package has four source files.
-[tensor_cores.cuh](../src/newton_solver_fem/_src/tensor_cores/tensor_cores.cuh)
-is CUDA code: the matrix product and one generic piece per kind of step
-around it. [native.py](../src/newton_solver_fem/_src/tensor_cores/native.py)
-tells where that code runs, places it in a Warp module, checks what was
-compiled and packs weights for it.
-[stage.py](../src/newton_solver_fem/_src/tensor_cores/stage.py) takes the
-steps of a network, writes one fused kernel per stage out of the pieces of
-the header and launches it.
-[mlp.py](../src/newton_solver_fem/_src/tensor_cores/mlp.py) is a perceptron
-declared that way, `TensorCoreMLP`, with its float32 counterpart
-`Float32MLP`; the package exports both. The optimizer network
-([Predictor and network](#predictor-and-network)) is such stages, two for the
-bundled weights, and
-`tensor_core_mlp` is the example of the perceptron
-([A network inside the step](usage.md#a-network-inside-the-step)).
+`Float32MLP(layers, activation="silu", device="cpu")` evaluates independent
+rows with one Warp kernel per layer. Each layer is a pair of NumPy arrays,
+a weight $W$ of shape `(outputs, inputs)` and a bias $b$ of shape `(outputs,)`.
+For input row $x_i$ it computes $y_i=W x_i+b$ and applies the activation
+elementwise except on the last layer. Hidden activations are kept in
+float32 arrays and reused for later evaluations with the same row count.
 
-**Matrix product and layout.** The product is the instruction
-`mma.sync.aligned.m16n8k16`, which PTX offers from sm_80 on. Across the 32
-lanes of a warp it adds to a sum $C$ of 16 rows by 8 columns in FP32 the
-product of an operand $A$ of 16 rows by 16 inputs and an operand $B$ of 16
-inputs by 8 outputs, both FP16:
-
-$$
-C_{rn}\leftarrow C_{rn}+\sum_{k=0}^{15}A_{rk}B_{kn}.
-$$
-
-A warp therefore owns 16 rows: row $i$ of an array is row $i \bmod 16$ of
-warp $\lfloor i/16\rfloor$, and a kernel with such products is a
-one-dimensional launch of two threads per row, rounded up to whole warps,
-whose thread index is the lane.
-Lane $l$ is $g=\lfloor l/4\rfloor$ and $t=l \bmod 4$. Of the rows $g$ and
-$g+8$ of its warp it holds the columns $8n+2t$ and $8n+2t+1$ of every
-fragment $n$ of eight columns, so a sum is four FP32 registers per lane and
-fragment. Two neighbouring sums, rounded to FP16 and packed in pairs, are the
-operand $A$ of the next product without an exchange between lanes. A layer
-of $I$ inputs and $O$ outputs, both padded with zeros to multiples of 16, is
-$I/16$ steps of $O/8$ products.
-
-**Records.** `float16` rounds the weights of a layer once from float64 to
-FP16, and `weight_records` stores them per lane in the order the kernel
-multiplies them: a record of 16 bytes is the share of one lane in the
-operands $B$ of two products, and a lane reads every 32nd record of one
-stream. `column_records` stores a value per column, such as a bias, as a
-table of four FP32 values per record and lane position $t$. The header and
-the docstrings of these three functions in native.py give the layout of
-rows, lanes and records in full.
-
-**Declaring a network.** A stage is one launch that carries one value $x$ per
-row through its steps without leaving the registers of a warp. The steps are
-tuples, and the parameters a mapping of names to NumPy arrays, named like the
-state of a torch module:
-
-| Step | What it does to the value $x$ of a row |
-| --- | --- |
-| `("input", columns)` | $x$ is the row of a `wp.float32` array of shape (rows, columns) |
-| `("lanes", columns)` | $x$ is computed by a Warp kernel of the network, which then calls the stage |
-| `("neighbour_mean", slot, columns)` | $x$ is the mean of the rows of a slot that the list of the row names |
-| `("linear", name)` | $x\leftarrow Wx+b$ with `name.weight` and `name.bias` |
-| `("silu",)`, `("gelu",)`, `("relu",)`, `("tanh",)` | $x\leftarrow\phi(x)$ |
-| `("layer_norm",)`, `("layer_norm", name)` | $x\leftarrow(x-\bar x)/\sqrt{\operatorname{var}x+\epsilon}$ over the columns, with a name times `name.weight` plus `name.bias` |
-| `("keep",)`, `("add",)` | remembers $x$ in FP32; adds what was remembered |
-| `("store", slot)`, `("add", slot)` | writes $x$, rounded to FP16, to a slot for a later stage, and $x$ goes on unrounded; adds the row of a slot |
-| `("pool",)` | adds $x$ to the sum over all rows, which is set to zero before every launch |
-| `("clear_pool", columns)` | sets the sums of the `"pool"` of a later stage, over that many columns, to zero; $x$ stays as it is |
-| `("output", columns)` | writes the first columns of $x$ to a `wp.float32` array |
-
-A residual block $y=h+\mathrm{LayerNorm}(W_2\,\mathrm{gelu}(W_1h+b_1)+b_2)$
-behind an embedding $h=W_0x+b_0$ is one stage:
-
-```python
-steps = (
-    ("input", 12),
-    ("linear", "embed"),  # parameters["embed.weight"] has the shape (32, 12)
-    ("keep",),
-    ("linear", "hidden"),  # (48, 32)
-    ("gelu",),
-    ("linear", "back"),  # (32, 48)
-    ("layer_norm", "norm"),  # gain and offset of the shape (32,)
-    ("add",),
-    ("output", 32),
-)
-stage = Stage(steps, parameters, device="cuda:0")  # compiles; before a recording
-stage.bind(rows, inputs=x, outputs=y)  # checks the two arrays against the steps
-stage.launch()  # one launch; a CUDA graph records it
-```
-
-`Stage` and its helpers are names of the `tensor_cores` package inside this
-one, reached with `from newton_solver_fem._src import tensor_cores` and not
-among the public names; `TensorCoreMLP` is the public name built on it.
-[stage.py](../src/newton_solver_fem/_src/tensor_cores/stage.py) walks the
-steps once: it checks that their sizes fit, packs the weights in the order
-the kernel reads them and writes the CUDA function of the stage as one call
-per step of a piece of the header. C++ needs the sizes when it compiles, so
-every stage is a Warp module of its own, named after its source, and stages of
-the same steps and shapes share it. This example and each kind of step, at
-two sizes, are compared with float64 NumPy in
-[test_tensor_core_stages.py](../tests/test_tensor_core_stages.py): the
-outputs differed by at most $3.3\cdot10^{-3}$ at the worst entry and
-$9.8\cdot10^{-4}$ in the root mean square, in units of the size of the
-outputs.
-
-What needs all rows at once passes through memory between two stages. Rows
-that read other rows are stored by one stage (`"store"`) and read by a later
-one (`"neighbour_mean"`, `"add"` with the slot), so a network whose rows read
-their neighbours once is two stages. The mean over all rows is summed by
-`"pool"` as integers of $2^{-32}$ and read by Warp code through
-`pooled_mean`. The stage only adds to these sums, and sums that are not
-cleared hold the rows of the launches before as well: a stage launched
-earlier in the evaluation sets them to zero with the step `"clear_pool"`,
-which costs no launch, and a network of one stage calls `zero_()` on the
-array of `pool_sums` before every launch. Because the integers hold neither a
-NaN nor a sum of $2^{31}$ or
-more, a `"pool"` is taken only right behind a LayerNorm without a gain, whose
-rows are at most $\sqrt{\text{columns}}$ in size and NaN in every column once
-they held a NaN or an infinity. A row with a NaN makes every mean NaN, and
-`Stage.bind` refuses a number of rows for which
-$\text{rows}\cdot\sqrt{\text{columns}}$ reaches $2^{31}$, which is 134
-million rows of 256 columns.
-
-What is specific to one network stays with that network, as ordinary Warp
-kernels in its own module: inputs that are computed and not read
-(`"lanes"`: a Warp kernel of the network computes the values of its lane and
-then calls the stage; in the columns the step does not have and in the rows
-past the last it leaves zero or another number within the FP16 range, since
-a NaN there would reach the rows or the mean over all rows), and whatever is
-no layer per row. A number that every thread of the kernel of a `"lanes"`
-step needs and that is a sum or a largest value over a few terms is reduced
-over the 32 lanes of a warp with `warp_sum` and `warp_max` of the package, in
-a fixed order and without atomic additions; the launch is whole warps, as
-that of every stage, and a block size that splits a warp is refused when the
-kernel is compiled. For the optimizer network what is specific is the root
-mean square of the gradient, the nine features, the scale head on the mean
-over all vertices and the rule of the step
-([Predictor and network](#predictor-and-network)). They are not steps
-because no second network would use them, and Warp code is read and changed
-without a CUDA file.
-
-The order of an addition is fixed: an `"add"` right behind a `"linear"` is
-taken before the products of that layer, so its sums start from the bias plus
-the added value. Added behind the products the sum would be as correct and
-round differently.
-[test_tensor_core_stages.py](../tests/test_tensor_core_stages.py) holds rows
-on which the two orders differ, and the bits of the two stages of the bundled
-optimizer network
-are pinned in this order ([Predictor and network](#predictor-and-network)).
-
-**What it relies on in Warp.** As found in Warp 1.20.1, and listed in the
-docstring of native.py: the module option `extra_build_options` with
-`wp.ModuleBuildOptions(extra_cuda_preamble=...)`, which Warp marks
-experimental, places the native source behind Warp's own headers in the CUDA
-source of a Warp module, and its text is part of what Warp hashes into the
-name of the compiled module, so an edit is compiled anew; `wp.func_native`
-calls native functions with Warp arrays as pointers and shapes; Warp's
-headers give `wp::half` and its conversions; NVRTC accepts inline PTX and
-defines `__CUDA_ARCH__`; the thread index of a one-dimensional launch is
-`threadIdx.x` modulo the block size; the macro `WP_TILE_BLOCK_DIM` of the
-code Warp writes for a kernel names the block size of its launch, with which
-`warp_sum` and `warp_max` refuse one that is no multiple of 32 (these two
-and the step `"clear_pool"` were run with Warp 1.20.0 and 1.20.1 only); and
-`Device.get_cuda_compile_arch()`,
-which Warp documents for its own use, names the architecture Warp compiles
-for, which can lie below the one of the device; Warp sets it from
-`wp.config.ptx_target_arch` only where it writes PTX, and it writes cubin
-for the device itself where its CUDA toolkit is newer than the driver,
-unless `wp.config.cuda_output` asks for PTX. `is_available` asks for
-sm_80 or newer, the header compiles to nothing below that, and
-`load_kernels` launches a kernel that reports the architecture the code was
-compiled for and raises unless it holds the instruction.
-
-**The perceptron.** For every row $x$ of the inputs and the layers
-$(W_1,b_1),\dots,(W_L,b_L)$ both classes compute
-
-$$
-h_0=x,\qquad h_l=\phi(W_lh_{l-1}+b_l)\quad(l<L),\qquad y=W_Lh_{L-1}+b_L,
-$$
-
-with $\phi$ one of SiLU, GELU, ReLU and tanh. They take the same arguments:
-the layers as NumPy arrays and, for an evaluation, two contiguous
-`wp.float32` arrays of the shapes (rows, inputs) and (rows, outputs) in
-separate buffers. An array of `wp.vec3` is such an array through
-`array.view(wp.float32)`, without a copy. `TensorCoreMLP` is one stage, the
-steps `"input"`, then `"linear"` and the activation in turn, then
-`"output"`, so the whole network runs as one kernel. Every architecture, its
-sizes and its activation, is therefore a Warp module of its own, compiled
-when the first object of that architecture is constructed. Inputs, weights and hidden activations are
-FP16, sums and biases FP32, and the hidden activations stay in registers:
-there is no array between the layers. `Float32MLP` is one FP32 Warp kernel
-per layer with one thread per row and output, on any device, and keeps the
-hidden activations in arrays that it allocates at the first evaluation of a
-number of rows and keeps for every number of rows it has evaluated. An
-evaluation of either launches kernels, so `wp.ScopedCapture` records it with
-the kernels around it. The first evaluation of a number of rows by
-`Float32MLP` allocates and so belongs before the recording, as the
-construction of `TensorCoreMLP` does: memory that Warp allocates while a CUDA
-graph is recorded exists only once that graph has run, so an eager
-evaluation before the first replay would be an illegal access, and
-`Float32MLP` raises instead of allocating inside a recording. A recorded
-graph stays valid when the object evaluates another number of rows later.
-No gradient passes through either class: their kernels are built
-with `enable_backward=False`.
-
-**Measured times.** All on one NVIDIA GB10 (sm_121) with Warp 1.17.0, as
-wall time between two synchronisations of the device, the variants
-alternated in one process, with no other load on the GPU when a run started.
-One evaluation of 262,144 rows with SiLU, replayed from a CUDA graph that
-holds one evaluation, over 60 rounds of 20 replays of `TensorCoreMLP` and one
-or two of `Float32MLP`; minimum and median in ms, and how many times as long
-`Float32MLP` took by each:
-
-| Layers | `TensorCoreMLP` | `Float32MLP` | Ratio |
-| --- | --- | --- | --- |
-| 6-64-64-3 | 0.0670, 0.0678 | 10.1, 11.3 | 151, 167 |
-| 6-128-128-3 | 0.206, 0.207 | 38.7, 40.7 | 188, 197 |
-| 16-128-128-128-16 | 0.338, 0.339 | 78.6, 79.0 | 233, 233 |
-
-Launched eagerly in the same rounds, `TensorCoreMLP` took 0.0678, 0.207 and
-0.339 ms at the least. `Float32MLP` is the plain reference and no tuned FP32
-implementation. The FP32 layer kernels of the optimizer network, which take
-four rows and four outputs per thread, evaluated 6-64-64-3 in 2.27 ms and
-16-128-128-128-16 in 6.90 ms, where in the same rounds `Float32MLP` took
-10.0 and 79.7 ms and `TensorCoreMLP` 0.074 and 0.348 ms (minima of 40
-alternated replays, each followed by its own synchronisation; two runs
-agreed within 0.3 %). Against such kernels the tensor cores were 31 and 20
-times as fast.
-
-**Measured accuracy.** Against the same perceptron in float64, on that
-device: 16,384 rows of standard normal inputs, weights drawn at the scale
-$\sqrt{2/I}$ and biases at 0.1, 20 draws for each of the three sizes of the
-table and each of the four activations. In these draws, which other draws
-leave by a few per cent, the outputs of `TensorCoreMLP`
-differed by $1.7\cdot10^{-3}$ to $9.2\cdot10^{-3}$ at the worst entry of a
-draw and by $3.7\cdot10^{-4}$ to $9.1\cdot10^{-4}$ in the root mean square,
-where the outputs had a root mean square of 0.55 to 2.1; those of
-`Float32MLP` differed by at most $6.6\cdot10^{-6}$. FP16 keeps 11
-significant bits, so one rounding is off by up to $2^{-11}$ of a value:
-about three digits remain with these two or three hidden layers, and every
-further layer rounds once more. With 30 layers of one size and tanh, one
-draw of each on the same rows, the outputs differed by 0.18 at the worst
-entry and $3.5\cdot10^{-3}$ in the root mean square for layers of 16, and
-by $3.2\cdot10^{-2}$ and $2.8\cdot10^{-3}$ for layers of 128; those of
-`Float32MLP` by at most $3.7\cdot10^{-5}$.
-
-**In a step.** `tensor_core_mlp` evaluates 6-128-128-3 on 262,144 particles
-four times per frame between a feature kernel and
-`newton.solvers.SolverSemiImplicit`, all in one CUDA graph. A frame of
-physics took 1.15 to 1.18 ms with `TensorCoreMLP` and 155 to 159 ms with
-`Float32MLP` (minima of 600 frames stepped in turn, three runs). Its `--test`
-gives the final state of the run to both classes and bounds the largest
-difference between a force $f_i^{16}$ of `TensorCoreMLP` and the force
-$f_i^{32}$ of `Float32MLP` for the same particle:
-
-$$
-\max_i\lVert f_i^{16}-f_i^{32}\rVert\le32\cdot2^{-11}\max_i\lVert f(x_i^0,0)\rVert,
-$$
-
-with $f$ the analytic force and $x_i^0$ the start positions: 32 FP16
-roundings of the largest force of the start, 8.95 N, which is 0.140 N. The
-difference was 0.028 to 0.048 N, 6.4 to 11 such roundings, on 13 states of
-each of the two runs of 600 frames. The allowance is a margin over what was
-measured and no proof. Positions are not compared, because the particles of
-the two runs drift apart without limit
-([A network inside the step](usage.md#a-network-inside-the-step)).
-
-**Limits.**
-
-- **Device.** A CUDA device for which Warp compiles sm_80 or newer. Every
-  number above comes from one device, an NVIDIA GB10 (sm_121); no older GPU
-  ran the code. Elsewhere `Float32MLP` computes the same function.
-- **Sizes.** A warp keeps the sums of a layer of up to 256 units in its
-  registers. A wider layer can stand between two linear layers with only an
-  activation between them, in a declared stage and in `TensorCoreMLP` alike:
-  its units are then computed 64 at a time and multiplied into the next
-  layer at once, which gives the bits of the layer kept whole. The layer
-  behind it, and the last layer of a stage, has at most 256 outputs; the
-  inputs of a stage can be wider. The bound was measured on that device
-  before wide layers were computed in chunks, with four layers of one size
-  kept whole on 65,536 rows: the time per matrix instruction was lower at
-  256 units than at 128 for each of the four activations, a third longer
-  than at 256 for GELU at 288 units, and 1.9 to 3.1 times as long for the
-  four at 368. The time of a layer in chunks was not measured. An evaluation
-  takes at most $2^{30}-16$ rows, and with a `"pool"` fewer than
-  $2^{31}/\sqrt{\text{columns}}$. A LayerNorm needs a multiple of 16 columns
-  and the rows of a slot a multiple of 32, and all slots of a stage hold
-  rows of one size.
-- **Steps.** What is no step, a step with other arguments than it takes or
-  at a place where it does not fit, steps behind the last one that leaves
-  the stage, a parameter of another shape or with an entry that is not
-  finite, and an array that does not fit the rows are refused with the
-  reason, when the stage is made or bound and not in the kernel. The steps
-  are those of the table; what a network needs beyond them is a Warp kernel
-  of its own or a new piece of the header.
-- **Range and accuracy.** A weight beyond the FP16 range, whose largest
-  finite value is 65,504, is refused. A row with an input or a hidden
-  activation that is NaN, infinite or 65,520 or more in size gets NaN in
-  every output; the other rows are not affected. A stage made with
-  `guard=False`, as those of the optimizer network are, leaves out the
-  comparison with that range: a value of 65,520 or more then rounds to an
-  infinity. A LayerNorm takes its variance in FP32: a row with a sum of
-  $2\cdot10^{19}$ or more in a column, which takes a bias of that size, came
-  out as zeros and not as NaN, and one of $1.8\cdot10^{19}$ as in float64.
-  Inputs have to be scaled to order one before they are given, and about
-  three digits of the outputs hold.
-- **Gradients.** None pass through an evaluation.
-- **Warp.** The native code depends on the points listed above as they are
-  in Warp 1.20.1, one of them marked experimental there. Constructing a
-  `TensorCoreMLP` compiles, places weights on the device and reads back what
-  was compiled, so it belongs before the recording of a graph.
+`evaluate(inputs, outputs)` takes non-overlapping two-dimensional Warp
+float32 arrays with the same number of rows. A caller can use
+`particle_f.view(wp.float32)` to write three force components per particle
+without copying. This is inference only, separate from the learned
+optimizer's mesh-neighbour network and from the FEM adjoint.

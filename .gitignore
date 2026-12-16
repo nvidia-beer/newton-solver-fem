@@ -7,13 +7,12 @@ dist/
 build/
 *.egg-info/
 results/
-*.nsys-rep
 *.sqlite
 
 # Viewer layout
 imgui.ini
 
-# Weights and resume file that train_neural_soft_optimizer writes to the current folder
+# Local training outputs
 trained_weights.npz*
 trained_checkpoint.npz*
 
@@ -23,6 +22,3 @@ trained_checkpoint.npz*
 .coverage.*
 htmlcov/
 coverage.xml
-
-# Nsight Compute reports
-*.ncu-rep

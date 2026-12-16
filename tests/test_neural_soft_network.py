@@ -26,7 +26,6 @@ import newton_solver_fem
 from newton_solver_fem._src.solvers.neural_soft_optimizer import declaration as declaration_module
 from newton_solver_fem._src.solvers.neural_soft_optimizer.declaration import NetworkDeclaration
 from newton_solver_fem._src.solvers.neural_soft_optimizer.inference.network import (
-    SUM_BLOCK,
     ReferenceNetwork,
     fixed_mask,
     mesh_neighbours,
@@ -50,7 +49,6 @@ _SPEC.loader.exec_module(reference)
 
 bundled = NetworkDeclaration.bundled
 DEVICE = os.environ.get("NEWTON_TEST_DEVICE", "cpu")
-ON_CUDA = wp.get_device(DEVICE).is_cuda
 NAMES = ("gradient", "last_gradient", "last_update", "log_scale", "update", "new_log_scale")
 
 # A triangle 0-1-2 with a tail 2-3, a repeated and a reversed edge, a self edge and the isolated vertex 5.
@@ -59,7 +57,7 @@ TINY_ROWS = ([0, 1, 2], [0, 1, 2], [0, 1, 2, 3], [2, 3], [4], [5])
 
 # The kernels work in float32, the reference in float64 on the same float32 inputs and weights. The difference of
 # the update is taken in units of the step scale of its axis, exp(new_log_scale), in which a direction is of order
-# one; the difference of the logarithm of the step scale as it is. Measured on cuda:0 (NVIDIA GB10) and on the CPU
+# one; the difference of the logarithm of the step scale as it is. Measured on the CPU
 # (aarch64) over every case of this file that uses these bounds, the largest differences were 5.2e-7 of the update
 # and 5.8e-7 of the logarithm; float32 numbers of the size of that logarithm, about -9, are 9.5e-7 apart. The
 # bounds are three and a half times the measured differences.
@@ -137,30 +135,6 @@ def scale_head_adding(weights: NetworkWeights, increment: float) -> NetworkWeigh
     # The increment is 2 tanh(z / 2) - 1 for the output z of the scale head.
     arrays["scale_head.2.bias"][:] = 2.0 * math.atanh(0.5 * (increment + 1.0))
     return NetworkWeights(weights.declaration, arrays)
-
-
-@wp.kernel(enable_backward=False)
-def _feed_back(
-    update: wp.array[wp.vec3],
-    new_log_scale: wp.array[wp.float32],
-    limit: int,
-    gradient: wp.array[wp.vec3],
-    last_gradient: wp.array[wp.vec3],
-    last_update: wp.array[wp.vec3],
-    log_scale: wp.array[wp.float32],
-    count: wp.array[wp.int32],
-    proceed: wp.array[wp.int32],
-):
-    """Stand-in for a solver iteration: the proposal changes the next inputs and a counter ends the loop."""
-    vertex = wp.tid()
-    last_gradient[vertex] = gradient[vertex]
-    last_update[vertex] = update[vertex]
-    gradient[vertex] = 0.5 * gradient[vertex] + 1.0e3 * update[vertex]
-    if vertex < 3:
-        log_scale[vertex] = new_log_scale[vertex]
-    if vertex == 0:
-        count[0] = count[0] + 1
-        proceed[0] = wp.where(count[0] < limit, 1, 0)
 
 
 def refused_declarations():
@@ -529,7 +503,7 @@ class TestReferenceNetwork(unittest.TestCase):
 
     def test_every_kind_of_step_is_in_the_declaration_that_every_reader_is_compared_on(self):
         # A new kind of step gets its lines in every reader and its place in that declaration, which the test
-        # below and those of the tensor-core kernels and of the torch module compare with the reference.
+        # below and those of the torch module compare with the reference.
         kinds = {step[0] for steps in reference.EVERY_STEP.stages for step in steps}
         self.assertEqual(kinds, set(declaration_module.STEPS))
 
@@ -792,10 +766,6 @@ class TestReferenceNetwork(unittest.TestCase):
             "'last_gradient' must be contiguous": {"last_gradient": wp.zeros(16, dtype=wp.vec3, device=DEVICE)[::2]},
             "buffer of its own": {"new_log_scale": arrays["log_scale"]},
         }
-        if ON_CUDA:
-            wrong[f"'update' must be contiguous and live on {DEVICE}"] = {
-                "update": wp.zeros(8, dtype=wp.vec3, device="cpu")
-            }
         for message, replaced in wrong.items():
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 network.bind(**dict(arrays, **replaced))
@@ -806,103 +776,6 @@ class TestReferenceNetwork(unittest.TestCase):
         network.bind(**arrays)
         network.evaluate()
         self.assertTrue(all(np.isfinite(array).all() for array in outputs(arrays)))
-
-
-@unittest.skipUnless(ON_CUDA, "Evaluations are recorded in a CUDA graph.")
-class TestRecordedReferenceNetwork(unittest.TestCase):
-    def setUp(self):
-        rng = self.rng = np.random.default_rng(22)
-        # Width 96 and depth 1 are the weights the tensor-core kernels take over in the solver; width 16 and depth
-        # 2 are evaluated by this network on every device.
-        self.cases = [(reference.random_weights(rng, *size), (6, 5, 4)) for size in ((96, 1), (16, 2))]
-
-    def network(self, weights, cells):
-        episode = grid_episode(self.rng, cells, fixed_count=3)
-        network = ReferenceNetwork(weights, episode.edges, episode.fixed, device=DEVICE)
-        arrays = buffers(len(episode.fixed))
-        network.bind(**arrays)
-        return network, arrays, episode
-
-    def test_a_recorded_evaluation_replays_with_new_inputs_like_the_eager_one(self):
-        for weights, cells in self.cases:
-            network, arrays, episode = self.network(weights, cells)
-            # The recorded evaluation is the first one of this network.
-            with wp.ScopedCapture(device=DEVICE) as capture:
-                network.evaluate()
-            # Recording runs nothing.
-            np.testing.assert_array_equal(arrays["update"].numpy(), 7.0)
-            for gradient_scale in (1.0, 30.0):
-                with self.subTest(parameters=weights.parameter_count, gradient_scale=gradient_scale):
-                    assign(arrays, grid_episode(self.rng, cells, gradient_scale=gradient_scale))
-                    wp.capture_launch(capture.graph)
-                    replayed = outputs(arrays)
-                    self.assertGreater(np.abs(replayed[0]).max(), 1.0e-6)
-                    arrays["update"].zero_()
-                    arrays["new_log_scale"].zero_()
-                    network.evaluate()
-                    for eager, recorded in zip(outputs(arrays), replayed, strict=True):
-                        np.testing.assert_array_equal(eager, recorded)
-                    np.testing.assert_array_equal(replayed[0][episode.fixed], 0.0)
-
-    def test_recording_on_another_warp_stream_replays_like_the_eager_evaluation(self):
-        weights, cells = self.cases[0]
-        network, arrays, episode = self.network(weights, cells)
-        other = wp.Stream(DEVICE)
-        with wp.ScopedStream(other), wp.ScopedCapture(device=DEVICE) as capture:
-            network.evaluate()
-        assign(arrays, episode)
-        wp.capture_launch(capture.graph)
-        replayed = outputs(arrays)
-        self.assertGreater(np.abs(replayed[0]).max(), 1.0e-6)
-        arrays["update"].zero_()
-        # Leaving the scope waits for the other stream, on which the kernels ran.
-        with wp.ScopedStream(other, sync_exit=True):
-            network.evaluate()
-        on_other_stream = outputs(arrays)
-        arrays["update"].zero_()
-        network.evaluate()
-        for eager in (on_other_stream, outputs(arrays)):
-            np.testing.assert_array_equal(eager[0], replayed[0])
-            np.testing.assert_array_equal(eager[1], replayed[1])
-
-    def captured_loop(self, weights, cells):
-        limit = 5
-        network, arrays, episode = self.network(weights, cells)
-        vertex_count = len(episode.fixed)
-        # More than one block of the sums over vertices.
-        self.assertGreater(vertex_count, SUM_BLOCK)
-        count = wp.zeros(1, dtype=wp.int32, device=DEVICE)
-        proceed = wp.zeros(1, dtype=wp.int32, device=DEVICE)
-        state = [arrays[name] for name in NAMES[:4]]
-
-        def iteration():
-            network.evaluate()
-            inputs = [arrays["update"], arrays["new_log_scale"], limit]
-            wp.launch(_feed_back, vertex_count, inputs, [*state, count, proceed], device=DEVICE)
-
-        def restart():
-            assign(arrays, episode)
-            count.zero_()
-            proceed.fill_(1)
-
-        restart()
-        for _ in range(limit):
-            iteration()
-        eager = {name: array.numpy().copy() for name, array in arrays.items()}
-        self.assertGreater(np.abs(eager["gradient"] - episode.gradient)[~episode.fixed].max(), 1.0e-3)
-        # The loop runs as a conditional node of the graph: the device decides after each pass whether to go on.
-        with wp.ScopedCapture(device=DEVICE) as capture:
-            wp.capture_while(proceed, iteration)
-        restart()
-        wp.capture_launch(capture.graph)
-        self.assertEqual(int(count.numpy()[0]), limit)
-        for name, array in arrays.items():
-            np.testing.assert_array_equal(array.numpy(), eager[name], err_msg=name)
-
-    def test_evaluations_in_a_captured_loop_equal_the_eager_loop(self):
-        for weights, cells in self.cases:
-            with self.subTest(parameters=weights.parameter_count):
-                self.captured_loop(weights, cells)
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@
 
 """Warp kernels for the linear-element soft-body FEM solver.
 
-This module is the GPU half of :class:`SolverFEM`. Every kernel falls
+This module contains the Warp kernels of :class:`SolverFEM`. Every kernel falls
 into one of the following physical roles:
 
 * **Time integration** — apply the solved displacement correction ``d = h Δv``.
@@ -1186,8 +1186,7 @@ def eval_particle_ground_contacts(
     a stiff penalty doesn't make a particle infinitely sticky.
 
     ``g`` is the entry of ``gravity`` of the particle's world, the last entry
-    for a particle of no world (index -1), read on the device (avoids
-    ``model.gravity.numpy()`` host-sync that breaks CUDA-graph capture, cuda 906).
+    for a particle of no world (index -1), read directly from the model.
     """
     tid = wp.tid()
     if (particle_flags[tid] & PARTICLE_FLAG_ACTIVE) == 0:
@@ -1297,8 +1296,7 @@ def eval_soft_contacts(
 # =====================================================================
 #
 # Reads the gravity of the particle's world from ``model.gravity`` on the device,
-# the last entry for a particle of no world (index -1), so there's no host sync
-# inside CUDA-graph capture (``model.gravity.numpy()`` would break capture).
+# the last entry for a particle of no world (index -1).
 # =====================================================================
 
 

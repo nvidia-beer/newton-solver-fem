@@ -27,7 +27,6 @@ from newton_solver_fem._src.solvers.neural_soft_optimizer.weights import (
 )
 
 DEVICE = os.environ.get("NEWTON_TEST_DEVICE", "cpu")
-ON_CUDA = wp.get_device(DEVICE).is_cuda
 DT = 1.0 / 240.0
 GRAVITY = 9.81
 DAMPING = 2.0
@@ -362,7 +361,7 @@ class TestInactiveParticles(unittest.TestCase):
 
     def test_tracked_surface_pairs_are_those_of_the_mesh_without_the_idle_rows(self):
         # 14 degrees leave 7 to 10 mm between the end faces: pairs are tracked from the start, and the steps
-        # stay outside the contact radius, where CUDA scatters nothing.
+        # stay outside the contact radius.
         vertices, tets, velocities = closing_ring(0.03, opening=14.0)
         pool = Pool(vertices, tets, velocities=velocities, idle=29)
         plain, pooled = self.solvers(pool, dict(self_contact=SelfContact()))
@@ -682,9 +681,9 @@ class TestBalanceBesideGradientTerms(unittest.TestCase):
             velocity = pool.mass @ state.particle_qd.numpy()[pool.rows, 1].astype(np.float64) / pool.mass.sum()
             gained[gate] = velocity / (steps * step)
         # Gate open: the balance cancels the pull to the rounding of the positions, up to ulp(0.125 m) / (2 h)
-        # per step or 5.4e-5 of the pull over the eight steps (measured 1.1e-5 on CUDA, 3.0e-6 on the CPU).
+        # per step or 5.4e-5 of the pull over the eight steps (measured 3.0e-6 on the CPU).
         self.assertLess(abs(gained[1]), 1.0e-4)
-        # Gate closed: five iterations realise most of the pull (measured 0.72 on CUDA, 0.68 on the CPU).
+        # Gate closed: five iterations realise most of the pull (measured 0.68 on the CPU).
         self.assertGreater(gained[0], 0.4)
         self.assertLess(gained[0], 1.2)
 
@@ -713,30 +712,20 @@ class TestBalanceBesideGradientTerms(unittest.TestCase):
         for ours, theirs in zip(host(states[0]), host(states[1]), strict=True):
             self.assertEqual(ours.tobytes(), theirs.tobytes())
 
-    @unittest.skipUnless(ON_CUDA, "Steps are recorded in a CUDA graph.")
-    def test_a_recorded_graph_reads_the_gate_at_every_replay(self):
+    def test_momentum_balance_reads_the_gate_at_every_step(self):
         pool, floor = falling_box()
         pull = NodalForces(pool.spread(np.tile([0.3, -0.8, 0.0], (pool.plain.particle_count, 1))))
         options = dict(floor_stiffness=pool.spread(floor), balance_momentum=True, prevent_inversion=True)
-        recorded, eager = self.build(pool.model, (pull,), **options), self.build(pool.model, (pull,), **options)
-        states = pool.states()[1], pool.states()[1]
-        start = host(states[0])
-        with wp.ScopedCapture(device=DEVICE) as capture:
-            recorded.step(states[0], states[0], None, None, DT)
-        # Recording runs nothing.
-        self.assertEqual(host(states[0])[0].tobytes(), start[0].tobytes())
+        solver = self.build(pool.model, (pull,), **options)
+        state = pool.states()[1]
         gravity = pool.model.gravity.numpy()[0].astype(np.float64)
         gates = np.array([1, 0, 0, 1, 0, 1])
         errors = []
-        for replay, gate in enumerate(gates):
-            for solver in (recorded, eager):
-                solver.balance_gate.fill_(int(gate))
-            before = pool.mass @ host(states[0])[1][pool.rows].astype(np.float64)
-            wp.capture_launch(capture.graph)
-            eager.step(states[1], states[1], None, None, DT)
-            for ours, theirs in zip(host(states[0]), host(states[1]), strict=True):
-                self.assertEqual(ours.tobytes(), theirs.tobytes(), f"replay {replay}")
-            after = pool.mass @ host(states[0])[1][pool.rows].astype(np.float64)
+        for gate in gates:
+            solver.balance_gate.fill_(int(gate))
+            before = pool.mass @ host(state)[1][pool.rows].astype(np.float64)
+            solver.step(state, state, None, None, DT)
+            after = pool.mass @ host(state)[1][pool.rows].astype(np.float64)
             expected = math.exp(-DAMPING * DT) * before + DT * pool.mass.sum() * gravity
             errors.append(np.abs(after - expected)[:2].max() / pool.mass.sum())
         errors = np.array(errors)
@@ -882,22 +871,6 @@ class TestBalanceOfPieces(unittest.TestCase):
         self.assertLess(apart_errors[:, :, :2].max(), self.TOLERANCE)
         # One translation per step left the joining tetrahedron as the guard left it.
         self.assertGreater(signed_volumes(host(states[0])[0], tets).min(), 0.0)
-
-    @unittest.skipUnless(ON_CUDA, "Steps are recorded in a CUDA graph.")
-    def test_a_recorded_graph_balances_the_pieces_as_eager_steps_do(self):
-        vertices, tets, velocities, floor, box = two_boxes()
-        pool = Pool(vertices, tets, velocities=velocities)
-        options = dict(floor_stiffness=pool.spread(floor), balance_momentum=True, prevent_inversion=True)
-        recorded, eager = self.build(pool.model, **options), self.build(pool.model, **options)
-        states = pool.states()[1], pool.states()[1]
-        with wp.ScopedCapture(device=DEVICE) as capture:
-            recorded.step(states[0], states[0], None, None, DT)
-        errors = self.errors(eager, pool.model, states[1], pool.mass, pool.rows, box, 4)
-        self.assertLess(errors[:, :, :2].max(), self.TOLERANCE)
-        for _ in range(4):
-            wp.capture_launch(capture.graph)
-        for ours, theirs in zip(host(states[0]), host(states[1]), strict=True):
-            self.assertEqual(ours.tobytes(), theirs.tobytes())
 
 
 class TestHistoryOfAPreviousSolver(unittest.TestCase):

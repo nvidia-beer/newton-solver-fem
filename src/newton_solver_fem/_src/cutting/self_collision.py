@@ -1580,8 +1580,7 @@ class CutSelfCollision:
     ):
         """Rebind same-capacity topology; the next truncate refits live geometry.
 
-        In-place surface/count/identity updates require no rebinding. Replacing
-        array storage requires recapturing an existing CUDA graph.
+        In-place surface/count/identity updates require no rebinding.
         """
         surface = self.surface if surface is None else surface
         vertex_ids = self.vertex_ids if vertex_ids is None else vertex_ids
@@ -1600,12 +1599,10 @@ class CutSelfCollision:
     def rebuild(self, particle_q):
         """Rebuild BVH quality and group membership after initialization/cuts.
 
-        Call outside graph capture with the current nodal positions. Inactive
+        Call between steps with the current nodal positions. Inactive
         reserve slots have distinct groups, keeping them out of the active
         surface's spatial tree.
         """
-        if self.device.is_capturing:
-            raise RuntimeError("Rebuild self-collision topology before CUDA graph capture")
         self.translation.zero_()
         if self.capacity:
             if self.reference_q is None:

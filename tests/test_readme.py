@@ -70,7 +70,7 @@ class TestReadme(unittest.TestCase):
     def test_a_terminal_only_example_without_a_clip_says_so_and_only_an_example_with_a_viewer_needs_one(self):
         self.add_example("first", headless=True)
         self.assertEqual(self.build("--require-videos").returncode, 0)
-        cell = "Description for first.<br>Runs in the terminal and has no clip.<br>`./docker/run.sh first`"
+        cell = "Description for first.<br>Runs in the terminal and has no clip.<br>`./run.sh first`"
         self.assertIn(cell, (self.root / "README.md").read_text())
         self.add_example("second")
         self.assertIn("Missing video or preview for second", self.build("--require-videos").stderr)

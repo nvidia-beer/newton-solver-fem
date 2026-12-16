@@ -45,22 +45,26 @@ def _predict(q, v, previous, gravity, dt, damped_dt):
 
 
 class MetalStep:
+    """Run the embedded-contact branch of SolverNeuralSoftOptimizer.step on Metal."""
+
     def __init__(self, solver, config):
         potential = solver.potential
         count = potential.particle_count
-        self._active = potential._host_particles
+        self._active = slice(None) if potential._host_particles is None else potential._host_particles
         self._rows = np.full(solver.model.particle_count, -1, dtype=np.int32)
-        self._rows[self._active if self._active is not None else slice(None)] = np.arange(count)
+        self._rows[self._active] = np.arange(count)
+        self.network = solver._network
+        self._max_log_scale = solver._max_log_scale
         self._holds = config.holds
         if self._holds is not None and (
             not isinstance(self._holds, MaterialHolds) or self._holds.device != solver.device
         ):
             raise ValueError("MetalPhysics.holds must be MaterialHolds on the CPU model.")
         with mx.stream(mx.gpu):
-            self.energy = MetalEnergy(potential)
+            self.potential = MetalEnergy(potential)
             self.detector = MetalDetector(solver.contact.detector)
-            self.projection = MetalProjection(solver.truncation)
-            self.penalty = MetalPenalty(solver.contact)
+            self.truncation = MetalProjection(solver.truncation)
+            self.contact = MetalPenalty(solver.contact)
             embedding = solver.truncation.embedding
             self._nodes = mx.array(embedding.nodes.numpy())
             self._weights = mx.array(embedding.weights.numpy())
@@ -81,11 +85,15 @@ class MetalStep:
             output_dtypes=[mx.float32],
         )[0]
 
+    def _detect(self, x, points):
+        """A fresh pair list starts a new travel budget at the current positions."""
+        self.pairs = self.detector.detect(points)
+        self.travel = mx.zeros_like(x)
+
     def reset(self, q):
         with mx.stream(mx.gpu):
             x = mx.array(q.numpy())
-            self.pairs = self.detector.detect(self._points(x))
-            self.travel = mx.zeros_like(x)
+            self._detect(x, self._points(x))
             self.detector.publish()
 
     def _grips(self, count):
@@ -93,9 +101,9 @@ class MetalStep:
             return Grips(self._holds, self._rows, count)
         return None
 
-    def _gradient(self, x, start, inertia, points, grips):
-        gradient = self.energy.gradient(x, start, inertia)
-        gradient = self.penalty.add_gradient(gradient, points, self.pairs)
+    def _evaluate_gradient(self, x, start, inertia, points, grips):
+        gradient = self.potential.gradient(x, start, inertia)
+        gradient = self.contact.add_gradient(gradient, points, self.pairs)
         if grips is not None:
             gradient = grips.add_gradient(x, gradient)
         if self._floor is not None:
@@ -107,82 +115,92 @@ class MetalStep:
             x = mx.array(solver._x.numpy())
             start = mx.array(solver.potential.start.numpy())
             inertia = mx.array(solver.potential.inertial_displacement.numpy())
-            gradient = self._gradient(x, start, inertia, self._points(x), self._grips(len(x)))
+            gradient = self._evaluate_gradient(x, start, inertia, self._points(x), self._grips(len(x)))
             return mx.sqrt(mx.sum(gradient * gradient) / len(x)).item()
 
     def _project(self, current, proposal, points):
-        out, travel, refresh = self.projection.project(current, proposal, points, self.pairs, self.travel)
+        out, travel, refresh = self.truncation.project(current, proposal, points, self.pairs, self.travel)
         points = self._points(out)
         # Only the scalar decision crosses back to the host. A refit changes the list length.
         needed = refresh.item()
         if needed:
-            self.pairs = self.detector.detect(points)
-            travel = mx.zeros_like(out)
-        self.travel = travel
+            self._detect(out, points)
+        else:
+            self.travel = travel
         return out, points, needed
 
-    def step(self, solver, state_in, state_out):
-        with mx.stream(mx.gpu):
-            self._advance(solver, state_in, state_out)
-
-    def _advance(self, solver, state_in, state_out):
-        potential = solver.potential
-        dt, damped_dt = potential.dt, potential.damped_dt
-        # The compact particle index is fixed until the next topology rebuild.
-        active = self._active if self._active is not None else slice(None)
-        start = mx.array(state_in.particle_q.numpy()[active])
-        v = mx.array(state_in.particle_qd.numpy()[active])
-        gravity = mx.array(solver.model.gravity.numpy())[self._world]
-        inertia = damped_dt * v + (dt * dt) * gravity
-        grips = self._grips(len(start))
-        if grips is not None:
-            grips.advance(self._holds, start, dt)
-        previous = mx.array(solver._previous_qd.numpy())
-        last_gradient = mx.array(solver._last_gradient.numpy())
-        last_update = mx.array(solver._last_update.numpy())
-        scale = mx.array(solver._log_scale.numpy())
-        proposal = _predict(start, v, previous, gravity, dt, damped_dt)
+    def _solve(self, start, inertia, proposal, grips, history, iterations):
+        """Project the predictor, then run the learned iterations entirely on MLX arrays."""
+        last_gradient, last_update, log_scale = history
         x, points, refreshed = self._project(start, proposal, self._points(start))
         if refreshed:
             # As in _continue_predictor, try the remainder once against the new pairs.
             x, points, _ = self._project(x, proposal, points)
-        for iteration in range(solver.iterations):
-            gradient = self._gradient(x, start, inertia, points, grips)
-            update, new_scale = solver._network._predict(gradient, last_gradient, last_update, scale)
-            if iteration == solver.iterations - 1:
-                update = self.energy.soft_node_steps(x, update)
-                proposal = self.energy.raise_volumes(x + update)
-            else:
-                proposal = x + update
-            out, points, _ = self._project(x, proposal, points)
-            last_update, last_gradient = out - x, gradient
-            scale = mx.minimum(new_scale, solver._max_log_scale)
-            x = out
 
-        # With self-contact there is only one translation, shared by all pieces.
-        if solver._balance is not None and solver.balance_gate.numpy()[0]:
-            x = x - self._factor * mx.sum(self._mass * ((x - start) - inertia), axis=0)
-        velocity = (1.0 / dt) * (x - start)
-        # Synchronize at the Newton boundary, including the history consumed by adopt_history after cuts.
-        mx.eval(x, velocity, start, inertia, v, last_gradient, last_update, scale, self.travel)
+        for iteration in range(iterations):
+            gradient = self._evaluate_gradient(x, start, inertia, points, grips)
+            update, new_log_scale = self.network.evaluate_mlx(gradient, last_gradient, last_update, log_scale)
+            last = iteration == iterations - 1
+            if last:
+                update = self.potential.soft_node_steps(x, update)
+            proposal = x + update
+            if last:
+                proposal = self.potential.raise_volumes(proposal)
+            out, points, _ = self._project(x, proposal, points)
+            # Carry the accepted displacement, not the unprojected network output.
+            last_update, last_gradient = out - x, gradient
+            log_scale = mx.minimum(new_log_scale, self._max_log_scale)
+            x = out
+        return x, last_gradient, last_update, log_scale
+
+    def step(self, solver, state_in, state_out):
+        """Gather active Newton rows, solve, then publish the state and cut-transfer history."""
+        potential = solver.potential
+        dt, damped_dt = potential.dt, potential.damped_dt
+        with mx.stream(mx.gpu):
+            start = mx.array(state_in.particle_q.numpy()[self._active])
+            qd = mx.array(state_in.particle_qd.numpy()[self._active])
+            gravity = mx.array(solver.model.gravity.numpy())[self._world]
+            inertia = damped_dt * qd + (dt * dt) * gravity
+            grips = self._grips(len(start))
+            if grips is not None:
+                grips.advance(self._holds, start, dt)
+
+            previous_qd = mx.array(solver._previous_qd.numpy())
+            history = (
+                mx.array(solver._last_gradient.numpy()),
+                mx.array(solver._last_update.numpy()),
+                mx.array(solver._log_scale.numpy()),
+            )
+            proposal = _predict(start, qd, previous_qd, gravity, dt, damped_dt)
+            x, last_gradient, last_update, log_scale = self._solve(
+                start, inertia, proposal, grips, history, solver.iterations
+            )
+
+            # With self-contact there is only one translation, shared by all pieces.
+            if solver._balance is not None and solver.balance_gate.numpy()[0]:
+                x = x - self._factor * mx.sum(self._mass * ((x - start) - inertia), axis=0)
+            velocity = (1.0 / dt) * (x - start)
+            mx.eval(x, velocity, start, inertia, qd, last_gradient, last_update, log_scale, self.travel)
+
         self.detector.publish()
         for src, dst, result in (
             (state_in.particle_q, state_out.particle_q, x),
             (state_in.particle_qd, state_out.particle_qd, velocity),
         ):
-            if src.ptr != dst.ptr and self._active is not None:
+            if src.ptr != dst.ptr and solver._particles is not None:
                 np.copyto(dst.numpy(), src.numpy())
-            dst.numpy()[active] = np.asarray(result)
+            dst.numpy()[self._active] = np.asarray(result)
         for target, result in (
             (solver._x, x),
             (potential.start, start),
             (potential.inertial_displacement, inertia),
-            (solver._previous_qd, v),
+            (solver._previous_qd, qd),
             (solver._last_gradient, last_gradient),
             (solver._last_update, last_update),
-            (solver._log_scale, scale),
+            (solver._log_scale, log_scale),
             (solver.truncation._travel, self.travel),
-            (solver.truncation.mean, self.projection.mean),
+            (solver.truncation.mean, self.truncation.mean),
         ):
             np.copyto(target.numpy(), np.asarray(result))
         if grips is not None:

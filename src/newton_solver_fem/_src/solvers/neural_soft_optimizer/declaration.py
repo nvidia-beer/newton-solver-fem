@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 # The bundled network is adapted and modified from NeDO (https://github.com/zhojyu/nedo), Apache-2.0.
-"""The optimizer network declared once, as stages of steps: what the float32 kernels, the tensor-core kernels and
-the training read.
+"""Optimizer network stages shared by inference and training.
 
 The network reads, per vertex of one mesh, the gradient of the incremental potential, the gradient of the
 iteration before and the update of the iteration before, and returns an update [m] per vertex and a new logarithm
@@ -23,7 +22,7 @@ update.
 
 The stages. Each stage is a tuple of steps that carries one value ``x`` per vertex, a row of some number of
 columns, from its first step to its last. The steps and their meaning are those listed at the top of
-``tensor_cores/stage.py``, without ``"lanes"`` and ``"clear_pool"``, which serve its kernels alone: ``"input"``,
+``tensor_cores/stage.py``: ``"input"``,
 ``"neighbour_mean"``, ``"linear"``, the activations ``"silu"``, ``"gelu"``, ``"relu"`` and ``"tanh"``,
 ``"layer_norm"`` with or without a name, ``"keep"``, ``"add"``, ``"store"``, ``"pool"`` and ``"output"``. The
 neighbours of a vertex are the vertex itself and every vertex it shares an edge with; a LayerNorm adds
@@ -57,7 +56,7 @@ from ...tensor_cores import stage
 FEATURE_COUNT = 9
 """Inputs per vertex: the three components of the gradient, of the last gradient and of the last update."""
 
-STEPS = {kind: counts for kind, counts in stage.STEPS.items() if kind not in ("lanes", "clear_pool")}
+STEPS = stage.STEPS
 """Every kind of step of a declaration with the numbers of arguments it takes."""
 
 SCALE_HEAD = ("scale_head.0", "scale_head.2")

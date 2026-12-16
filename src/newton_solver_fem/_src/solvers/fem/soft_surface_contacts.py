@@ -162,8 +162,12 @@ class SoftBodySurfaceContacts:
         surface_triangles_list: list[np.ndarray | None],
         ke: float = 1.0e3,
         kd: float = 1.0e2,
-        device: str = "cuda",
+        device: str = "cpu",
     ) -> None:
+        if device is None:
+            device = "cpu"
+        if str(device) != "cpu" or not particle_q.device.is_cpu:
+            raise ValueError("SoftBodySurfaceContacts requires a CPU device and CPU positions")
         self.ke = float(ke)
         self.kd = float(kd)
         self.device = device
@@ -256,8 +260,6 @@ class SoftBodySurfaceContacts:
         Returns:
             Force array [N], shape ``(N,)``, dtype :class:`wp.vec3`.
         """
-        # Reused across calls: allocating inside a captured CUDA graph leaves the
-        # graph writing to memory that is freed after capture.
         forces = self._forces_buf
         if forces is None or forces.shape[0] != particle_count:
             forces = wp.zeros(particle_count, dtype=wp.vec3, device=self.device)

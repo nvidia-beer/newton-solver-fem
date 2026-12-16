@@ -274,8 +274,6 @@ class TestCutSurfaceContact(unittest.TestCase):
             components = example.surface.components.numpy()[:triangle_count]
             self.assertEqual(len(np.unique(components)), component_count)
             example.contact.piece_stiffness = 2.0e7
-            if example.device.is_cuda:
-                example.graph = example._capture_physics_graph()
             mass = example.model.cut_physical_mass.numpy()
             initial_center = mass @ example.state_0.particle_q.numpy() / mass.sum()
             before = example.sim_time
@@ -326,8 +324,6 @@ class TestCutSurfaceContact(unittest.TestCase):
             # response to stop an actual approaching collision.
             example.contact.piece_stiffness = 1000.0
             example.contact.damping_ratio = 0.0
-            if example.device.is_cuda:
-                example.graph = example._capture_physics_graph()
             initial_center = mass @ positions / mass.sum()
             initial_time = example.sim_time
             initial_relative_speed = velocity[components[1][0], 0] - velocity[components[0][0], 0]

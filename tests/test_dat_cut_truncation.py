@@ -28,7 +28,6 @@ fixture = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(fixture)
 
 DEVICE = fixture.DEVICE
-ON_CUDA = fixture.ON_CUDA
 CONTACT_RADIUS = fixture.CONTACT_RADIUS
 QUERY_RADIUS = fixture.QUERY_RADIUS
 DEPTH = 0.5 * CONTACT_RADIUS
@@ -269,15 +268,8 @@ class TestOneNodeProxies(unittest.TestCase):
             theirs.project(x, proposed, b)
             fractions, expected = ours._fraction.numpy(), theirs._fraction.numpy()
             binding += np.count_nonzero(expected < 1.0)
-            if ON_CUDA:
-                # The two kernels are compiled apart and contract other products into fused multiply-adds, so
-                # a plane differs in its last bits. Over these projections the fractions differed by up to
-                # 6e-6 and the positions by 2e-8 m.
-                np.testing.assert_allclose(fractions, expected, rtol=0.0, atol=1.0e-4, err_msg=f"step {step}")
-                np.testing.assert_allclose(a.numpy(), b.numpy(), rtol=0.0, atol=2.0e-7, err_msg=f"step {step}")
-            else:
-                self.assertEqual(fractions.tobytes(), expected.tobytes(), f"step {step}")
-                self.assertEqual(a.numpy().tobytes(), b.numpy().tobytes(), f"step {step}")
+            self.assertEqual(fractions.tobytes(), expected.tobytes(), f"step {step}")
+            self.assertEqual(a.numpy().tobytes(), b.numpy().tobytes(), f"step {step}")
             self.assertEqual(int(ours.refresh.numpy()[0]), int(theirs.refresh.numpy()[0]), f"step {step}")
             # Both continue from one state, so that a last bit does not grow into another trajectory.
             wp.copy(x, b)
@@ -449,27 +441,6 @@ class TestProxyPlanes(unittest.TestCase):
         audit = block.audit(out)
         self.assertEqual((audit.crossings, audit.enclosed_vertices), (0, 0))
 
-    @unittest.skipUnless(ON_CUDA, "CUDA graphs need a CUDA device")
-    def test_a_recorded_detection_and_projection_replay_as_they_run(self):
-        eager, recorded = SlicedBlock(), SlicedBlock()
-        rng = np.random.default_rng(6)
-        start = eager.rest.copy()
-        start[eager.top, 2] += 0.002
-        proposed = start.copy()
-        proposed[eager.top, 2] -= 0.006
-        proposed = vec3_array(proposed + rng.normal(0.0, 0.0005, proposed.shape))
-        x, out = vec3_array(start), wp.zeros(len(start), dtype=wp.vec3, device=DEVICE)
-        with wp.ScopedCapture(device=DEVICE) as capture:
-            recorded.truncation.detect(x)
-            recorded.truncation.project(x, proposed, out)
-        wp.capture_launch(capture.graph)
-        expected = wp.zeros_like(out)
-        eager.truncation.detect(x)
-        eager.truncation.project(x, proposed, expected)
-        self.assertLess(float(eager.truncation._fraction.numpy().min()), 0.5)
-        self.assertEqual(out.numpy().tobytes(), expected.numpy().tobytes())
-        self.assertEqual(recorded.truncation._travel.numpy().tobytes(), eager.truncation._travel.numpy().tobytes())
-
 
 @wp.kernel(enable_backward=False)
 def _limit_one_proxy(
@@ -580,7 +551,6 @@ class TestProxyRule(unittest.TestCase):
         self.assertEqual(self.fractions((1.0, 0.0, 0.0, 0.0), (1.0e-7, 0.0, 0.0, 0.0), -0.5 * EPS)[0], 0.0)
 
 
-@unittest.skipIf(ON_CUDA, "Parallel contact launches are CPU-only.")
 class TestParallelContact(unittest.TestCase):
     @mock.patch.object(parallel, "WORKERS", 3)
     def test_dense_and_overfull_lists_give_identical_node_limits_and_gradients(self):

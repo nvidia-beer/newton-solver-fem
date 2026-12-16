@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The example soft_baymax_neural steps the cut body with the neural soft optimizer.
 
-The checks of the transaction, of the holds and of the budget run on the cube of ``test_cut_pipeline`` on any
-device. The scripted scenarios run on the Baymax of the example and on CUDA only: on the CPU a frame of its
-9,000 to 10,000 active particles took 5 to 7 s when it was measured, on a machine busy with other work.
+The checks of the transaction, holds and budget run on the cube of ``test_cut_pipeline``.
+Set ``NEWTON_TEST_LONG=1`` to run the scripted scenarios on the full Baymax.
 """
 
 import gc
@@ -18,20 +17,18 @@ import weakref
 from contextlib import contextmanager
 from itertools import permutations, product
 from pathlib import Path
-from unittest.mock import PropertyMock, patch
+from unittest.mock import patch
 
 import newton
 import numpy as np
 import warp as wp
 from newton.viewer import ViewerNull
 
-from newton_solver_fem import SolverFEM, SolverNeuralSoftOptimizer
+from newton_solver_fem import SolverNeuralSoftOptimizer
 from newton_solver_fem.examples import _soft_baymax
-from newton_solver_fem.examples import example_soft_baymax_cg as cg
 from newton_solver_fem.examples import example_soft_baymax_neural as neural
 
 DEVICE = os.environ.get("NEWTON_TEST_DEVICE", "cpu")
-ON_CUDA = wp.get_device(DEVICE).is_cuda
 ACTIVE = int(newton.ParticleFlags.ACTIVE)
 REPOSITORY = Path(__file__).parent.parent
 
@@ -61,15 +58,15 @@ def _cube():
 
 
 @contextmanager
-def _cube_example(*arguments, module=neural):
-    """Yield the example of ``module`` on the cube, 1 m above a floor without stiffness; the neural one by default."""
-    args = module.Example.create_parser().parse_args(
+def _cube_example(*arguments):
+    """Run the neural scene on a cube 1 m above a floor without stiffness."""
+    args = neural.Example.create_parser().parse_args(
         ["--drop_height", "1", "--ground_stiffness", "0", "--fragment_capacity", "64", *arguments]
     )
     with wp.ScopedDevice(DEVICE), patch.object(_soft_baymax, "load_baymax", side_effect=_cube):
         viewer = ViewerNull()
         try:
-            yield module.Example(viewer, args)
+            yield neural.Example(viewer, args)
         finally:
             viewer.close()
 
@@ -103,7 +100,7 @@ def _horizontal_blade(height):
 
 def _physics(example):
     """The objects that an accepted cut replaces in the neural pipeline."""
-    return example.solver, example.graph, example.surface, example.skin
+    return example.solver, example.surface, example.skin
 
 
 def _kept(array):
@@ -219,33 +216,23 @@ class Panel:
 
 
 class TestNeuralCutPipeline(unittest.TestCase):
-    def test_each_example_takes_its_default_budget_or_the_named_one(self):
-        network, linear = ("neural soft optimizer", "network iterations"), ("SolverFEM", "CG iterations")
-        cases = (
-            (neural, (), SolverNeuralSoftOptimizer, (2, 5), network),
-            (neural, ("--substeps", "3"), SolverNeuralSoftOptimizer, (3, 5), network),
-            (neural, ("--solver_iterations", "7"), SolverNeuralSoftOptimizer, (2, 7), network),
-            (cg, (), SolverFEM, (4, 30), linear),
-            (cg, ("--substeps", "2", "--solver_iterations", "5"), SolverFEM, (2, 5), linear),
-        )
-        for module, arguments, solver_class, (substeps, iterations), (name, unit) in cases:
-            with self.subTest(solver=name, arguments=arguments), _cube_example(*arguments, module=module) as example:
-                self.assertIsInstance(example.solver, solver_class)
+    def test_neural_solver_uses_default_or_explicit_budget(self):
+        cases = (((), 2, 5), (("--substeps", "3"), 3, 5), (("--solver_iterations", "7"), 2, 7))
+        for arguments, substeps, iterations in cases:
+            with self.subTest(arguments=arguments), _cube_example(*arguments) as example:
+                self.assertIsInstance(example.solver, SolverNeuralSoftOptimizer)
                 self.assertEqual((example.args.substeps, example.args.solver_iterations), (substeps, iterations))
                 self.assertAlmostEqual(example.sim_dt, 1.0 / (60.0 * substeps), places=15)
-                self.assertEqual(example.graph is not None, ON_CUDA)
-                self.assertEqual(example.args.node_copies, 8 if module is neural else 4)
-                if module is neural:
-                    self.assertEqual(example.solver.iterations, iterations)
-                    self.assertIsNotNone(example.solver.contact)
-                else:
-                    self.assertIs(example.skin, example.contact)
+                self.assertIsNone(example.graph)
+                self.assertEqual(example.args.node_copies, 8)
+                self.assertEqual(example.solver.iterations, iterations)
+                self.assertIsNotNone(example.solver.contact)
                 panel = Panel()
                 example.gui(panel)
-                self.assertEqual(panel.lines[0], f"Baymax: {name}")
-                self.assertIn(f"Physics: {substeps} substeps, {iterations} {unit} each", panel.lines)
+                self.assertEqual(panel.lines[0], "Baymax: neural soft optimizer")
+                self.assertIn(f"Physics: {substeps} substeps, {iterations} network iterations each", panel.lines)
 
-    def test_arguments_that_cannot_be_stepped_are_refused_and_neither_example_has_the_options_of_the_other(self):
+    def test_invalid_physics_and_unrelated_options_are_refused(self):
         refused = (
             (("--substeps", "0"), "must be positive"),
             (("--solver_iterations", "0"), "must be positive"),
@@ -261,35 +248,33 @@ class TestNeuralCutPipeline(unittest.TestCase):
             (("--linear_damping", "-0.5"), "nonnegative"),
             (("--ground_stiffness", "-1"), "nonnegative"),
         )
-        for module in (neural, cg):
-            for arguments, message in refused:
-                with self.subTest(solver=module.Example.SOLVER, arguments=arguments):
-                    # The example refuses them itself, before it builds a model.
-                    with (
-                        patch.object(_soft_baymax, "CutModel", side_effect=AssertionError("A model was built")),
-                        self.assertRaisesRegex(ValueError, message),
-                        _cube_example(*arguments, module=module),
-                    ):
-                        pass
-        own = {
-            neural: (("--weights", "file.npz"), ("--train-steps", "2"), ("--save-weights", "file.npz")),
-            cg: (("--no-streaming_topology",), ("--material_damping", "0"), ("--contact_thickness", "0.001")),
-        }
-        for module, other in ((neural, cg), (cg, neural)):
-            for arguments in (("--solver", "cg"), ("--solver", "neural"), *own[other]):
-                with self.subTest(solver=module.Example.SOLVER, arguments=arguments):
-                    with self.assertRaises(SystemExit), patch("sys.stderr"):
-                        module.Example.create_parser().parse_args(arguments)
-            for arguments in own[module]:
-                module.Example.create_parser().parse_args(arguments)
+        for arguments, message in refused:
+            with self.subTest(arguments=arguments):
+                # The example refuses them itself, before it builds a model.
+                with (
+                    patch.object(_soft_baymax, "CutModel", side_effect=AssertionError("A model was built")),
+                    self.assertRaisesRegex(ValueError, message),
+                    _cube_example(*arguments),
+                ):
+                    pass
+        for arguments in (("--solver", "neural"), ("--material_damping", "0"), ("--contact_thickness", "0.001")):
+            with self.subTest(arguments=arguments), self.assertRaises(SystemExit), patch("sys.stderr"):
+                neural.Example.create_parser().parse_args(arguments)
 
-    def test_recording_the_frame_does_not_advance_the_state(self):
+    def test_legacy_network_request_reaches_the_solver_without_silent_fallback(self):
+        with (
+            self.assertRaisesRegex(ValueError, "tensor_core.*float32.*metal"),
+            _cube_example("--network", "tensor_core"),
+        ):
+            self.fail("The unsupported network should not create an example.")
+
+    def test_initialization_does_not_advance_the_state(self):
         with _cube_example() as example:
             pool = np.tile(_cube()[0], (example.args.node_copies, 1)) + (0.0, 0.0, 1.0)
             np.testing.assert_array_equal(example.state_0.particle_q.numpy(), pool.astype(np.float32))
             self.assertFalse(example.state_0.particle_qd.numpy().any())
 
-    def test_solver_and_graph_are_replaced_at_every_accepted_cut_and_only_then(self):
+    def test_solver_and_surface_are_replaced_at_every_accepted_cut_and_only_then(self):
         with _cube_example() as example:
             physics = _physics(example)
             for _ in range(2):
@@ -309,16 +294,15 @@ class TestNeuralCutPipeline(unittest.TestCase):
                 # A vertical cut, then a horizontal one through the falling body where it is by then, 5 mm above
                 # its middle. The vertical cut crosses the diagonals of the cube 3 mm above the middle. Known defect
                 # of the cutter: with self-contact or without, it refuses a blade at some heights from 3.00 to
-                # 3.10 mm above the middle (in steps of 5 um: two or three on the CPU, none to two on cuda:0).
+                # 3.10 mm above the middle (in steps of 5 um: two or three on the CPU).
                 height = float(example.state_0.particle_q.numpy()[: len(example.reference_positions), 2].mean())
                 blade = _vertical_blade() if revision == 1 else _horizontal_blade(height + 0.005)
                 self.assertTrue(example.cut(blade), example.cut_error)
                 self.assertEqual(example.cut_revision, revision)
                 replaced = _physics(example)
                 for old, new in zip(physics, replaced, strict=True):
-                    if old is not None:
-                        self.assertIsNot(new, old)
-                self.assertEqual(example.graph is not None, ON_CUDA)
+                    self.assertIsNot(new, old)
+                self.assertIsNone(example.graph)
                 # The new solver solves the particles that the cut left active.
                 np.testing.assert_array_equal(
                     example.solver.potential.active_particles.numpy(), np.flatnonzero(_active(example))
@@ -341,13 +325,13 @@ class TestNeuralCutPipeline(unittest.TestCase):
             self.assertTrue(example.cut_cylinder_ray((0.003, 0.004, 0.8), (0.0, 0.0, 1.0), 0.012), example.cut_error)
             self.assertEqual(example.cut_revision, 1)
             self.assertIsNot(example.solver, physics[0])
-            self.assertIsNot(example.skin, physics[3])
+            self.assertIsNot(example.skin, physics[2])
             for _ in range(3):
                 example.step()
             example.render()
             example.test_final()
 
-    def test_a_failed_publication_keeps_solver_graph_state_and_model(self):
+    def test_a_failed_publication_keeps_solver_state_and_model(self):
         with _cube_example() as example:
             for _ in range(2):
                 example.step()
@@ -436,8 +420,7 @@ class TestNeuralCutPipeline(unittest.TestCase):
             )
 
     def test_separated_pieces_both_fall_freely(self):
-        # Without self-contact: with it the closed lips of the cut push on each other, and a piece ends 0.03 mm
-        # from its fall (cuda:0).
+        # Without self-contact: otherwise the closed lips of the cut push on each other.
         with _cube_example("--no-self-collision", "--linear_damping", "0") as example:
             self.assertTrue(example.cut(_vertical_blade()), example.cut_error)
             pieces = _pieces(example)
@@ -453,7 +436,7 @@ class TestNeuralCutPipeline(unittest.TestCase):
             steps, h = frames * example.args.substeps, example.sim_dt
             fall = 0.5 * example.args.gravity * h * h * steps * (steps + 1)
             total = mass @ (after - start) / mass.sum()
-            # Measured on the CPU and on CUDA: the centre of the whole body ends within 3e-7 m of that fall
+            # Measured on the CPU: the centre of the whole body ends within 3e-7 m of that fall
             # and the centre of each piece within 9e-7 m.
             np.testing.assert_allclose(total, (0.0, 0.0, -fall), atol=5.0e-6)
             for piece in pieces:
@@ -470,7 +453,7 @@ class TestNeuralCutPipeline(unittest.TestCase):
             for _ in range(frames):
                 example.step()
             # With the damping of 5/s the centre falls 0.153 m in the 0.2 s, without it 0.204 m. Measured on the
-            # CPU and on CUDA: it ends within 5e-7 m of the damped fall.
+            # CPU: it ends within 5e-7 m of the damped fall.
             self.assertAlmostEqual(start[0][2] - fall[2], 0.153, delta=0.001)
             np.testing.assert_allclose(_piece_motion(example, cube)[0], fall, atol=1.0e-5)
 
@@ -527,8 +510,7 @@ class TestNeuralCutPipeline(unittest.TestCase):
             # The new solver starts with the balance on; the first frame after the cut switched it off again.
             self.assertEqual(int(example.solver.balance_gate.numpy()[0]), 0)
             # The piece cut off has no hold: the balance of the free pieces of the new solver keeps its centre in
-            # free fall. Measured on the CPU and on CUDA: within 2.2e-7 m; without that balance it ended 1.2 mm
-            # (CPU) and 0.37 mm (CUDA) from it.
+            # free fall. Measured on the CPU: within 2.2e-7 m; without that balance it ended 1.2 mm from it.
             np.testing.assert_allclose(_piece_motion(example, cut_off)[0], fall, atol=3.0e-5)
             after = example.state_0.particle_q.numpy().astype(np.float64)
             moved = sorted(
@@ -580,23 +562,22 @@ class TestNeuralCutPipeline(unittest.TestCase):
 
     def test_a_dragged_hold_leaves_a_falling_piece_without_a_hold_in_free_fall(self):
         with _cube_example("--no-self-collision") as example:
-            # Measured on the CPU and on CUDA: the hold, which pulls with at most 3.9 N, moves its piece 46 mm
+            # Measured on the CPU: the hold, which pulls with at most 3.9 N, moves its piece 46 mm
             # in the second.
             error = self.check_a_dragged_piece_leaves_the_other(example, _vertical_blade(), (0, 1, 2), 0.03, 3)
             # Measured: the free piece ends within 3e-6 m of the free fall of its centre. Without its balance
-            # it followed the held piece 11.7 mm along x on the CPU and 0.8 mm on CUDA, and ended 0.11 m and
-            # 0.025 m from its free fall.
+            # it followed the held piece 11.7 mm along x on the CPU and ended 0.11 m from its free fall.
             self.assertLess(np.abs(error).max(), 3.0e-5)
             example.test_final()
 
     def test_a_dragged_hold_leaves_a_resting_piece_without_a_hold_on_the_floor(self):
         with _cube_example("--no-self-collision", *FLOOR_CUBE) as example:
-            # Measured on the CPU and on CUDA: the hold of the light cube, which pulls with at most 0.12 N, moves
+            # Measured on the CPU: the hold of the light cube, which pulls with at most 0.12 N, moves
             # its piece 1.5 mm in the second.
             blade = _vertical_blade(-0.2, 0.4)
             error = self.check_a_dragged_piece_leaves_the_other(example, blade, (0, 1), 0.001, SETTLING_FRAMES)
             # Measured: the free piece ends within 3e-7 m of where its own momentum along the floor takes it,
-            # 0.002 mm from its start. Without its balance it slid 252 mm along x on the CPU and 165 mm on CUDA.
+            # 0.002 mm from its start. Without its balance it slid 252 mm along x on the CPU.
             self.assertLess(np.abs(error).max(), 3.0e-5)
             self.assertGreater(min(_lowest_points(example)), -1.0e-4)
             example.test_final()
@@ -637,7 +618,7 @@ class TestNeuralCutPipeline(unittest.TestCase):
                     np.testing.assert_array_equal(qd.numpy()[kept], left_qd[kept])
 
     def test_a_hold_asked_under_the_floor_presses_with_its_limited_force(self):
-        # KNOWN FAILURE (2026-12-13, cuda:0 and CPU): a lone small body is not stepped well by the neural solver;
+        # KNOWN FAILURE (2026-12-13, CPU): a lone small body is not stepped well by the neural solver;
         # see "Open points of the Baymax examples" in docs/validation.md.
         with _cube_example(*FLOOR_CUBE) as example:
             holds = example.holds
@@ -658,15 +639,9 @@ class TestNeuralCutPipeline(unittest.TestCase):
                     grip = holds.grip_position(example.state_0.particle_q)
                     stretch.append(float(np.linalg.norm(holds.driven.numpy()[0] - grip)))
                     ratios = _volume_ratios(example)
-                    # Measured on CUDA once the cube rests under the limit, from frame 12 on and the same in two
-                    # runs: det F within 5e-4 of 1, the lowest point 0.048 mm under the floor and a residual of
-                    # at most 4.3e-4 N. Without the limit the springs pushed the cube 0.05 to 0.69 m through the
-                    # floor, at residuals of up to 73 N, and threw it 5.2 m (CPU) and 10.6 m (CUDA) up on release.
-                    # Known defect, CPU and CUDA: no step is checked against the objective, and the network can
-                    # leave the balance while the force reaches its limit; whether it does hangs on the last
-                    # bit of an update (changed by one unit in the last place, five of seven runs on CUDA stay
-                    # inside these bounds). From this resting state it does: on CUDA in frames 1 to 11 (up to
-                    # 0.31 N; 0.109 N at frame 9 fails the last bound), on the CPU in frames 7 to 20 (up to
+                    # Without the limit the springs threw the cube 5.2 m up on release. No step is checked
+                    # against the objective, and the network can leave the balance while the force reaches
+                    # its limit. From this resting state it does on the CPU in frames 7 to 20 (up to
                     # 0.48 N, the cube lifts 0.32 mm; 0.0172 N at frame 9 fails it). Of ten resting states on
                     # the CPU four did, and one cube was thrown 15 mm up.
                     self.assertGreater(ratios.min(), 0.99)
@@ -686,10 +661,6 @@ class TestNeuralCutPipeline(unittest.TestCase):
                 example.step()
             self.assertLess(np.abs(_piece_motion(example, _pieces(example)[0])[0] - rest).max(), 1.0e-4)
             example.test_final()
-
-    def test_the_holds_of_solverfem_keep_no_force_limit(self):
-        with _cube_example(module=cg) as example:
-            self.assertEqual(example.holds.maximum_force, np.inf)
 
     def test_the_floor_carries_the_cube_and_both_pieces_of_a_cut_at_rest(self):
         with _cube_example("--no-self-collision", *FLOOR_CUBE) as example:
@@ -805,91 +776,79 @@ class TestNeuralCutPipeline(unittest.TestCase):
             example.render()
             example.test_final()
 
-    def test_an_edit_that_would_remove_all_material_is_refused_by_either_solver_with_a_message(self):
-        for module in (neural, cg):
-            with self.subTest(solver=module.Example.SOLVER), _cube_example(module=module) as example:
-                for _ in range(2):
-                    example.step()
-                physics = _physics(example)
-                q, qd = _kept(example.state_0.particle_q), _kept(example.state_0.particle_qd)
-                names = example._model_factory._array_names()
-                model_arrays = {name: _kept(getattr(example.model, name)) for name in names}
-                centre = q[_active(example)].astype(np.float64).mean(axis=0)
-                accepted = example.cut_cylinder(centre - (0.0, 0.0, 0.5), centre + (0.0, 0.0, 0.5), 0.3)
-                self.assertFalse(accepted)
-                self.assertIn("remove all material", example.cut_error)
-                self.assertTrue(example.cut_error.startswith("Cut rejected: "))
-                self.assertEqual((example.cut_revision, example.fragment_count), (0, 6))
-                self.assertEqual(_physics(example), physics)
-                np.testing.assert_array_equal(example.state_0.particle_q.numpy(), q)
-                np.testing.assert_array_equal(example.state_0.particle_qd.numpy(), qd)
-                for name, values in model_arrays.items():
-                    np.testing.assert_array_equal(getattr(example.model, name).numpy(), values, err_msg=name)
+    def test_an_edit_that_would_remove_all_material_is_refused_with_a_message(self):
+        with _cube_example() as example:
+            for _ in range(2):
                 example.step()
-                example.test_final()
-                # The body is whole, and an edit that leaves material is taken as before.
-                self.assertTrue(example.cut(_vertical_blade()), example.cut_error)
-                self.assertEqual((example.cut_revision, example.cut_error), (1, ""))
+            physics = _physics(example)
+            q, qd = _kept(example.state_0.particle_q), _kept(example.state_0.particle_qd)
+            names = example._model_factory._array_names()
+            model_arrays = {name: _kept(getattr(example.model, name)) for name in names}
+            centre = q[_active(example)].astype(np.float64).mean(axis=0)
+            accepted = example.cut_cylinder(centre - (0.0, 0.0, 0.5), centre + (0.0, 0.0, 0.5), 0.3)
+            self.assertFalse(accepted)
+            self.assertIn("remove all material", example.cut_error)
+            self.assertTrue(example.cut_error.startswith("Cut rejected: "))
+            self.assertEqual((example.cut_revision, example.fragment_count), (0, 6))
+            self.assertEqual(_physics(example), physics)
+            np.testing.assert_array_equal(example.state_0.particle_q.numpy(), q)
+            np.testing.assert_array_equal(example.state_0.particle_qd.numpy(), qd)
+            for name, values in model_arrays.items():
+                np.testing.assert_array_equal(getattr(example.model, name).numpy(), values, err_msg=name)
+            example.step()
+            example.test_final()
+            # The body is whole, and an edit that leaves material is taken as before.
+            self.assertTrue(example.cut(_vertical_blade()), example.cut_error)
+            self.assertEqual((example.cut_revision, example.cut_error), (1, ""))
 
     def test_a_sphere_that_crosses_more_fragments_than_its_work_list_holds_grows_the_list(self):
-        for module in (neural, cg):
-            with self.subTest(solver=module.Example.SOLVER), _cube_example(module=module) as example:
-                # The example reserves 256 places; the list is shortened to four here so that the six
-                # fragments around the centre of the cube exceed it.
-                example.cutter._prepare_subtractor(4)
-                self.assertEqual(len(example.cutter._sphere.work), 4)
-                centre = np.array((0.0, 0.0, 1.05))
-                reserve = example.cutter._prepare_subtractor
+        with _cube_example() as example:
+            # The example reserves 256 places; the list is shortened to four here so that the six
+            # fragments around the centre of the cube exceed it.
+            example.cutter._prepare_subtractor(4)
+            self.assertEqual(len(example.cutter._sphere.work), 4)
+            centre = np.array((0.0, 0.0, 1.05))
+            reserve = example.cutter._prepare_subtractor
 
-                def no_memory(capacity, **options):
-                    raise MemoryError("no memory for a longer list")
+            def no_memory(capacity, **options):
+                raise MemoryError("no memory for a longer list")
 
-                # Where the list cannot grow, the refusal names what the tool crosses and what the list holds.
-                with patch.object(example.cutter, "_prepare_subtractor", side_effect=no_memory):
-                    self.assertFalse(example.cut_sphere(centre, centre + (0.001, 0.0, 0.0), 0.02))
-                self.assertIn("crosses 6 material fragments", example.cut_error)
-                self.assertIn("work list holds 4", example.cut_error)
-                self.assertIn("no memory for a longer list", example.cut_error)
-                self.assertEqual((example.cut_revision, example.fragment_count), (0, 6))
-                self.assertIs(example.cutter._prepare_subtractor.__func__, reserve.__func__)
-                if ON_CUDA:
-                    # Nor does it grow where the device has less memory free than the longer list takes.
-                    free = patch.object(type(example.cutter.device), "free_memory", PropertyMock(return_value=0))
-                    with free:
-                        self.assertFalse(example.cut_sphere(centre, centre + (0.001, 0.0, 0.0), 0.02))
-                    self.assertIn("crosses 6 material fragments", example.cut_error)
-                    self.assertIn("0.0 GiB free", example.cut_error)
-                    self.assertEqual(len(example.cutter._sphere.work), 4)
-                    self.assertEqual((example.cut_revision, example.fragment_count), (0, 6))
-                # It grows: the sphere is taken on a body that no cylinder has drilled before.
-                self.assertTrue(example.cut_sphere(centre, centre + (0.001, 0.0, 0.0), 0.02), example.cut_error)
-                self.assertGreaterEqual(len(example.cutter._sphere.work), 6)
-                self.assertEqual(example.cut_revision, 1)
-                for _ in range(2):
-                    example.step()
-                example.test_final()
+            # Where the list cannot grow, the refusal names what the tool crosses and what the list holds.
+            with patch.object(example.cutter, "_prepare_subtractor", side_effect=no_memory):
+                self.assertFalse(example.cut_sphere(centre, centre + (0.001, 0.0, 0.0), 0.02))
+            self.assertIn("crosses 6 material fragments", example.cut_error)
+            self.assertIn("work list holds 4", example.cut_error)
+            self.assertIn("no memory for a longer list", example.cut_error)
+            self.assertEqual((example.cut_revision, example.fragment_count), (0, 6))
+            self.assertIs(example.cutter._prepare_subtractor.__func__, reserve.__func__)
+            # It grows: the sphere is taken on a body that no cylinder has drilled before.
+            self.assertTrue(example.cut_sphere(centre, centre + (0.001, 0.0, 0.0), 0.02), example.cut_error)
+            self.assertGreaterEqual(len(example.cutter._sphere.work), 6)
+            self.assertEqual(example.cut_revision, 1)
+            for _ in range(2):
+                example.step()
+            example.test_final()
 
     def test_a_tool_removes_the_fragments_that_lie_wholly_inside_it_without_the_work_list(self):
-        for module in (neural, cg):
-            with self.subTest(solver=module.Example.SOLVER), _cube_example(module=module) as example:
-                cutter = example.cutter
-                cutter._prepare_subtractor(4)
-                centre = example.state_0.particle_q.numpy()[_active(example)].astype(np.float64).mean(axis=0)
-                # The cylinder holds all six tetrahedra: none is clipped, and the list of four is enough.
-                self.assertFalse(example.cut_cylinder(centre - (0.0, 0.0, 0.5), centre + (0.0, 0.0, 0.5), 0.3))
-                self.assertIn("remove all material", example.cut_error)
-                self.assertEqual(int(cutter._sphere.count.numpy()[0]), 0)
-                self.assertEqual(len(cutter._sphere.work), 4)
-                # A cylinder that holds the half beyond a blade whole removes it, and what stays is one piece.
-                self.assertTrue(example.cut(_vertical_blade()), example.cut_error)
-                mass = example.model.cut_physical_mass.numpy().sum(dtype=np.float64)
-                self._remove_the_half_beyond_the_blade(example)
-                left = example.model.cut_physical_mass.numpy().sum(dtype=np.float64)
-                # The 16-sided cylinder has a flat side at x = 0.2 - 0.21 cos(pi/16) = -5.97 mm, 41 mm to either
-                # side of y = 0; its next sides reach x = -2.23 mm at the faces y = +-50 mm of the cube.
-                self.assertAlmostEqual(left / mass, 0.44368, delta=2.0e-4)
-                example.step()
-                example.test_final()
+        with _cube_example() as example:
+            cutter = example.cutter
+            cutter._prepare_subtractor(4)
+            centre = example.state_0.particle_q.numpy()[_active(example)].astype(np.float64).mean(axis=0)
+            # The cylinder holds all six tetrahedra: none is clipped, and the list of four is enough.
+            self.assertFalse(example.cut_cylinder(centre - (0.0, 0.0, 0.5), centre + (0.0, 0.0, 0.5), 0.3))
+            self.assertIn("remove all material", example.cut_error)
+            self.assertEqual(int(cutter._sphere.count.numpy()[0]), 0)
+            self.assertEqual(len(cutter._sphere.work), 4)
+            # A cylinder that holds the half beyond a blade whole removes it, and what stays is one piece.
+            self.assertTrue(example.cut(_vertical_blade()), example.cut_error)
+            mass = example.model.cut_physical_mass.numpy().sum(dtype=np.float64)
+            self._remove_the_half_beyond_the_blade(example)
+            left = example.model.cut_physical_mass.numpy().sum(dtype=np.float64)
+            # The 16-sided cylinder has a flat side at x = 0.2 - 0.21 cos(pi/16) = -5.97 mm, 41 mm to either
+            # side of y = 0; its next sides reach x = -2.23 mm at the faces y = +-50 mm of the cube.
+            self.assertAlmostEqual(left / mass, 0.44368, delta=2.0e-4)
+            example.step()
+            example.test_final()
 
     def test_prepare_sphere_replaces_a_shorter_work_list_and_keeps_a_longer_one(self):
         with _cube_example() as example:
@@ -905,53 +864,49 @@ class TestNeuralCutPipeline(unittest.TestCase):
             self.assertIs(cutter._sphere, longer)
 
     def test_a_hold_whose_material_a_cut_removes_is_released_and_the_balance_is_on_again(self):
-        for module in (neural, cg):
-            with self.subTest(solver=module.Example.SOLVER, holds=1), _cube_example(module=module) as example:
-                self.assertTrue(example.cut(_vertical_blade()), example.cut_error)
-                self.assertIsNotNone(_grab_from_above(example, 0.03, 0.005))
+        with self.subTest(holds=1), _cube_example() as example:
+            self.assertTrue(example.cut(_vertical_blade()), example.cut_error)
+            self.assertIsNotNone(_grab_from_above(example, 0.03, 0.005))
+            example._finish_pick()
+            # The marker that the window keeps for the hold.
+            example.screen_pick.pins.append("gone")
+            example.step()
+            self.assertEqual(example.holds.count, 1)
+            self.assertGreater(np.count_nonzero(example.holds.enabled.numpy()), 0)
+            self.assertEqual(int(example.solver.balance_gate.numpy()[0]), 0)
+            revision = example._hold_revision
+            self._remove_the_half_beyond_the_blade(example)
+            # No anchor is left, and the hold is released with its marker: it is not counted.
+            self.assertEqual(np.count_nonzero(example.holds.enabled.numpy()), 0)
+            self.assertEqual((example.holds.count, example.holds.active), (0, None))
+            self.assertEqual(example.screen_pick.pins, [])
+            self.assertEqual(example._hold_revision, revision + 1)
+            example.step()
+            self.assertEqual(int(example.solver.balance_gate.numpy()[0]), 1)
+            self.assertTrue(example._balanced)
+            example.test_final()
+        with self.subTest(holds=2), _cube_example() as example:
+            self.assertTrue(example.cut(_vertical_blade()), example.cut_error)
+            # The first hold grips the half that the cylinder removes, the second the half that stays.
+            for x, marker in ((0.03, "gone"), (-0.03, "kept")):
+                self.assertIsNotNone(_grab_from_above(example, x, 0.005))
                 example._finish_pick()
-                # The marker that the window keeps for the hold.
-                example.screen_pick.pins.append("gone")
-                example.step()
-                self.assertEqual(example.holds.count, 1)
-                self.assertGreater(np.count_nonzero(example.holds.enabled.numpy()), 0)
-                if module is neural:
-                    self.assertEqual(int(example.solver.balance_gate.numpy()[0]), 0)
-                revision = example._hold_revision
-                self._remove_the_half_beyond_the_blade(example)
-                # No anchor is left, and the hold is released with its marker: it is not counted.
-                self.assertEqual(np.count_nonzero(example.holds.enabled.numpy()), 0)
-                self.assertEqual((example.holds.count, example.holds.active), (0, None))
-                self.assertEqual(example.screen_pick.pins, [])
-                self.assertEqual(example._hold_revision, revision + 1)
-                example.step()
-                if module is neural:
-                    self.assertEqual(int(example.solver.balance_gate.numpy()[0]), 1)
-                    self.assertTrue(example._balanced)
-                example.test_final()
-            with self.subTest(solver=module.Example.SOLVER, holds=2), _cube_example(module=module) as example:
-                self.assertTrue(example.cut(_vertical_blade()), example.cut_error)
-                # The first hold grips the half that the cylinder removes, the second the half that stays.
-                for x, marker in ((0.03, "gone"), (-0.03, "kept")):
-                    self.assertIsNotNone(_grab_from_above(example, x, 0.005))
-                    example._finish_pick()
-                    example.screen_pick.pins.append(marker)
-                example.step()
-                kept_target = example.holds.requested.numpy()[1].copy()
-                kept_anchors = np.count_nonzero(example.holds.enabled.numpy().reshape(-1, 64)[1])
-                self.assertGreater(kept_anchors, 0)
-                self._remove_the_half_beyond_the_blade(example)
-                # The hold that kept material takes the freed slot, as its marker does.
-                self.assertEqual(example.holds.count, 1)
-                self.assertEqual(example.screen_pick.pins, ["kept"])
-                np.testing.assert_array_equal(example.holds.requested.numpy()[0], kept_target)
-                enabled = example.holds.enabled.numpy().reshape(-1, 64)
-                self.assertGreater(np.count_nonzero(enabled[0]), 0)
-                self.assertEqual(np.count_nonzero(enabled[1:]), 0)
-                example.step()
-                if module is neural:
-                    self.assertEqual(int(example.solver.balance_gate.numpy()[0]), 0)
-                example.test_final()
+                example.screen_pick.pins.append(marker)
+            example.step()
+            kept_target = example.holds.requested.numpy()[1].copy()
+            kept_anchors = np.count_nonzero(example.holds.enabled.numpy().reshape(-1, 64)[1])
+            self.assertGreater(kept_anchors, 0)
+            self._remove_the_half_beyond_the_blade(example)
+            # The hold that kept material takes the freed slot, as its marker does.
+            self.assertEqual(example.holds.count, 1)
+            self.assertEqual(example.screen_pick.pins, ["kept"])
+            np.testing.assert_array_equal(example.holds.requested.numpy()[0], kept_target)
+            enabled = example.holds.enabled.numpy().reshape(-1, 64)
+            self.assertGreater(np.count_nonzero(enabled[0]), 0)
+            self.assertEqual(np.count_nonzero(enabled[1:]), 0)
+            example.step()
+            self.assertEqual(int(example.solver.balance_gate.numpy()[0]), 0)
+            example.test_final()
 
     def _hold(self, example, x, y, lift, marker=None):
         """Grip the body from above at (``x``, ``y``) [m] and ask the grip ``lift`` [m] higher; return its target.
@@ -981,22 +936,21 @@ class TestNeuralCutPipeline(unittest.TestCase):
         self.assertEqual(example.screen_pick.pins, markers)
 
     def test_of_three_holds_the_two_whose_material_a_cut_removes_are_released(self):
-        for module in (neural, cg):
-            with self.subTest(solver=module.Example.SOLVER), _cube_example(module=module) as example:
-                self.assertTrue(example.cut(_vertical_blade()), example.cut_error)
-                self._hold(example, 0.03, -0.005, 0.01, "gone")
-                kept = self._hold(example, -0.034, 0.0, 0.02, "kept")
-                self._hold(example, 0.038, 0.005, 0.03, "gone as well")
-                self.assertEqual(example.holds.count, 3)
-                self._remove_the_half_beyond_the_blade(example)
-                self._check_holds(example, [kept], ["kept"])
-                self.assertIsNone(example.holds.active)
-                example.step()
-                example.test_final()
+        with _cube_example() as example:
+            self.assertTrue(example.cut(_vertical_blade()), example.cut_error)
+            self._hold(example, 0.03, -0.005, 0.01, "gone")
+            kept = self._hold(example, -0.034, 0.0, 0.02, "kept")
+            self._hold(example, 0.038, 0.005, 0.03, "gone as well")
+            self.assertEqual(example.holds.count, 3)
+            self._remove_the_half_beyond_the_blade(example)
+            self._check_holds(example, [kept], ["kept"])
+            self.assertIsNone(example.holds.active)
+            example.step()
+            example.test_final()
 
     def test_a_cut_while_a_grip_is_dragged_keeps_the_holds_the_markers_and_the_drag_in_step(self):
-        for module, x, end in product((neural, cg), (-0.042, 0.042), ("release", "escape")):
-            with self.subTest(solver=module.Example.SOLVER, x=x, end=end), _cube_example(module=module) as example:
+        for x, end in product((-0.042, 0.042), ("release", "escape")):
+            with self.subTest(x=x, end=end), _cube_example() as example:
                 self.assertTrue(example.cut(_vertical_blade()), example.cut_error)
                 self._hold(example, 0.03, -0.005, 0.01, "gone")
                 kept = self._hold(example, -0.034, 0.0, 0.02, "kept")
@@ -1052,16 +1006,15 @@ class TestNeuralCutPipeline(unittest.TestCase):
         return alive
 
     def test_a_reset_lets_go_of_the_old_body_before_it_builds_the_new_one(self):
-        for module in (neural, cg):
-            with self.subTest(solver=module.Example.SOLVER), _cube_example(module=module) as example:
-                self.assertTrue(example.cut(_vertical_blade()), example.cut_error)
+        with _cube_example() as example:
+            self.assertTrue(example.cut(_vertical_blade()), example.cut_error)
+            example.step()
+            names = ("cutter", "model", "_staged_model", "_backup_model", "solver", "skin")
+            self.assertEqual(self._alive_when_the_new_cutter_is_built(example, names), [])
+            self.assertEqual((example.cut_revision, example.fragment_count), (0, 6))
+            for _ in range(2):
                 example.step()
-                names = ("cutter", "model", "_staged_model", "_backup_model", "solver", "skin")
-                self.assertEqual(self._alive_when_the_new_cutter_is_built(example, names), [])
-                self.assertEqual((example.cut_revision, example.fragment_count), (0, 6))
-                for _ in range(2):
-                    example.step()
-                example.test_final()
+            example.test_final()
 
     def test_a_cut_that_outgrows_the_reserved_surface_takes_new_drawing_storage(self):
         with _cube_example("--surface_capacity", "13") as example, _cube_example() as roomy:
@@ -1116,7 +1069,7 @@ class TestNeuralCutPipeline(unittest.TestCase):
             example.test_final()
 
 
-@unittest.skipUnless(ON_CUDA, "the scripted Baymax scenarios take seconds per frame on the CPU")
+@unittest.skipUnless(os.environ.get("NEWTON_TEST_LONG") == "1", "Set NEWTON_TEST_LONG=1 for full Baymax scenarios")
 class TestNeuralCutScenarios(unittest.TestCase):
     def check_run(self, example, start_mass, start_centre, idle_rows):
         """What every scenario asks of the body at its end."""
@@ -1132,7 +1085,7 @@ class TestNeuralCutScenarios(unittest.TestCase):
         self.assertEqual(example.dropped_pairs, (0, 0))
 
     def apply_stroke(self, example, blade):
-        """Apply a scripted stroke: True when it was accepted and solver, graph and surface were replaced.
+        """Apply a scripted stroke: True when it was accepted and solver and surface were replaced.
 
         A blade that meets no material and a stroke that the cutter refuses on the moving body both return
         False, and the example then goes on with the objects it had.
@@ -1208,10 +1161,8 @@ class TestNeuralCutScenarios(unittest.TestCase):
         scenarios = _load(REPOSITORY / "tools/video_scenarios.py")
         name = "soft_baymax_neural"
         frames = json.loads((REPOSITORY / "docs/videos.json").read_text())[name]["frames"]
-        # The last stroke of this example comes 15 frames before that of soft_baymax_cg: see cut_strokes.
         strokes = scenarios.cut_strokes(name)
         self.assertEqual(sorted(strokes), [30, 75, 120, 165, 210, 240])
-        self.assertEqual(sorted(scenarios.cut_strokes("soft_baymax_cg")), [30, 75, 120, 165, 210, 255])
         with _baymax_example() as example:
             idle_rows = _kept(example.state_0.particle_q)
             start_mass = float(example.model.cut_physical_mass.numpy().astype(np.float64).sum())
@@ -1308,7 +1259,7 @@ class TestNeuralCutScenarios(unittest.TestCase):
             # Measured in 20 runs, 90 frames after the release: det F from 0.687 to 1.07, a residual of at most
             # 1e-4 N, the lowest point 0.23 mm under the floor and the centre of mass 0.13 m above it. Without
             # the limit and without self-contact one run of two threw the body 23 m up.
-            # Known defect, CUDA: no step is checked against the objective, and a tetrahedron that the press
+            # Known defect: no step is checked against the objective, and a tetrahedron that the press
             # crushed can stay crushed. Without self-contact it was still at det F 4.8e-5 to 0.24 here in 6 of
             # 41 runs, and the first bound failed; in the 20 runs with self-contact it was not.
             ratios = _volume_ratios(example)
@@ -1319,7 +1270,7 @@ class TestNeuralCutScenarios(unittest.TestCase):
             self.assertLess(abs(_centre_of_mass(example)[2] - 0.13), 0.03)
             example.test_final()
 
-    def test_the_benchmark_reports_either_solver(self):
+    def test_the_benchmark_reports_the_three_initial_cuts_of_the_neural_solver(self):
         benchmark = _load(REPOSITORY / "tests/benchmark_cut.py")
         common = (
             "solver",
@@ -1332,58 +1283,106 @@ class TestNeuralCutScenarios(unittest.TestCase):
             "samples",
         )
         matrix_keys = ("cg_iterations", "streaming_topology", "initial_matrix")
-        fragments = {}
-        for solver, budget in (("cg", (4, 30)), ("neural", (2, 5))):
-            with self.subTest(solver), tempfile.TemporaryDirectory() as folder:
-                output = Path(folder) / "report.json"
-                arguments = [
-                    "--solver",
-                    solver,
-                    "--frames",
-                    "31",
-                    "--warmup",
-                    "2",
-                    "--cuts_at_start",
-                    "--interpenetration",
-                ]
-                with wp.ScopedDevice(DEVICE):
-                    benchmark.main([*arguments, "--output", str(output)])
-                report = json.loads(output.read_text())
-                self.assertEqual(report["failure"], "")
-                for key in common:
-                    self.assertIn(key, report)
-                self.assertEqual((report["solver"], report["substeps"], report["solver_iterations"]), (solver, *budget))
-                self.assertEqual([key in report for key in matrix_keys], [solver == "cg"] * 3)
-                # Three strokes before the first frame, each accepted.
-                self.assertEqual(
-                    [(cut["frame"], cut["accepted"], cut["revision"]) for cut in report["cuts"]],
-                    [(0, True, 1), (0, True, 2), (0, True, 3)],
-                )
-                fragments[solver] = [cut["fragments"] for cut in report["cuts"]]
-                self.assertEqual(fragments[solver], sorted(set(fragments[solver])))
-                self.assertEqual(["matrix" in cut for cut in report["cuts"]], [solver == "cg"] * 3)
-                self.assertEqual(report["physics_graph_reused"], solver == "cg")
-                self.assertEqual([sample["frame"] for sample in report["samples"]], [0, 30])
-                for sample in report["samples"]:
-                    self.assertEqual("residual" in sample, solver == "neural")
-                    self.assertEqual("contact_rows" in sample, solver == "cg")
-                    self.assertAlmostEqual(sample["mass"], 7.51521, places=4)
-                    self.assertEqual(len(sample["centre_of_mass"]), 3)
-                    classes = sample["J_by_fraction"]
-                    self.assertEqual(list(classes), ["below_0.01", "0.01_to_0.5", "above_0.5"])
-                    self.assertEqual(sum(entry["count"] for entry in classes.values()), fragments[solver][-1])
-                    self.assertEqual(min(entry["min_J"] for entry in classes.values()), sample["min_J"])
-                    self.assertGreater(sample["min_J"], 0.0)
-                    measured = sample["interpenetration"]
-                    self.assertEqual((measured["fragments"], measured["pieces"]), (fragments[solver][-1], 3))
-                    self.assertAlmostEqual(measured["floor"]["lowest_surface_point_mm"], 1.0e3 * sample["min_z"], 3)
-                    self.assertFalse(measured["piercing"]["buffer_overflow"])
-                # One frame after the cuts no surface vertex is 1 mm inside other material. Measured: none
-                # deeper than 0.001 mm with SolverFEM, the deepest at 0.36 mm with the neural solver.
-                first = report["samples"][0]["interpenetration"]
-                self.assertEqual(first["material"]["vertices_deeper_than_1_mm"], 0)
-        # The strokes meet the same undeformed body with either solver.
-        self.assertEqual(fragments["cg"], fragments["neural"])
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "report.json"
+            arguments = [
+                "--solver",
+                "neural",
+                "--frames",
+                "31",
+                "--warmup",
+                "2",
+                "--cuts_at_start",
+                "--interpenetration",
+            ]
+            with wp.ScopedDevice(DEVICE):
+                benchmark.main([*arguments, "--output", str(output)])
+            report = json.loads(output.read_text())
+            self.assertEqual(report["failure"], "")
+            for key in common:
+                self.assertIn(key, report)
+            self.assertEqual((report["solver"], report["substeps"], report["solver_iterations"]), ("neural", 2, 5))
+            self.assertEqual([key in report for key in matrix_keys], [False] * 3)
+            # Three strokes before the first frame, each accepted.
+            self.assertEqual(
+                [(cut["frame"], cut["accepted"], cut["revision"]) for cut in report["cuts"]],
+                [(0, True, 1), (0, True, 2), (0, True, 3)],
+            )
+            fragments = [cut["fragments"] for cut in report["cuts"]]
+            self.assertEqual(fragments, sorted(set(fragments)))
+            self.assertEqual(["matrix" in cut for cut in report["cuts"]], [False] * 3)
+            self.assertFalse(report["physics_graph_reused"])
+            self.assertEqual([sample["frame"] for sample in report["samples"]], [0, 30])
+            for sample in report["samples"]:
+                self.assertIn("residual", sample)
+                self.assertNotIn("contact_rows", sample)
+                self.assertAlmostEqual(sample["mass"], 7.51521, places=4)
+                self.assertEqual(len(sample["centre_of_mass"]), 3)
+                classes = sample["J_by_fraction"]
+                self.assertEqual(list(classes), ["below_0.01", "0.01_to_0.5", "above_0.5"])
+                self.assertEqual(sum(entry["count"] for entry in classes.values()), fragments[-1])
+                self.assertEqual(min(entry["min_J"] for entry in classes.values()), sample["min_J"])
+                self.assertGreater(sample["min_J"], 0.0)
+                measured = sample["interpenetration"]
+                self.assertEqual((measured["fragments"], measured["pieces"]), (fragments[-1], 3))
+                self.assertAlmostEqual(measured["floor"]["lowest_surface_point_mm"], 1.0e3 * sample["min_z"], 3)
+                self.assertFalse(measured["piercing"]["buffer_overflow"])
+            # One frame after the cuts no surface vertex is 1 mm inside other material. Measured: none
+            # deeper than 0.001 mm with SolverFEM, the deepest at 0.36 mm with the neural solver.
+            first = report["samples"][0]["interpenetration"]
+            self.assertEqual(first["material"]["vertices_deeper_than_1_mm"], 0)
+
+
+class TestCutBenchmark(unittest.TestCase):
+    def test_unsupported_profile_fails_before_setup(self):
+        benchmark = _load(REPOSITORY / "tests/benchmark_cut.py")
+        with patch("sys.stderr"), self.assertRaises(SystemExit) as error:
+            benchmark.main(["--profile"])
+        self.assertEqual(error.exception.code, 2)
+
+    def test_the_benchmark_reports_neural_steps(self):
+        benchmark = _load(REPOSITORY / "tests/benchmark_cut.py")
+        common = (
+            "solver",
+            "substeps",
+            "solver_iterations",
+            "cuts_at_start",
+            "topology_epochs",
+            "normal_frame_ms",
+            "cuts",
+            "samples",
+        )
+        matrix_keys = ("cg_iterations", "streaming_topology", "initial_matrix")
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "report.json"
+            arguments = ["--solver", "neural", "--frames", "2", "--warmup", "1", "--no_cuts"]
+            with (
+                wp.ScopedDevice(DEVICE),
+                patch.object(_soft_baymax, "load_baymax", side_effect=_cube),
+                patch("builtins.print"),
+            ):
+                benchmark.main([*arguments, "--output", str(output)])
+            report = json.loads(output.read_text())
+            self.assertEqual(report["failure"], "")
+            for key in common:
+                self.assertIn(key, report)
+            self.assertEqual((report["solver"], report["substeps"], report["solver_iterations"]), ("neural", 2, 5))
+            self.assertEqual([key in report for key in matrix_keys], [False] * 3)
+            self.assertFalse(report["physics_graph_captured"])
+            self.assertFalse(report["physics_graph_reused"])
+            self.assertEqual(report["frames_completed"], 2)
+            self.assertEqual(report["normal_frame_ms"]["count"], 1)
+            self.assertEqual([sample["frame"] for sample in report["samples"]], [0, 1])
+            for sample in report["samples"]:
+                self.assertIn("residual", sample)
+                self.assertNotIn("contact_rows", sample)
+                self.assertAlmostEqual(sample["mass"], 0.2, places=5)
+                self.assertEqual(len(sample["centre_of_mass"]), 3)
+                classes = sample["J_by_fraction"]
+                self.assertEqual(list(classes), ["below_0.01", "0.01_to_0.5", "above_0.5"])
+                self.assertEqual(classes["above_0.5"]["count"], 6)
+                self.assertEqual(classes["above_0.5"]["min_J"], sample["min_J"])
+                self.assertGreater(sample["min_J"], 0.0)
 
 
 if __name__ == "__main__":

@@ -2,11 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Training hands the potential's gradient to the network, keeps NeDO's schedules and episode rules, and learns."""
 
-import contextlib
 import dataclasses
 import functools
-import importlib.util
-import io
 import json
 import math
 import os
@@ -30,10 +27,8 @@ from newton_solver_fem._src.solvers.neural_soft_optimizer.training import traini
 from newton_solver_fem._src.solvers.neural_soft_optimizer.weights import (
     INITIAL_LOG_SCALE,
     NetworkWeights,
-    load_weights,
     save_weights,
 )
-from newton_solver_fem.examples import example_train_neural_soft_optimizer as train_example
 
 _REFERENCE = runpy.run_path(str(Path(__file__).with_name("neural_soft_reference.py")))
 VARIANT, needs_torch = _REFERENCE["VARIANT"], _REFERENCE["needs_torch"]
@@ -929,7 +924,7 @@ class TestTrainer(unittest.TestCase):
                 sides.append(loss(arrays))
             difference = (sides[0] - sides[1]) / (2.0 * step)
             # The central difference is off by its curvature term and by the float32 rounding of the update.
-            # The largest deviation over six seeds was 1.4e-3 on the CPU and 2.1e-3 on CUDA; a wrong term or
+            # The largest deviation over six seeds was 1.4e-3 on the CPU; a wrong term or
             # sign, or the gradient of the other episode left out, is off by its full size.
             with self.subTest(parameter=name):
                 self.assertNotEqual(float(gradient[index]), 0.0)
@@ -1085,7 +1080,7 @@ class TestTrainer(unittest.TestCase):
                 self.assertTrue(all(not np.array_equal(after[name], before[name]) for name in after))
         # Each run kept the gradient of one episode: the two add up to the gradient of the clean run. The sums
         # over the rows of one and of two episodes differ by float32 rounding, at most 2.9e-7 of the largest entry
-        # of an array over six seeds on the CPU and on CUDA.
+        # of an array over six seeds on the CPU.
         for name, gradient in both.items():
             with self.subTest(parameter=name):
                 self.assertGreater(float(np.abs(only[0][name]).max()), 0.0)
@@ -1998,7 +1993,7 @@ class TestTrainer(unittest.TestCase):
             trainer_of(meshes, config, distribution, self_contact=[True])
 
     def test_training_lowers_the_residual_that_ten_iterations_leave(self):
-        # Ten seeds of this run ended between -1.21 and -1.07 on the CPU and between -1.24 and -1.04 on CUDA; the
+        # Ten seeds of this run ended between -1.21 and -1.07 on the CPU; the
         # untrained network, whose updates are zero, stays at 0. The bound means the residual at least halves.
         steps = 1000
         distribution = training.SceneDistribution(
@@ -2122,17 +2117,13 @@ class TestWithoutTorch(unittest.TestCase):
                 "import newton_solver_fem",
                 "from newton_solver_fem import SceneDistribution, Trainer, TrainingConfig, tetrahedral_block",
                 "from newton_solver_fem.examples import example_soft_baymax_neural as example",
-                "from newton_solver_fem.examples import example_train_neural_soft_optimizer as train_example",
                 "import newton_solver_fem._src.solvers.neural_soft_optimizer.training.training as training",
                 "assert Trainer is training.Trainer",
                 "config = TrainingConfig(steps=2, pool_size=1, batch_size=1, iteration_budgets=(1,), horizons=(1,))",
                 "mesh = tetrahedral_block((2, 2, 2), (0.1, 0.1, 0.1))",
-                "train_example.default_meshes = lambda rng: ([mesh] * 12, [False] * 12)",
-                "arguments = ['--steps', '2', '--output', 'w.npz', '--checkpoint', 'c.npz', '--device', 'cpu']",
                 "train = example.Example.create_parser().parse_args(['--train-steps', '2', '--device', 'cpu'])",
                 "for build in (",
                 "    lambda: Trainer([mesh], config, SceneDistribution(), device='cpu'),",
-                "    lambda: train_example.main(arguments),",
                 "    lambda: example.network_weights(train),",
                 "):",
                 "    try:",
@@ -2149,439 +2140,10 @@ class TestWithoutTorch(unittest.TestCase):
             self.assertEqual(os.listdir(folder), [])
         self.assertEqual(result.returncode, 0, result.stderr)
         sentence = (
-            "Training the optimizer network needs PyTorch 2.10 or newer (torch.optim.Muon), which is not installed "
-            "here: it is the extra train of this project (uv sync --locked --extra examples --extra train; ./run.sh "
-            'adds it for --train-steps; a Docker image has it when built with --build-arg TRAIN="--extra train"); '
-            "running a network needs none."
+            "Training needs PyTorch 2.10 or newer (torch.optim.Muon). Run "
+            "uv sync --locked --extra examples --extra train. Inference does not require PyTorch."
         )
-        self.assertEqual(result.stdout.splitlines()[-3:], [sentence] * 3)
-
-
-class TestTrainingExampleWithoutArguments(unittest.TestCase):
-    def test_the_example_trains_the_recipe_of_the_bundled_weights_into_the_current_folder(self):
-        printed = io.StringIO()
-        cpu = wp.get_device("cpu")
-        with (
-            tempfile.TemporaryDirectory() as folder,
-            contextlib.chdir(folder),
-            mock.patch.object(wp, "get_preferred_device", return_value=cpu),
-            mock.patch.object(train_example, "default_meshes", return_value=([], [])),
-            mock.patch.object(train_example, "Trainer") as trainer,
-            mock.patch.object(train_example, "run") as run,
-            contextlib.redirect_stdout(printed),
-        ):
-            self.assertEqual(train_example.main([]), 0)
-            self.assertEqual(os.listdir(folder), [])
-        _, config, scenes = trainer.call_args.args
-        self.assertIs(trainer.call_args.kwargs["device"], cpu)
-        self.assertEqual((config.steps, config.iteration_budgets, config.seed), (140_000, (5, 10, 20), 317))
-        self.assertIs(scenes, train_example.SCENES["baymax"])
-        files = (run.call_args.kwargs["output"], run.call_args.kwargs["checkpoint"])
-        self.assertEqual(files, (Path("trained_weights.npz"), Path("trained_checkpoint.npz")))
-        # The run ends with the command that runs the Baymax example with what it wrote.
-        self.assertEqual(
-            printed.getvalue(),
-            "Run the Baymax example with these weights: ./run.sh soft_baymax_neural --weights trained_weights.npz\n",
-        )
-
-
-def tiny_pool(rng):
-    """Twelve slots on three small blocks, two of them with self-contact, in place of the example's default meshes."""
-    blocks = [small_block(int(rng.integers(1000)), cells=(2, 2, 2)) for _ in range(3)]
-    return blocks * 4, [True, True] + [False] * 10
-
-
-@needs_torch
-class TestTrainingExample(unittest.TestCase):
-    def test_cpu_training_and_resume_do_not_query_cuda_streams(self):
-        import torch
-
-        with (
-            tempfile.TemporaryDirectory() as folder,
-            mock.patch.object(torch.cuda, "stream", side_effect=AssertionError("CPU used a CUDA stream")),
-        ):
-            self.assertEqual(self.run_example(folder, 2, "--device", "cpu")[0], 0)
-            code, printed = self.run_example(folder, 2, "--device", "cpu")
-            self.assertEqual(code, 0)
-            self.assertIn("at step 2", printed)
-            self.assert_weights_of_checkpoint(folder, 2)
-
-    def run_example(self, folder, steps, *more, log_every=2):
-        """Run the example's ``main`` on the tiny pool; returns its exit code and what it printed.
-
-        Where ``more`` names no others, the scenes, the budgets and the seed are the defaults of the trainer and not
-        those of the example, which are the recipe of the bundled weights.
-        """
-        arguments = ["--scenes", "broad", "--budgets", "10", "20", "30", "--seed", str(training.TrainingConfig().seed)]
-        arguments += ["--steps", str(steps), "--device", DEVICE, "--checkpoint-every", "2", *more]
-        arguments += ["--log-every", str(log_every)]
-        for option in ("output", "checkpoint", "log"):
-            arguments += [
-                f"--{option}",
-                str(Path(folder) / {"output": "w.npz", "checkpoint": "c.npz", "log": "l.jsonl"}[option]),
-            ]
-        printed = io.StringIO()
-        with mock.patch.object(train_example, "default_meshes", tiny_pool), contextlib.redirect_stdout(printed):
-            code = train_example.main(arguments)
-        return code, printed.getvalue()
-
-    def assert_weights_of_checkpoint(self, folder, step, same=True):
-        """The checkpoint in ``folder`` is of ``step``, and the weights beside it are its parameters or not."""
-        arrays, _ = read_checkpoint(Path(folder) / "c.npz")
-        self.assertEqual(int(arrays["step"]), step)
-        weights = load_weights(Path(folder) / "w.npz")
-        equal = all(np.array_equal(array, arrays[f"network.{name}"]) for name, array in weights.arrays.items())
-        self.assertEqual(equal, same)
-
-    @unittest.skipUnless(importlib.util.find_spec("pxr") is not None, "Install the examples extra for USD assets")
-    def test_default_pool_holds_baymax_five_times_five_blocks_the_sphere_and_the_box(self):
-        seed = training.TrainingConfig().seed
-        meshes, self_contact = train_example.default_meshes(np.random.default_rng(seed))
-        self.assertEqual(len(meshes), training.TrainingConfig().pool_size)
-        self.assertEqual(self_contact, [True] * 5 + [True, False, True, False, True] + [False, False])
-        # The four full-size slots are one mesh, so the trainer builds its tables once.
-        self.assertTrue(all(mesh is meshes[0] for mesh in meshes[:4]))
-        np.testing.assert_array_equal(meshes[4][0], 0.5 * meshes[0][0])
-        self.assertIs(meshes[4][1], meshes[0][1])
-        sizes = []
-        for points, tets in meshes[3:]:
-            body = training.Body(points, tets)
-            sizes.append(len(body.points))
-        # Baymax stands along z after the quarter turn about x from the asset's y-up.
-        source, _ = train_example.load_tets("tet_baymax")
-        np.testing.assert_array_equal(meshes[0][0], np.stack((source[:, 0], -source[:, 2], source[:, 1]), axis=1))
-        self.assertGreater(np.ptp(meshes[0][0][:, 2]), 1.5 * np.ptp(meshes[0][0][:, 1]))
-        self.assertEqual(sizes[0], sizes[1])
-        for count in sizes[2:7]:
-            self.assertTrue(300 <= count <= 6000, count)
-        again, _ = train_example.default_meshes(np.random.default_rng(seed))
-        for (points, tets), (same_points, same_tets) in zip(meshes, again, strict=True):
-            np.testing.assert_array_equal(points, same_points)
-            np.testing.assert_array_equal(tets, same_tets)
-
-    def test_random_blocks_are_sound_meshes_of_the_stated_size(self):
-        rng = np.random.default_rng(1)
-        for _ in range(20):
-            points, tets = train_example.random_block(rng)
-            # The rounding to whole cells moves the count off the drawn 500 to 4,000 vertices.
-            self.assertTrue(300 <= len(points) <= 6000, len(points))
-            self.assertGreater(training._signed_volumes(points, tets).min(), 0.0)
-            # The jitter moves a face by at most 15 % of a cell, and a side has at least two cells.
-            self.assertTrue(0.85 * 0.15 <= np.ptp(points, axis=0).max() <= 1.15 * 0.6)
-
-    def test_a_run_logs_its_progress_and_writes_weights_that_match_its_checkpoint(self):
-        with tempfile.TemporaryDirectory() as folder:
-            code, printed = self.run_example(folder, 6)
-            self.assertEqual(code, 0)
-            self.assertEqual(sorted(os.listdir(folder)), ["c.npz", "l.jsonl", "w.npz"])
-            records = [json.loads(line) for line in (Path(folder) / "l.jsonl").read_text().splitlines()]
-            self.assertEqual([record["step"] for record in records], [2, 4, 6])
-            self.assertEqual(sum(line.startswith("step ") for line in printed.splitlines()), 3)
-            self.assertTrue(printed.endswith(f"./run.sh soft_baymax_neural --weights {Path(folder) / 'w.npz'}\n"))
-            config = training.TrainingConfig(steps=6, horizon_unlock_steps=1, ramp_steps=1)
-            for record in records:
-                self.assertEqual(record["learning_rate"], config.learning_rate(record["step"]))
-                self.assertEqual(set(record["convergence"]), {"10", "20", "30"})
-                self.assertTrue(0.0 <= record["valid_fraction"] <= 1.0)
-                self.assertGreater(record["steps_per_second"], 0.0)
-                self.assertGreaterEqual(record["degenerate_episodes"], 0)
-                self.assertGreaterEqual(record["dropped_contacts"], 0)
-            _, identity = read_checkpoint(Path(folder) / "c.npz")
-            # The checkpoint names the schedule, the broad scenes and the pool of the run.
-            self.assertEqual(identity["config"], json.loads(json.dumps(dataclasses.asdict(config))))
-            in_json = json.loads(json.dumps(dataclasses.asdict(training.SceneDistribution())))
-            self.assertEqual(identity["distribution"], in_json)
-            self.assertEqual([mesh[:2] for mesh in identity["meshes"]], [[27, 48]] * 12)
-            self.assertEqual(identity["self_contact"], [True, True] + [False] * 10)
-            weights = load_weights(Path(folder) / "w.npz")
-            self.assertEqual(weights.declaration.stages, bundled(96, 1).stages)
-            self.assert_weights_of_checkpoint(folder, 6)
-
-    def test_an_interrupted_run_keeps_its_last_checkpoint_and_resumes_from_it(self):
-        step = training.Trainer.step
-
-        def interrupted(trainer):
-            if trainer.step_count == 5:
-                raise KeyboardInterrupt
-            return step(trainer)
-
-        with tempfile.TemporaryDirectory() as whole:
-            self.assertEqual(self.run_example(whole, 8, log_every=1)[0], 0)
-            uninterrupted = read_checkpoint(Path(whole) / "c.npz")[0]
-
-        with tempfile.TemporaryDirectory() as folder:
-            with mock.patch.object(training.Trainer, "step", interrupted):
-                code, printed = self.run_example(folder, 8, log_every=1)
-            self.assertEqual(code, 130)
-            self.assertIn("Interrupted after 5 steps", printed)
-            self.assertNotIn("--weights", printed)
-            # The files are those of step 4, the last checkpoint before the interruption, and no partial file.
-            self.assertEqual(sorted(os.listdir(folder)), ["c.npz", "l.jsonl", "w.npz"])
-            self.assert_weights_of_checkpoint(folder, 4)
-
-            code, printed = self.run_example(folder, 8, log_every=1)
-            self.assertEqual(code, 0)
-            self.assertIn("at step 4", printed)
-            self.assert_weights_of_checkpoint(folder, 8)
-            records = [json.loads(line) for line in (Path(folder) / "l.jsonl").read_text().splitlines()]
-            # The interrupted run logged step 5 beyond its checkpoint; a record marks where the resumed run set in.
-            self.assertEqual([record["step"] for record in records], [1, 2, 3, 4, 5, 4, 5, 6, 7, 8])
-            self.assertEqual(records[5], {"step": 4, "resumed": True})
-            self.assertFalse(any("resumed" in record for record in records[:5] + records[6:]))
-            # The resumed run ends in the state of the run that was not interrupted, bit for bit.
-            assert_same_state(self, read_checkpoint(Path(folder) / "c.npz")[0], uninterrupted)
-
-    def test_a_parameter_that_is_not_finite_ends_the_example_with_that_error_and_keeps_its_last_checkpoint(self):
-        step = training.Trainer.step
-
-        def spoiled(trainer):
-            if trainer.step_count == 5:
-                spoil(trainer, "input_encoder.0.weight", math.nan)
-            return step(trainer)
-
-        with tempfile.TemporaryDirectory() as folder:
-            with mock.patch.object(training.Trainer, "step", spoiled):
-                with self.assertRaisesRegex(RuntimeError, "parameter of the network is not finite at training step 6"):
-                    self.run_example(folder, 8, log_every=1)
-            # The files are those of step 4, the last checkpoint before the error, and no partial file.
-            self.assertEqual(sorted(os.listdir(folder)), ["c.npz", "l.jsonl", "w.npz"])
-            self.assert_weights_of_checkpoint(folder, 4)
-            records = [json.loads(line) for line in (Path(folder) / "l.jsonl").read_text().splitlines()]
-            self.assertEqual([record["step"] for record in records], [1, 2, 3, 4, 5])
-
-    def test_scene_presets_are_the_broad_default_and_ranges_around_the_baymax_example(self):
-        self.assertEqual(set(train_example.SCENES), {"broad", "baymax"})
-        self.assertEqual(train_example.SCENES["broad"], training.SceneDistribution())
-        preset = train_example.SCENES["baymax"]
-        # The Baymax example: 25 kPa, Poisson ratio 0.3, 200 kg/m^3, damping 5 1/s, floor 2e7 N/m^3, and time
-        # steps of 1/120 s at its default two substeps per frame.
-        for value, (low, high) in (
-            (25.0e3, preset.young_modulus),
-            (0.3, preset.poisson_ratio),
-            (200.0, preset.density),
-            (5.0, preset.mass_damping),
-            (2.0e7, preset.floor_stiffness),
-        ):
-            self.assertTrue(low < value < high, (low, value, high))
-        self.assertEqual(preset.time_steps, (1.0 / 60.0, 1.0 / 120.0, 1.0 / 240.0))
-
-        body = training.Body(*small_block(11, cells=(3, 3, 4)))
-        rng = np.random.default_rng(2027)
-        draws = 1000
-        tilted = springs = 0
-        time_steps = dict.fromkeys(preset.time_steps, 0)
-        for _ in range(draws):
-            scene = preset.draw(body, rng)
-            time_steps[scene.dt] += 1
-            # One material for the whole body, inside the narrow ranges.
-            self.assertEqual(scene.young_modulus.min(), scene.young_modulus.max())
-            for value, low, high in (
-                (scene.young_modulus[0], 1.0e4, 6.0e4),
-                (scene.poisson_ratio, 0.25, 0.35),
-                (scene.density, 100.0, 400.0),
-                (scene.mass_damping, 2.0, 8.0),
-                (scene.floor_stiffness, 1.0e7, 4.0e7),
-            ):
-                self.assertTrue(low <= value <= high, (low, value, high))
-            # Gravity always acts, at most 15 degrees off -z; no vertex is held.
-            self.assertAlmostEqual(np.linalg.norm(scene.gravity), 9.81, delta=1.0e-12)
-            tilt = math.acos(min(-scene.gravity[2] / 9.81, 1.0))
-            self.assertLessEqual(tilt, math.radians(15.0) + 1.0e-12)
-            tilted += tilt > 0.0
-            self.assertFalse(scene.fixed.any())
-            # A start shape is sound, above the floor, and moves within the narrow speeds.
-            self.assertGreater(training._signed_volumes(scene.positions, body.tets).min(), 0.0)
-            self.assertTrue(1.0e-4 * (1.0 - 1.0e-9) <= scene.positions[:, 2].min() <= 0.5 * (1.0 + 1.0e-9))
-            mean = scene.velocities.mean(axis=0)
-            self.assertTrue(np.all(np.abs(mean[:2]) <= 1.0 + 1.0e-9))
-            self.assertTrue(-3.0 - 1.0e-9 <= mean[2] <= 1.0e-9)
-            arm = np.linalg.norm(scene.positions - scene.positions.mean(axis=0), axis=1)
-            self.assertTrue(np.all(np.linalg.norm(scene.velocities - mean, axis=1) <= 4.0 * arm + 1.0e-9))
-            if scene.spring_stiffness > 0.0:
-                springs += 1
-                self.assertTrue(1.0e2 <= scene.spring_stiffness <= 1.0e4)
-
-        # Four and a half standard deviations of a binomial count, as for the default ranges.
-        def assert_share(count, share):
-            self.assertLessEqual(abs(count - share * draws), 4.5 * math.sqrt(share * (1.0 - share) * draws))
-
-        assert_share(tilted, 0.1)
-        # Without held vertices no spring loses its patch, so the share is the nominal one.
-        assert_share(springs, 0.2)
-        for dt, count in time_steps.items():
-            with self.subTest(dt=dt):
-                assert_share(count, 1.0 / 3.0)
-
-    def test_the_scenes_of_a_run_are_those_of_the_named_preset_and_a_resume_needs_the_same(self):
-        with tempfile.TemporaryDirectory() as folder:
-            code, _ = self.run_example(folder, 4, "--scenes", "baymax")
-            self.assertEqual(code, 0)
-            _, identity = read_checkpoint(Path(folder) / "c.npz")
-            in_json = json.loads(json.dumps(dataclasses.asdict(train_example.SCENES["baymax"])))
-            self.assertEqual(identity["distribution"], in_json)
-            files = {name: (Path(folder) / name).read_bytes() for name in os.listdir(folder)}
-            # With the broad scenes of the helper the ranges are others, and with more steps the schedule is another:
-            # the checkpoint of the narrow run refuses both, and the example ends as for an argument it cannot use.
-            for arguments, reason in (
-                ((4,), "error: Checkpoint .* was written for other scene ranges"),
-                ((8, "--scenes", "baymax"), r"error: Checkpoint .* was written for another configuration: \['steps'\]"),
-            ):
-                refused = io.StringIO()
-                with self.subTest(arguments=arguments):
-                    with self.assertRaises(SystemExit) as ended, contextlib.redirect_stderr(refused):
-                        self.run_example(folder, *arguments)
-                    self.assertEqual(ended.exception.code, 2)
-                    self.assertRegex(refused.getvalue(), reason)
-                    present = {name: (Path(folder) / name).read_bytes() for name in os.listdir(folder)}
-                    self.assertEqual(present, files)
-            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-                self.run_example(folder, 4, "--scenes", "narrow")
-
-    def test_the_progress_line_names_the_self_contact_pairs_that_found_no_room(self):
-        step = training.Trainer.step
-
-        def dropping(trainer):
-            record = step(trainer)
-            # The third and the fourth step end time steps that dropped pairs, as those of a crushed body do.
-            if trainer.step_count in (3, 4):
-                record["dropped_contacts"] += 1500 * trainer.step_count
-            return record
-
-        with tempfile.TemporaryDirectory() as folder:
-            with mock.patch.object(training.Trainer, "step", dropping):
-                code, printed = self.run_example(folder, 6)
-            self.assertEqual(code, 0)
-            records = [json.loads(line) for line in (Path(folder) / "l.jsonl").read_text().splitlines()]
-            self.assertEqual([record["dropped_contacts"] for record in records], [0, 10500, 0])
-            lines = [line for line in printed.splitlines() if line.startswith("step ")]
-            self.assertEqual(["DROPPED" in line for line in lines], [False, True, False])
-            self.assertTrue(lines[1].endswith("steps/s  DROPPED 10,500 self-contact pairs"), lines[1])
-            self.assertTrue(lines[0].endswith("steps/s"), lines[0])
-
-    def test_a_damaged_checkpoint_ends_the_example_with_its_reason_and_leaves_both_files(self):
-        with tempfile.TemporaryDirectory() as folder:
-            self.assertEqual(self.run_example(folder, 4)[0], 0)
-            checkpoint, weights = Path(folder) / "c.npz", Path(folder) / "w.npz"
-            whole, kept = checkpoint.read_bytes(), weights.read_bytes()
-            for damage, content in damaged_archives(whole).items():
-                checkpoint.write_bytes(content)
-                refused = io.StringIO()
-                with self.subTest(damage=damage):
-                    with self.assertRaises(SystemExit) as ended, contextlib.redirect_stderr(refused):
-                        self.run_example(folder, 4)
-                    self.assertEqual(ended.exception.code, 2)
-                    self.assertRegex(refused.getvalue(), "error: Checkpoint .* is damaged: ")
-                    self.assertEqual(checkpoint.read_bytes(), content)
-                    self.assertEqual(weights.read_bytes(), kept)
-                    self.assertEqual(sorted(os.listdir(folder)), ["c.npz", "l.jsonl", "w.npz"])
-            # The checkpoint as it was written resumes the run, which is complete.
-            checkpoint.write_bytes(whole)
-            code, printed = self.run_example(folder, 4)
-            self.assertEqual(code, 0)
-            self.assertIn("at step 4", printed)
-
-    def test_the_network_of_a_run_has_the_named_size_and_a_size_that_cannot_be_trained_ends_the_example(self):
-        with tempfile.TemporaryDirectory() as folder:
-            code, _ = self.run_example(folder, 2, "--width", "16", "--depth", "2", "--seed", "3")
-            self.assertEqual(code, 0)
-            weights = load_weights(Path(folder) / "w.npz")
-            self.assertEqual(weights.declaration.stages, bundled(16, 2).stages)
-            # The checkpoint names the network once, by its declaration, and refuses a run of another size.
-            _, identity = read_checkpoint(Path(folder) / "c.npz")
-            self.assertEqual((identity["declaration"]["units"], identity["config"]["seed"]), (bundled(16, 2).units, 3))
-            self.assertFalse({"width", "depth"} & set(identity["config"]))
-            refused = io.StringIO()
-            with self.assertRaises(SystemExit), contextlib.redirect_stderr(refused):
-                self.run_example(folder, 2, "--width", "16", "--seed", "3")
-            self.assertRegex(refused.getvalue(), "error: Checkpoint .* was written for another network")
-        for size in (("--width", "0"), ("--depth", "0")):
-            refused = io.StringIO()
-            with tempfile.TemporaryDirectory() as folder, self.subTest(size=size):
-                with self.assertRaises(SystemExit), contextlib.redirect_stderr(refused):
-                    self.run_example(folder, 2, *size)
-                self.assertEqual(os.listdir(folder), [])
-                self.assertIn("width and depth must be positive integers", refused.getvalue())
-
-    def test_the_network_of_a_declaration_file_is_trained_and_a_resume_needs_the_same_network(self):
-        with tempfile.TemporaryDirectory() as folder:
-            code, _ = self.run_example(folder, 4, "--declaration", str(VARIANT_FILE))
-            self.assertEqual(code, 0)
-            weights = load_weights(Path(folder) / "w.npz")
-            self.assertEqual((weights.declaration.stages, weights.declaration.units), (VARIANT.stages, VARIANT.units))
-            self.assert_weights_of_checkpoint(folder, 4)
-            _, identity = read_checkpoint(Path(folder) / "c.npz")
-            self.assertEqual(identity["declaration"]["units"], VARIANT.units)
-            # The checkpoint resumes with the file and refuses the bundled network of a run without it.
-            code, printed = self.run_example(folder, 4, "--declaration", str(VARIANT_FILE))
-            self.assertEqual(code, 0)
-            self.assertIn("at step 4", printed)
-            refused = io.StringIO()
-            with self.assertRaises(SystemExit), contextlib.redirect_stderr(refused):
-                self.run_example(folder, 4)
-            self.assertRegex(refused.getvalue(), "error: Checkpoint .* was written for another network")
-        # A file names the whole network: a size of the bundled one beside it, or a file without one, ends the run.
-        with tempfile.TemporaryDirectory() as folder:
-            empty = Path(folder) / "empty.py"
-            empty.write_text("DECLARATION = None\n")
-            for arguments, message in (
-                (("--declaration", str(VARIANT_FILE), "--width", "64"), "--width and --depth size the bundled network"),
-                (("--declaration", str(VARIANT_FILE), "--depth", "1"), "--width and --depth size the bundled network"),
-                (("--declaration", str(empty)), "empty.py names no NetworkDeclaration DECLARATION"),
-            ):
-                refused = io.StringIO()
-                with self.subTest(arguments=arguments):
-                    with self.assertRaises(SystemExit), contextlib.redirect_stderr(refused):
-                        self.run_example(folder, 4, *arguments)
-                    self.assertEqual(os.listdir(folder), ["empty.py"])
-                    self.assertIn(message, refused.getvalue())
-
-    def test_weights_and_checkpoint_are_complete_before_either_replaces_its_earlier_file(self):
-        replace = os.replace
-        renames = []
-        with tempfile.TemporaryDirectory() as folder:
-
-            def replace_and_note(source, target):
-                # Renames elsewhere, such as those of a kernel cache, are not the run's.
-                if Path(target).parent == Path(folder):
-                    renames.append((Path(source).name, Path(target).name, set(os.listdir(folder))))
-                replace(source, target)
-
-            with mock.patch.object(os, "replace", replace_and_note):
-                code, _ = self.run_example(folder, 4)
-        self.assertEqual(code, 0)
-        # Each of the two checkpoints renames its checkpoint and then, with nothing between, its weights.
-        self.assertEqual([names[:2] for names in renames], [("c.npz.partial", "c.npz"), ("w.npz.partial", "w.npz")] * 2)
-        # Both partial files exist when the first of the two is put in place.
-        for _, _, present in renames[::2]:
-            self.assertLessEqual({"c.npz.partial", "w.npz.partial"}, present)
-
-    def test_an_interruption_between_the_two_renames_is_mended_when_the_run_resumes(self):
-        replace = os.replace
-        weights_renamed = []
-
-        def interrupted(source, target):
-            if Path(target).name == "w.npz":
-                weights_renamed.append(source)
-                if len(weights_renamed) == 2:
-                    raise KeyboardInterrupt
-            replace(source, target)
-
-        with tempfile.TemporaryDirectory() as folder:
-            with mock.patch.object(os, "replace", interrupted):
-                code, _ = self.run_example(folder, 4)
-            self.assertEqual(code, 130)
-            # The checkpoint of step 4 is in place; the weights are still those of step 2, the new ones partial.
-            self.assertEqual(sorted(os.listdir(folder)), ["c.npz", "l.jsonl", "w.npz", "w.npz.partial"])
-            self.assert_weights_of_checkpoint(folder, 4, same=False)
-            records = (Path(folder) / "l.jsonl").read_text()
-
-            code, printed = self.run_example(folder, 4)
-            self.assertEqual(code, 0)
-            self.assertIn("at step 4", printed)
-            self.assertEqual(sorted(os.listdir(folder)), ["c.npz", "l.jsonl", "w.npz"])
-            self.assert_weights_of_checkpoint(folder, 4)
-            # The schedule was complete: nothing was trained or logged.
-            self.assertEqual((Path(folder) / "l.jsonl").read_text(), records)
+        self.assertEqual(result.stdout.splitlines()[-2:], [sentence] * 2)
 
 
 if __name__ == "__main__":

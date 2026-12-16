@@ -407,13 +407,13 @@ class IncrementalPotential:
     model, R = N, and no index is kept. A tetrahedron with material on an inactive particle is refused.
 
     Call ``begin_step`` once per step, before ``gradient``, ``energy`` and ``finish_step``. These four methods only
-    launch kernels on buffers allocated here and may be recorded in a CUDA graph. The model holds a single world.
+    launch kernels on buffers allocated here. The model holds a single world.
 
     On a model with ``cut_volume_fractions``, as ``CutModel`` builds, two further methods serve an optimizer whose
     updates have one size for all nodes. ``soft_node_steps`` gives the nodes that a cut left with less than a tenth of
     their rest stiffness a Newton step of ``G`` in each node alone, and ``raise_volumes`` moves a proposal towards
-    ``det F >= 0.05`` in its cut fragments. Both only launch kernels on buffers allocated here, may be recorded in a
-    CUDA graph, repeat bit for bit, and launch nothing on a model without such nodes or fragments.
+    ``det F >= 0.05`` in its cut fragments. Both use preallocated buffers and skip models
+    without such nodes or fragments.
 
     Args:
         model: Model with tetrahedra from ``newton.ModelBuilder``, N particles.
@@ -624,9 +624,7 @@ class IncrementalPotential:
         The caller zeroes ``out``.
 
         The sum is formed in double precision from the stored single-precision positions, so differences between nearby
-        states are resolved. On a CUDA device its terms are added in the order the threads arrive, so repeated calls
-        agree to the rounding of that sum only, and not bit for bit as ``gradient`` does. A step that branches on a
-        comparison of energies is therefore not bitwise repeatable.
+        states are resolved.
         """
         inputs = [x, self._tet_indices, self._tet_poses, self._tet_constants_double]
         wp.launch(_elastic_energy, self._tet_indices.shape[0], inputs, [self._energy_partial], device=self.device)

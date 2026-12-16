@@ -31,12 +31,8 @@ A configuration ``<substeps>:<iterations>`` gives the substeps per frame and the
   iterations to solve the implicit Euler step, one row per substep count of the neural rows. Its error is the
   error of the scheme at that step size. A neural row with a smaller error than the solved step of its
   substep count is under-converged, not more accurate: its lag cancels part of the error of the scheme.
-- ``cg-shipped`` (``--shipped``) is the physics of the example soft_baymax_cg itself with its defaults. It is another
-  model of the same drop: its floor is the projected surface contact of the example, and it has a stretch
-  clamp and viscous material damping. Its distance to the reference is therefore not a solver error alone.
-
-One frame of each configuration is recorded in a CUDA graph and replayed. The table lists the distance to the
-reference and the wall time of the graph. The comparison is at equal accuracy: for every neural row of the
+The table lists the distance to the reference and the wall time of a live physics frame on the CPU.
+The comparison is at equal accuracy: for every neural row of the
 mode ``none`` and every tangent variant it lists the two cg rows whose mean errors bracket the neural one,
 the cg time interpolated between them and the ratio of that time to the neural time.
 
@@ -57,7 +53,6 @@ from pathlib import Path
 import newton
 import numpy as np
 import warp as wp
-from newton.viewer import ViewerNull
 
 from newton_solver_fem import (
     IncrementalPotential,
@@ -71,7 +66,6 @@ from newton_solver_fem import (
     load_asset,
     load_weights,
 )
-from newton_solver_fem.examples import example_soft_baymax_cg
 
 ASSETS = Path(__file__).resolve().parents[1] / "src/newton_solver_fem/examples/assets"
 
@@ -118,7 +112,7 @@ LEGEND = (
 )
 MODELS = (
     "The reference has no self-contact and passes through itself after the landing; the count of its check gives "
-    "how far. The neural rows guard and contact forbid that, so they are runs of another model, as cg-shipped is: "
+    "how far. The neural rows guard and contact forbid that, so they are runs of another model: "
     "their error is not a solver error alone and they are left out of the comparison. A row 'solved step' is the "
     "mode none with enough iterations to solve the implicit Euler step: its error is the error of the scheme at "
     "that substep count, and the comparison repeats it beside every neural row. A neural row below the "
@@ -126,12 +120,10 @@ MODELS = (
     "error of the scheme."
 )
 TIMING = (
-    "Time: wall time of wp.capture_launch of one frame of physics plus wp.synchronize_device, started after the "
-    "device has finished all earlier work of this process; mean and median over the frames. Before the timed run "
-    "every graph was replayed once and the start state restored, so no frame includes kernel compilation or "
-    "graph instantiation. Positions and residuals are read back between the timed parts. With --repeats a row "
-    "is run that many times, each with a new model, solver and graph, and the run with the smallest mean time "
-    "is the row."
+    "Time: synchronized wall time of one live physics frame; mean and median over the frames. Each solver runs "
+    "one warmup frame and restores the initial state before timing. Positions and residuals are read back between "
+    "the timed parts. With --repeats a row is run that many times, each with a new model and solver, and the "
+    "run with the smallest mean time is the row."
 )
 COMPARISON = (
     "Comparison at equal accuracy, for every finite neural row of the mode none and every tangent variant of cg: "
@@ -139,10 +131,6 @@ COMPARISON = (
     "between them at that error (linear in the logarithms of error and time) and its ratio to the neural time. "
     "Times are means over the frames: cg leaves its iterations early in free fall, so its median is not its "
     "cost. There is no ratio where the listed cg rows do not bracket the neural row."
-)
-SHIPPED_TIMING = (
-    "cg-shipped: the cutting example ran one frame before it recorded its graph, which compiled its kernels; "
-    "its graph is timed from its first replay."
 )
 
 
@@ -223,21 +211,25 @@ def build_model(scene: Scene, device) -> newton.Model:
     return model
 
 
-def replay_frames(
-    graph, device, frames: int, positions: wp.array, after_frame: Callable[[], None] | None = None
+def run_frames(
+    simulate: Callable[[], None],
+    device,
+    frames: int,
+    positions: wp.array,
+    after_frame: Callable[[], None] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Replay ``graph``, which advances ``positions`` by one frame, ``frames`` times.
+    """Run ``simulate``, which advances ``positions`` by one frame, ``frames`` times.
 
     Returns the positions [m] at the start and after every frame, shape (frames + 1, N, 3), float64, and the
-    wall time [ms] of every frame, shape (frames,): from the launch of the graph until the device has finished
-    it. The positions are read back, and ``after_frame`` is called, outside the timed part.
+    wall time [ms] of every frame, shape (frames,). Positions are read back and ``after_frame`` is called
+    outside the timed part.
     """
     trajectory = [positions.numpy().astype(np.float64)]
     times = []
     for _ in range(frames):
         wp.synchronize_device(device)
         start = time.perf_counter()
-        wp.capture_launch(graph)
+        simulate()
         wp.synchronize_device(device)
         times.append(1.0e3 * (time.perf_counter() - start))
         trajectory.append(positions.numpy().astype(np.float64))
@@ -281,12 +273,14 @@ def run_reference(scene: Scene, device, frames: int, substeps: int) -> np.ndarra
     at_rest = wp.zeros_like(q)
     gradient = wp.zeros_like(q)
     inputs = [gradient, model.particle_inv_mass, dt, -math.expm1(-MASS_DAMPING * dt)]
-    with wp.ScopedCapture(device=device) as capture:
+
+    def simulate():
         for _ in range(substeps):
             potential.begin_step(q, at_rest)
             potential.gradient(q, gradient)
             wp.launch(_symplectic_euler, model.particle_count, inputs, [q, qd], device=device)
-    return replay_frames(capture.graph, device, frames, q)[0]
+
+    return run_frames(simulate, device, frames, q)[0]
 
 
 def _vertex_distance(trajectory: np.ndarray, reference: np.ndarray) -> np.ndarray:
@@ -463,18 +457,14 @@ def run_cg(scene: Scene, device, frames: int, substeps: int, iterations: int, ta
             wp.copy(state_0.particle_q, state_1.particle_q)
             wp.copy(state_0.particle_qd, state_1.particle_qd)
 
-    # As the cutting example: the sparse structure is prepared and one frame run before the recording, which
-    # allocates the CG workspace outside the graph.
+    # Prepare sparse storage and allocate the CG workspace before timing.
     solver.refresh_tangent(state_0.particle_q, dt)
     simulate()
-    with wp.ScopedCapture(device=device) as capture:
-        simulate()
-    wp.capture_launch(capture.graph)
     # Back to the start: the state and the warm start of CG. Every frame rewrites the matrix and the floor rows.
     wp.copy(state_0.particle_q, model.particle_q)
     wp.copy(state_0.particle_qd, model.particle_qd)
     solver.velocity_increment.zero_()
-    return Run(*replay_frames(capture.graph, device, frames, state_0.particle_q))
+    return Run(*run_frames(simulate, device, frames, state_0.particle_q))
 
 
 def run_neural(
@@ -500,41 +490,22 @@ def run_neural(
         balance_momentum=True,
     )
     state = model.state()
-    with wp.ScopedCapture(device=device) as capture:
+
+    def simulate():
         for _ in range(substeps):
             solver.step(state, state, None, None, dt)
-    wp.capture_launch(capture.graph)
+
+    simulate()
     # Back to the start: the state, the history of the solver and its overflow counters.
     wp.copy(state.particle_q, model.particle_q)
     wp.copy(state.particle_qd, model.particle_qd)
     solver.reset(state)
     solver.contact_overflow()
     residuals = []
-    trajectory, times = replay_frames(
-        capture.graph, device, frames, state.particle_q, lambda: residuals.append(solver.residual())
+    trajectory, times = run_frames(
+        simulate, device, frames, state.particle_q, lambda: residuals.append(solver.residual())
     )
     return Run(trajectory, times, np.array(residuals), solver.contact_overflow() if mode == "contact" else None)
-
-
-def run_shipped(scene: Scene, device, frames: int) -> tuple[Run, int, int]:
-    """Run the physics of the example soft_baymax_cg itself: uncut, its defaults, self-collision off.
-
-    The example holds several copies of every node for later cuts; the first copies are the nodes of the scene.
-    Raises ``RuntimeError`` if the defaults of the example are no longer the drop of this benchmark.
-
-    Returns the run of those nodes and the substeps per frame and CG iterations per substep of the example.
-    """
-    options = example_soft_baymax_cg.Example.create_parser().parse_args([])
-    with wp.ScopedDevice(device):
-        example = example_soft_baymax_cg.Example(ViewerNull(), options)
-    positions = example.state_0.particle_q[: len(scene.positions)]
-    drop = (options.young_modulus, options.density, options.linear_damping, options.gravity, options.ground_stiffness)
-    if drop != (YOUNG_MODULUS, DENSITY, MASS_DAMPING, GRAVITY, FLOOR_STIFFNESS) or not np.array_equal(
-        positions.numpy(), scene.positions.astype(np.float32)
-    ):
-        raise RuntimeError("The defaults of the cutting example are not the drop of this benchmark.")
-    run = Run(*replay_frames(example.graph, device, frames, positions))
-    return run, options.substeps, options.solver_iterations
 
 
 def measure(
@@ -656,7 +627,7 @@ def compare(rows: list[dict]) -> list[dict]:
     means over the frames. No ratio is given when the neural row is less accurate than every cg row of the
     variant or more accurate than all of them.
 
-    The rows cg-shipped and the neural rows of the modes ``guard`` and ``contact`` are other models of the drop
+    The neural rows of the modes ``guard`` and ``contact`` are other models of the drop
     than the reference and take no part.
     """
     neural = [row for row in rows if row["solver"] == "neural" and row["compared"]]
@@ -792,16 +763,10 @@ def main(argv=None):
         help="Refresh of the elastic tangent of SolverFEM: every substep, or once per frame as the example does.",
     )
     parser.add_argument(
-        "--shipped",
-        action="store_true",
-        help="Add the row cg-shipped: the physics of the cutting example itself, another model of the same drop.",
-    )
-    parser.add_argument(
         "--repeats",
         type=int,
         default=1,
-        help="Runs of every row, each from a new model, solver and graph; the one with the smallest mean time "
-        "is the row.",
+        help="Runs of every row, each from a new model and solver; the one with the smallest mean time is the row.",
     )
     parser.add_argument(
         "--weights", type=Path, default=ASSETS / "neural_soft_optimizer.npz", help="Weights of the network."
@@ -810,7 +775,7 @@ def main(argv=None):
         "--reference-substeps", type=int, default=1600, help="Substeps per frame of the reference; even."
     )
     parser.add_argument("--output", type=Path, help="JSON file for the arguments, the checks and every row.")
-    parser.add_argument("--device", default="cuda:0", help="CUDA device.")
+    parser.add_argument("--device", choices=("cpu",), default="cpu", help="Warp device.")
     args = parser.parse_args(argv)
     # Everything that can stop the tool is checked here, before the reference runs.
     for name in ("cg", "neural", "modes", "tangent"):
@@ -823,11 +788,9 @@ def main(argv=None):
         parser.error("--repeats must be at least 1")
     if args.solved < 0:
         parser.error("--solved must be a number of iterations, or 0 for no solved-step rows")
-    if not (args.cg or args.neural or args.shipped):
+    if not (args.cg or args.neural):
         parser.error("nothing to run: --cg and --neural are both empty")
     device = wp.get_device(args.device)
-    if not device.is_cuda:
-        parser.error("--device must be a CUDA device: every frame is replayed from a CUDA graph")
     weights = weights_sha256 = None
     if args.neural:
         if not args.weights.is_file():
@@ -868,11 +831,6 @@ def main(argv=None):
         for tangent in args.tangent:
             runs = [run_cg(scene, device, args.frames, substeps, iterations, tangent) for _ in range(args.repeats)]
             rows.append(measure(scene, reference, ("cg", substeps, iterations, tangent), runs))
-    if args.shipped:
-        shipped = [run_shipped(scene, device, args.frames) for _ in range(args.repeats)]
-        _, substeps, iterations = shipped[0]
-        runs = [run for run, _, _ in shipped]
-        rows.append(measure(scene, reference, ("cg-shipped", substeps, iterations, "example"), runs))
     for (substeps, iterations, mode), solved_step in neural.items():
         runs = [
             run_neural(scene, device, args.frames, substeps, iterations, mode, weights) for _ in range(args.repeats)
@@ -880,7 +838,7 @@ def main(argv=None):
         rows.append(measure(scene, reference, ("neural", substeps, iterations, mode), runs, solved_step))
     rows.sort(key=lambda row: row["time_mean_ms"])
 
-    notes = [LEGEND, MODELS, TIMING] + ([SHIPPED_TIMING] if args.shipped else [])
+    notes = [LEGEND, MODELS, TIMING]
     print(f"\n{device.name}, {len(scene.positions)} vertices, {len(scene.tets)} tetrahedra, {args.frames} frames.")
     print("\n".join(textwrap.fill(note, width=120) for note in notes) + "\n")
     print_table(rows)

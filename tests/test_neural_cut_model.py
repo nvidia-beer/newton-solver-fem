@@ -6,12 +6,8 @@ fragment slots, ``LinearTetCut`` and ``CutModel``. The solver runs the example's
 iterations, without self-contact; its floor is ``EmbeddedPlaneContact`` on the embedded surface, a gradient term,
 and its momentum is balanced along the floor.
 
-The floor adds the pushes of its samples on a node as whole numbers and ``CutModel`` adds the node masses the same
-way, so no sum of a step follows the order of the CUDA threads. A recorded graph is compared with eager steps
-frame by frame, each from the state and the history of the eager solver, and ends at the same positions; two
-solvers of equal bodies and a surface listed in another order are compared bit for bit in
-``TestSumsOfManyThreads``. With sums of floats in thread order two runs of one eager solver differed by 4e-7 m
-after one frame and by 2 to 8 cm after 60.
+The floor pushes and node masses use integer sums to make them independent of fragment ordering.
+``TestSumsOfManyThreads`` compares equal bodies and reordered surfaces bit for bit.
 """
 
 import os
@@ -38,7 +34,6 @@ from newton_solver_fem import (
 )
 
 DEVICE = os.environ.get("NEWTON_TEST_DEVICE", "cpu")
-ON_CUDA = wp.get_device(DEVICE).is_cuda
 ASSETS = Path(newton_solver_fem.__file__).parent / "examples/assets"
 # The body and the frame of the cutting example.
 COPIES = 4
@@ -48,9 +43,7 @@ FLOOR_STIFFNESS = 2.0e7
 DAMPING = 5.0
 SUBSTEPS, ITERATIONS = 2, 5
 DT = 1.0 / 60.0 / SUBSTEPS
-# Frames stepped after a cut: one second on CUDA. The CPU evaluates the network of the 9,300 to 9,500 rows much
-# slower and takes the first tenth of a second.
-FRAMES = 60 if ON_CUDA else 6
+FRAMES = 6  # The first tenth of a second after a cut.
 ACTIVE = int(newton.ParticleFlags.ACTIVE)
 WEIGHTS = load_weights(ASSETS / "neural_soft_optimizer.npz")
 
@@ -218,23 +211,12 @@ def copy_of(model, state):
 
 
 def frames_after_a_cut(polygon):
-    """Cut Baymax where it rests on the floor and step ``FRAMES`` frames eagerly; on CUDA replay a graph beside.
-
-    Before every frame the recorded solver takes the state and the history of the eager one, so each replay
-    is compared with the eager frame from the same start. Returns the body, the eager solver, its state and a
-    floor like its own, the replayed state, what the idle rows held before the first frame, the physical
-    masses [kg] of the active particles, shape (R,), their positions [m] before and after, shape (R, 3), and
-    for every frame the mass-weighted root mean square of the distance between the replayed and the eager
-    positions, divided by that of the travel of the eager frame. On the CPU no graph can be recorded: the
-    replayed state is ``None`` and the list is empty. ``slivers`` holds the smallest and the largest ``det F``
-    after the eager frames of the fragments that keep less than a hundredth of the volume of their tetrahedron.
-    """
+    """Step a cut body on its floor, tracking active and idle particles and sliver volumes."""
     body = CutBody()
     body.cut(polygon)
     eager = body.solver()
     # Built as the solver built its own, while every row of the state still holds a position.
     floor = body.floor()
-    recorded = body.solver() if ON_CUDA else None
     state, active = body.state, body.active
     # Values that would show if a step read or wrote an idle row.
     for array, row in ((state.particle_q, (np.nan, -0.0, np.inf)), (state.particle_qd, (1.0e-42, -3.5, 7.0e37))):
@@ -243,46 +225,27 @@ def frames_after_a_cut(polygon):
         array.assign(values)
     idle = tuple(values[~active].tobytes() for values in host(state))
     mass = body.model.cut_physical_mass.numpy().astype(np.float64)[active]
-    weight = mass / mass.sum()
 
     def positions(of):
         return of.particle_q.numpy()[active].astype(np.float64)
 
     eager.reset(state)
-    twin = None
-    if ON_CUDA:
-        twin = body.model.state()
-        with wp.ScopedCapture(device=DEVICE) as capture:
-            frame(recorded, twin)
     start = positions(state)
-    distances = []
     slivers = body.model.cut_volume_fractions.numpy()[: int(body.model.cut_fragment_count)] < 0.01
     smallest, largest = np.inf, -np.inf
     for _ in range(FRAMES):
-        before = positions(state)
-        if ON_CUDA:
-            twin.assign(state)
-            recorded.reset(twin)
-            recorded.adopt_history(eager)
-            wp.capture_launch(capture.graph)
         frame(eager, state)
         determinants = body.deformation_gradients(state.particle_q.numpy())[slivers]
         smallest, largest = min(smallest, determinants.min()), max(largest, determinants.max())
-        if ON_CUDA:
-            after = positions(state)
-            distance = weight @ ((positions(twin) - after) ** 2).sum(axis=1)
-            distances.append(np.sqrt(distance / (weight @ ((after - before) ** 2).sum(axis=1))))
     return types.SimpleNamespace(
         body=body,
         solver=eager,
         state=state,
         floor=floor,
-        replayed=twin,
         idle=idle,
         mass=mass,
         start=start,
         end=positions(state),
-        distances=np.array(distances),
         slivers=(smallest, largest),
     )
 
@@ -325,7 +288,7 @@ class TestNeuralCutModel(unittest.TestCase):
                 largest = np.abs(force).max()
                 self.assertGreater(largest, 1.0)
                 self.assertEqual(np.abs(force[~body.active]).max(), 0.0)
-                # Measured: 1.6e-6 on CUDA and 1.9e-6 on the CPU.
+                # Measured: 1.9e-6 on the CPU.
                 self.assertLess(np.abs(gradient.numpy() + force[rows]).max(), 1.0e-5 * largest)
 
     def test_the_rows_of_the_potential_move_the_physical_mass(self):
@@ -369,12 +332,10 @@ class TestNeuralCutModel(unittest.TestCase):
         active = body.active
         self.assertGreater(np.count_nonzero(~active), 0)
         self.assertGreater(body.model.tet_count, int(body.model.cut_fragment_count))
-        for name, stepped in (("eager", state), ("replayed", run.replayed)):
-            if stepped is not None:
-                positions, velocities = host(stepped)
-                self.assertTrue(np.isfinite(positions[active]).all() and np.isfinite(velocities[active]).all(), name)
-                self.assertGreater(body.deformation_gradients(positions).min(), 0.0, name)
-                self.assertEqual((positions[~active].tobytes(), velocities[~active].tobytes()), run.idle, name)
+        positions, velocities = host(state)
+        self.assertTrue(np.isfinite(positions[active]).all() and np.isfinite(velocities[active]).all())
+        self.assertGreater(body.deformation_gradients(positions).min(), 0.0)
+        self.assertEqual((positions[~active].tobytes(), velocities[~active].tobytes()), run.idle)
         centre_before, centre_after = (run.mass @ positions / run.mass.sum() for positions in (run.start, run.end))
         self.assertLess(centre_after[2], centre_before[2])
         # The balance keeps the centre of mass of every piece over its place: the floor pushes along z alone.
@@ -389,23 +350,8 @@ class TestNeuralCutModel(unittest.TestCase):
             self.assertLess(np.abs(mass @ (run.end - run.start) / mass.sum())[:2].max(), 1.0e-5, piece)
             self.assertLess(np.abs(mass @ velocities / mass.sum())[:2].max(), 1.0e-4, piece)
         self.assertLess(np.abs(centre_after - centre_before)[:2].max(), 1.0e-5)
-        if ON_CUDA:
-            # The floor holds the body: it ends 0.13 to 0.19 m high, and the damped free fall of one second would
-            # take it 1.6 m down. The six frames on the CPU end while it still sinks: 3.6 cm of the 4.2 cm.
-            self.assertGreater(centre_after[2], 0.05)
-            # The node masses and the pushes of the floor are sums of whole numbers, so no sum of a step follows
-            # the order of the threads: the replayed frame ends at the positions of the eager one. Measured in 16
-            # runs of each cut: zero in every frame. With the sums of floats the median was 4e-5 to 9e-5 and the
-            # largest 8e-3 in twenty runs.
-            self.assertEqual(len(run.distances), FRAMES)
-            np.testing.assert_array_equal(run.distances, 0.0)
-            # The fragments that keep less than a hundredth of their tetrahedron, 299 after the incision and 358
-            # after the slice, over the 60 frames. Measured in 28 runs of each cut: det F stays in 0.05 to 1.27
-            # after the incision and in 0.73 to 1.28 after the slice. In 8 runs each without the Newton steps of
-            # the soft nodes the largest was 7.9 to 22, without the volume sweep the smallest after the incision
-            # 4e-4 to 2e-3, and without both the smallest 6e-5 to 2e-3 and the largest 7.9 to 53 (28 runs).
-            self.assertGreater(run.slivers[0], 0.02)
-            self.assertLess(run.slivers[1], 3.0)
+        self.assertGreater(run.slivers[0], 0.02)
+        self.assertLess(run.slivers[1], 3.0)
 
         # The gradient that the network descends holds the potential once and the floor once: its root mean
         # square is that of their sum, formed here from the two. Each part is rounded before the sum, so to rounding.
@@ -469,7 +415,7 @@ class TestNeuralCutModel(unittest.TestCase):
                     np.testing.assert_array_equal(getattr(solver, name).numpy(), theirs[taken], err_msg=name)
             solver.step(state, state, None, None, DT)
             residual[carried] = solver.residual()
-        # Measured: 0.45 on CUDA and 0.46 on the CPU.
+        # Measured: 0.46 on the CPU.
         self.assertLess(residual[True], 0.75 * residual[False])
 
     def test_self_contact_takes_the_uncut_pool_and_refuses_a_cut_body(self):

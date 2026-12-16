@@ -1,12 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Capturable material connectivity and deterministic parent-basis node copies."""
+"""Warp kernels for material connectivity and deterministic parent-basis node copies."""
 
 import numpy as np
 import warp as wp
 
 from .fragment_connectivity import FragmentConnectivity
+from .fragment_device import cpu_device
 
 
 @wp.func
@@ -226,8 +227,7 @@ class FragmentConnectivityGPU:
     """Resolve adjacency and allocate exact FN field copies entirely on device.
 
     The adjacency producer supplies compact positive-area fragment pairs and a
-    device count. ``launch`` has no readback or allocation and can be inserted
-    directly into the producer's CUDA capture. Outputs retain fixed addresses.
+    device count. ``launch`` reuses the same buffers and leaves the outputs at fixed addresses.
     Error codes reject the entire proposed edit: 1 invalid/reconnecting fields,
     2 exhausted node-copy capacity, 3 exceeded geometry/edge capacity.
     Material coordinates are copied later by the edit publisher from the compact
@@ -244,7 +244,7 @@ class FragmentConnectivityGPU:
             or np.any(topology >= node_count)
         ):
             raise ValueError("positive capacities and valid original node IDs are required")
-        self.device = wp.get_device(device)
+        self.device = cpu_device(device)
         self.node_count, self.max_copies = int(node_count), int(max_copies)
         self.fragment_capacity, self.edge_capacity = int(fragment_capacity), int(edge_capacity)
         pool_count = node_count * max_copies
@@ -352,7 +352,7 @@ class FragmentConnectivityGPU:
         run(_write_nodes, (self.fragment_capacity, 4), [count, self.basis, self.assigned, self.nodes, self.error])
 
     def result(self):
-        """Read an owned CPU reference result outside capture (diagnostics/tests)."""
+        """Read an owned CPU reference result for diagnostics and tests."""
         if self._inputs is None:
             raise RuntimeError("Launch connectivity before reading a result")
         error = int(self.error.numpy()[0])

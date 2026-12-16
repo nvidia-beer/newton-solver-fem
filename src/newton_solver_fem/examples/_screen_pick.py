@@ -102,8 +102,8 @@ class ScreenPickTool(ScreenTool):
     ``begin`` raycasts the current surface once, reserves a transient attachment,
     and returns its world position [m], or ``None`` on a miss. ``move`` updates its
     target [m]. ``finish`` makes it persistent; ``cancel`` removes only that
-    transient attachment. A backend can therefore keep captured array addresses
-    unchanged throughout a drag. Only the initial pick needs a small GPU readback.
+    transient attachment. A backend can therefore reuse the same arrays
+    throughout a drag. Only the initial pick needs a surface query.
 
     ``remove(index)`` releases a committed attachment on middle-click. It returns
     whether removal succeeded and compacts its storage by moving the last live
@@ -248,8 +248,7 @@ class ScreenPickTool(ScreenTool):
                 index, start, dragged = pending
                 if not dragged and np.linalg.norm(np.asarray((x, y)) - start) <= 6.0 and index < len(self.pins):
                     if self._remove(index):
-                        # Match the backend's compaction while keeping captured
-                        # array addresses and the remaining marker IDs stable.
+                        # Match the backend's compaction while keeping the remaining marker IDs stable.
                         self.pins[index] = self.pins[-1]
                         self.pins.pop()
             return None

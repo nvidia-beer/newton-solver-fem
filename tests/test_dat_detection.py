@@ -4,9 +4,7 @@
 
 import importlib.util
 import itertools
-import math
 import os
-import time
 import types
 import unittest
 from pathlib import Path
@@ -18,11 +16,8 @@ import warp as wp
 from newton_solver_fem._src.solvers.neural_soft_optimizer.contact import parallel
 from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.detection import (
     _BOX_BUFFER,
-    _PAIR_CAPACITY,
-    _PAIR_THREADS,
     SurfaceContactDetector,
     _morton_order,
-    pair_threads,
 )
 from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.surface import ContactSurface
 
@@ -113,18 +108,6 @@ def _listed(detector):
     return np.array(listed, dtype=np.int32).reshape(-1, 2)
 
 
-def _in_order(pairs):
-    """Return the pairs (n, 2) sorted by their first and then their second entry."""
-    return pairs[np.lexsort((pairs[:, 1], pairs[:, 0]))]
-
-
-def _other_device():
-    """Return a Warp device other than DEVICE, or None where Warp has only one."""
-    if wp.get_device(DEVICE).is_cuda:
-        return "cpu"
-    return "cuda:0" if wp.is_cuda_available() else None
-
-
 class TestSurfaceContactDetector(unittest.TestCase):
     def assert_pairs_match_reference(self, surface, x, radius, least_pairs, capacities=(128, 128)):
         """Check a detection at ``x`` against the float64 distances of all pairs; returns its detector."""
@@ -154,11 +137,7 @@ class TestSurfaceContactDetector(unittest.TestCase):
         self.assertEqual(int(detector.pair_count.numpy()[0]), len(reference))
         self.assertLessEqual(len(reference), detector.pair_capacity)
         listed = detector.pairs.numpy()[: len(reference)]
-        # Every pair once. The rows claim their part of the list in the order of the thread schedule.
-        np.testing.assert_array_equal(_in_order(listed), _in_order(reference))
-        if not wp.get_device(DEVICE).is_cuda:
-            # The threads of the CPU run one after the other, in the order of the rows.
-            np.testing.assert_array_equal(listed, reference)
+        np.testing.assert_array_equal(listed, reference)
         return len(reference)
 
     def assert_same_rows(self, first, second):
@@ -286,30 +265,6 @@ class TestSurfaceContactDetector(unittest.TestCase):
         # The list starts anew with every detection: it holds the pairs of the last one, once.
         self.assertGreater(self.assert_list_holds_the_rows(used), 800)
 
-    def test_a_recorded_detection_follows_the_positions_at_replay(self):
-        if not wp.get_device(DEVICE).is_cuda:
-            self.skipTest("CUDA graph capture requires a CUDA device.")
-        rest, folded, tetrahedra = _sheet()
-        surface = ContactSurface(tetrahedra, rest, filter_rings=2, device=DEVICE)
-        x = wp.array(rest.astype(np.float32), dtype=wp.vec3, device=DEVICE)
-        recorded = SurfaceContactDetector(surface, 0.008)
-        recorded.detect(x)
-        with wp.ScopedCapture(device=DEVICE) as capture:
-            recorded.detect(x)
-        self.assertEqual(int(recorded.vt_count.numpy().sum() + recorded.ee_count.numpy().sum()), 0)
-        # Replay after the sheet has folded: the boxes, both hierarchies and the rows must follow the new
-        # positions although nothing but the graph runs.
-        x.assign(folded.astype(np.float32))
-        wp.capture_launch(capture.graph)
-        eager = SurfaceContactDetector(surface, 0.008)
-        eager.detect(x)
-        self.assertGreater(int(eager.vt_count.numpy().sum()), 50)
-        self.assertGreater(int(eager.ee_count.numpy().sum()), 50)
-        np.testing.assert_array_equal(recorded.reference.numpy(), folded.astype(np.float32))
-        np.testing.assert_array_equal(recorded.overflow.numpy(), eager.overflow.numpy())
-        self.assert_same_rows(recorded, eager)
-        self.assertGreater(self.assert_list_holds_the_rows(recorded), 800)
-
     def test_invalid_input_is_rejected(self):
         rest, _folded_sheet, tetrahedra = _sheet()
         surface = ContactSurface(tetrahedra, rest, device=DEVICE)
@@ -339,9 +294,6 @@ class TestSurfaceContactDetector(unittest.TestCase):
             detector.detect(wp.zeros(len(rest), dtype=wp.vec3d, device=DEVICE))
 
     def test_positions_on_another_device_are_rejected(self):
-        other = _other_device()
-        if other is None:
-            self.skipTest("Warp has no second device on this machine.")
         rest, folded, tetrahedra = _sheet()
         surface = ContactSurface(tetrahedra, rest, filter_rings=2, device=DEVICE)
         detector = SurfaceContactDetector(surface, 0.008)
@@ -349,9 +301,9 @@ class TestSurfaceContactDetector(unittest.TestCase):
         reference = detector.reference.numpy()
         rows = _rows(detector.vt_pairs, detector.vt_count)
         self.assertGreater(sum(len(row) for row in rows), 50)
-        # Without the check a CPU detector reads the CUDA pointer as host memory and the process dies.
+        foreign = types.SimpleNamespace(dtype=wp.vec3, shape=(len(rest),), device=object())
         with self.assertRaises(ValueError):
-            detector.detect(wp.array(rest.astype(np.float32), dtype=wp.vec3, device=other))
+            detector.detect(foreign)
         # The refused call wrote nothing: the reference and the rows are those of the folded sheet.
         np.testing.assert_array_equal(detector.reference.numpy(), reference)
         for kept, row in zip(_rows(detector.vt_pairs, detector.vt_count), rows, strict=True):
@@ -454,36 +406,6 @@ class TestSurfaceContactDetector(unittest.TestCase):
         self.assert_same_rows(beyond, detector)
         self.assert_list_holds_the_rows(beyond)
 
-    def test_keeping_boxes_takes_less_time_than_testing_them_in_a_traversal(self):
-        # What the shape of the detection kernel is for: rows that keep the boxes of their traversal and test
-        # them afterwards stay in step within a warp, and rows that test inside a traversal do not. Compiled by
-        # Warp 1.20.0, the kernel that tested the boxes beyond its buffer inside the same traversal lost that
-        # for every row: the two detections below took the same time (0.93 to 1.00 of each other on three
-        # sheets, 0.61 to 0.79 with the kernel as it is). Minima of detections taken in turn.
-        if not wp.get_device(DEVICE).is_cuda:
-            self.skipTest("the threads of the CPU run one after the other")
-        flat, tetrahedra = _block((40, 24, 1))
-        noise = np.random.default_rng(7).uniform(-0.0008, 0.0008, flat.shape)
-        surface = ContactSurface(tetrahedra, flat, filter_rings=2, device=DEVICE)
-        folded = _folded(flat, fold_at=14 * SPACING) + noise
-        x = wp.array(folded.astype(np.float32), dtype=wp.vec3, device=DEVICE)
-        kept = SurfaceContactDetector(surface, 0.016, vt_capacity=128, ee_capacity=128)
-        tested = SurfaceContactDetector(surface, 0.016, vt_capacity=128, ee_capacity=128)
-        tested._box_limit = 0
-        least = [math.inf, math.inf]
-        for _ in range(5):
-            for which, detector in enumerate((kept, tested)):
-                for _ in range(20):
-                    wp.synchronize_device(DEVICE)
-                    start = time.perf_counter()
-                    detector.detect(x)
-                    wp.synchronize_device(DEVICE)
-                    least[which] = min(least[which], time.perf_counter() - start)
-        self.assert_same_rows(kept, tested)
-        np.testing.assert_array_equal(kept.overflow.numpy(), 0)
-        self.assertGreater(self.assert_list_holds_the_rows(kept), 10000)
-        self.assertLess(least[0], 0.8 * least[1])
-
     def test_rows_do_not_depend_on_the_constructor_of_the_hierarchies(self):
         rest, folded, tetrahedra = _sheet()
         surface = ContactSurface(tetrahedra, rest, filter_rings=2, device=DEVICE)
@@ -498,39 +420,12 @@ class TestSurfaceContactDetector(unittest.TestCase):
                 detector = SurfaceContactDetector(surface, 0.016, bvh_constructor=constructor)
                 self.assertEqual(detector.bvh_constructor, constructor)
                 # Both hierarchies are built as asked; on the CPU, where Warp has no "lbvh", with the heuristic.
-                built = constructor if wp.get_device(DEVICE).is_cuda or constructor != "lbvh" else "sah"
+                built = "sah" if constructor == "lbvh" else constructor
                 self.assertEqual([call.kwargs["constructor"] for call in build.call_args_list], [built, built])
                 detector.detect(x)
                 self.assert_same_rows(detector, default)
                 np.testing.assert_array_equal(detector.overflow.numpy(), default.overflow.numpy())
                 self.assert_list_holds_the_rows(detector)
-
-    def test_every_row_is_detected_by_exactly_one_thread(self):
-        rest, tetrahedra = _two_blocks()
-        surface = ContactSurface(tetrahedra, rest, filter_rings=2, device=DEVICE)
-        detector = SurfaceContactDetector(surface, 0.02)
-        vertex_rows, edge_rows = surface.vertices.shape[0], surface.edges.shape[0]
-        order = detector._row_order.numpy()
-        np.testing.assert_array_equal(np.sort(order), np.arange(vertex_rows + edge_rows))
-        # Vertex rows before edge rows.
-        self.assertLess(int(order[:vertex_rows].max()), vertex_rows)
-        if not wp.get_device(DEVICE).is_cuda:
-            np.testing.assert_array_equal(order, np.arange(vertex_rows + edge_rows))
-
-    def test_launches_over_the_pair_list_have_a_thread_per_entry_up_to_a_limit(self):
-        cuda, cpu = types.SimpleNamespace(is_cuda=True), types.SimpleNamespace(is_cuda=False)
-        # A longer list is still read whole: thread k takes the entries k, k + threads, ...
-        self.assertLess(_PAIR_THREADS, _PAIR_CAPACITY)
-        for entries, threads in (
-            (0, 1),
-            (1, 1),
-            (5, 5),
-            (_PAIR_THREADS, _PAIR_THREADS),
-            (_PAIR_CAPACITY, _PAIR_THREADS),
-        ):
-            self.assertEqual(pair_threads(entries, cuda), threads)
-            self.assertEqual(pair_threads(entries, cpu), 1)
-        self.assertIs(type(pair_threads(np.int64(5), cuda)), int)
 
     def test_morton_order_sorts_by_interleaved_cell_coordinates(self):
         rng = np.random.default_rng(13)

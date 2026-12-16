@@ -13,9 +13,8 @@ license-files = ["LICENSE", "THIRD_PARTY_NOTICES"]
 dependencies = ["newton==1.9.0", "warp-lang==1.20.1", "numpy>=2,<3"]
 
 [project.optional-dependencies]
-profiling = ["nvtx>=0.2.13,<0.3; sys_platform == 'linux'"]
 metal = ["mlx==0.32.5; sys_platform == 'darwin' and platform_machine == 'arm64'"]
-# Training the neural soft optimizer; running the examples needs no torch.
+# Training runs on the CPU; inference needs no torch.
 train = ["torch>=2.10,<3"]
 examples = [
     "usd-exchange>=3.0.1,<4; sys_platform == 'linux' and platform_machine == 'aarch64'",
@@ -36,6 +35,14 @@ environments = [
     "sys_platform == 'linux' and platform_machine == 'x86_64'",
     "sys_platform == 'darwin' and platform_machine == 'arm64'",
 ]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [tool.ruff]
 line-length = 120

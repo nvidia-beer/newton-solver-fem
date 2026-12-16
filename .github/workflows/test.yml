@@ -40,8 +40,8 @@ jobs:
         run: |
           uv run --locked --all-extras python -m unittest discover -s tests -v \
             -k test_assets -k test_differentiation -k test_cut_pipeline \
-            -k test_docker -k test_example_launcher -k test_neural_soft_metal -k TestTrainingExample
-          /bin/bash ./run.sh linear_fem --viewer null --num-frames 2 --test
+            -k test_example_launcher -k test_neural_soft_metal -k test_metal_ -k TestFurtherTraining
+          /bin/bash ./run.sh soft_baymax_neural --viewer null --num-frames 2 --test
       - run: uv run --locked python tests/diffsim_optimize.py --device cpu
       - run: uv run --locked python tests/fem_fixture.py --device cpu --viewer null --num-frames 120 --test
       - run: uv build

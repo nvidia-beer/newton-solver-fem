@@ -377,7 +377,7 @@ def drawn_weights(rng: np.random.Generator, declaration: NetworkDeclaration) -> 
 
 
 def drawn_declaration(rng: np.random.Generator) -> NetworkDeclaration:
-    """Draw a declaration within the limits of the float32 and of the tensor-core kernels.
+    """Draw a declaration supported by the float32 kernels.
 
     One to three stages of 32 or 64 columns, each with the layer ``"shared"``; a stage behind the first reads the
     neighbour mean of the rows that the stage before stored. Among the draws: every activation, behind a layer
@@ -410,7 +410,6 @@ def drawn_declaration(rng: np.random.Generator) -> NetworkDeclaration:
             steps += [("layer_norm",), activation()]
         last = index == count - 1
         if index == pooled:
-            # The tensor-core kernels pool a LayerNorm without a name, or one they fold into the layer behind.
             steps += [("layer_norm", "pooled") if last and rng.random() < 0.5 else ("layer_norm",), ("pool",)]
         steps += [("linear", "direction"), ("tanh",), ("output", 3)] if last else [("store", index)]
         stages.append(steps)

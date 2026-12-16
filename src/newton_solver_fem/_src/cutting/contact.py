@@ -290,10 +290,10 @@ def _scatter_contacts(
 
 
 class CutSurfaceContact:
-    """Persistent GPU buffers for area-weighted surface contact.
+    """Persistent buffers for area-weighted surface contact.
 
     Recreate this helper when surface or particle capacity changes. The surface
-    count and mappings can change in place between captured steps. ``evaluate``
+    count and mappings can change in place between steps. ``evaluate``
     returns forces; it does not modify positions or the integrator's state.
     ``reference_q`` supplies immutable material coordinates for all reserved
     basis nodes, including future copies, so cut-lip orientation survives cuts.
@@ -328,6 +328,8 @@ class CutSurfaceContact:
                 raise ValueError(f"{name} must be finite and nonnegative")
         if not math.isfinite(ground_height) or not math.isfinite(search_radius) or search_radius <= 0.0:
             raise ValueError("ground height must be finite and search radius finite and positive")
+        if not particle_q.device.is_cpu or particle_inv_mass.device != particle_q.device:
+            raise ValueError("CutSurfaceContact requires CPU positions and inverse masses")
         self.surface, self.device = surface, particle_q.device
         self.inverse_mass = particle_inv_mass
         self.ground_height, self.ground_stiffness = float(ground_height), float(ground_stiffness)
@@ -417,7 +419,7 @@ class CutSurfaceContact:
     def reserve_surface(source, triangle_count: int, capacity: int):
         """Copy validated surface triangles into persistent reserved storage.
 
-        This allocates once, before graph capture. Insufficient capacity raises
+        This allocates once. Insufficient capacity raises
         an error before changing any live topology. No device count is read.
         """
         if int(capacity) != capacity or capacity < triangle_count:
@@ -432,9 +434,9 @@ class CutSurfaceContact:
         return surface
 
     def update_topology(self, source, triangle_count: int, particle_q: wp.array):
-        """Publish validated triangle mappings without invalidating a graph.
+        """Publish validated triangle mappings into the reserved buffers.
 
-        Call between graph replays, after cloning particle coordinates. Capacity
+        Call between steps, after cloning particle coordinates. Capacity
         errors leave the current surface unchanged. Particle inverse masses
         must also be updated in their original buffer by the owning model.
         """
@@ -481,8 +483,7 @@ class CutSurfaceContact:
 
         Apply after every position correction, before committing the next state.
         Setting ``piece_stiffness=0`` or evaluating with ``piece_contact=False``
-        disables both surface response and this guard. Recapture CUDA graphs
-        after changing these host-side switches.
+        disables both surface response and this guard.
         """
         if self.piece_stiffness and self._piece_contact_enabled:
             self.collision_guard.truncate(previous_q, trial_q, trial_qd, dt)

@@ -15,8 +15,6 @@ increment ``2 tanh(z / 2) - 1`` of the logarithm of the step scale, over its thr
 scales with its mass, stiffness and time step; behind the two rules every episode of a batch weighs the same.
 """
 
-from contextlib import nullcontext
-
 import numpy as np
 import torch
 import warp as wp
@@ -168,8 +166,7 @@ class TorchNetwork(nn.Module):
 class PoolNetwork:
     """The network of a declaration on the pool of a :class:`Trainer`, with Muon and AdamW on its parameters.
 
-    The arrays of ``pool`` are read and written in place, as tensors on the memory of the Warp arrays. On CUDA
-    every method queues its work on Warp's stream of the device, in order with the kernels of the episodes.
+    Torch tensors share the CPU pool's Warp arrays and update them in place.
 
     Muon trains the hidden weight matrices and AdamW every other parameter, see ``TorchNetwork.adamw_names``, both
     as ``torch.optim`` defines them: Muon with the momentum 0.95, five steps of its Newton-Schulz iteration and a
@@ -190,38 +187,28 @@ class PoolNetwork:
 
     def __init__(self, declaration: NetworkDeclaration, pool, edges, *, weight_decay: float):
         self.declaration = declaration
-        device = pool.x.device
-        self._device = torch.device(wp.device_to_torch(device))
-        self._stream = None
-        if device.is_cuda:
-            self._stream = torch.cuda.ExternalStream(wp.get_stream(device).cuda_stream, device=self._device)
-        with self._stream_context():
-            self.network = TorchNetwork(declaration).to(self._device)
-            parameters = dict(self.network.named_parameters())
-            for parameter in parameters.values():
-                # A parameter that no step of the declaration leads from to the update keeps a zero gradient.
-                parameter.grad = torch.zeros_like(parameter)
-            adamw = [parameters.pop(name) for name in self.network.adamw_names]
-            # What is left are the hidden matrices.
-            muon = Muon(parameters.values(), weight_decay=weight_decay, adjust_lr_fn="match_rms_adamw")
-            self.optimizers = {"muon": muon, "adamw": AdamW(adamw, weight_decay=weight_decay)}
-            names = ("x", "trial", "gradient", "trial_gradient", "last_gradient", "last_update", "fixed", "log_scale")
-            self._pool = {name: wp.to_torch(getattr(pool, name)) for name in names}
-            # Per slot its rows of the pool and the neighbour lists of its mesh, counted from its first vertex.
-            sizes = np.diff(np.append(pool.first, pool.x.shape[0]))
-            lists = {}
-            self._slots = []
-            for first, size, slot_edges in zip(pool.first.tolist(), sizes.tolist(), edges, strict=True):
-                if id(slot_edges) not in lists:
-                    sources, offsets = mesh_neighbours(slot_edges, size)
-                    lists[id(slot_edges)] = (self._index(sources), self._index(offsets[:-1]))
-                self._slots.append((torch.arange(first, first + size, device=self._device), *lists[id(slot_edges)]))
+        self._device = torch.device("cpu")
+        self.network = TorchNetwork(declaration).to(self._device)
+        parameters = dict(self.network.named_parameters())
+        for parameter in parameters.values():
+            # A parameter that no step of the declaration leads from to the update keeps a zero gradient.
+            parameter.grad = torch.zeros_like(parameter)
+        adamw = [parameters.pop(name) for name in self.network.adamw_names]
+        # What is left are the hidden matrices.
+        muon = Muon(parameters.values(), weight_decay=weight_decay, adjust_lr_fn="match_rms_adamw")
+        self.optimizers = {"muon": muon, "adamw": AdamW(adamw, weight_decay=weight_decay)}
+        names = ("x", "trial", "gradient", "trial_gradient", "last_gradient", "last_update", "fixed", "log_scale")
+        self._pool = {name: wp.to_torch(getattr(pool, name)) for name in names}
+        # Per slot its rows of the pool and the neighbour lists of its mesh, counted from its first vertex.
+        sizes = np.diff(np.append(pool.first, pool.x.shape[0]))
+        lists = {}
+        self._slots = []
+        for first, size, slot_edges in zip(pool.first.tolist(), sizes.tolist(), edges, strict=True):
+            if id(slot_edges) not in lists:
+                sources, offsets = mesh_neighbours(slot_edges, size)
+                lists[id(slot_edges)] = (self._index(sources), self._index(offsets[:-1]))
+            self._slots.append((torch.arange(first, first + size, device=self._device), *lists[id(slot_edges)]))
         self._batch = None
-
-    def _stream_context(self):
-        # CPU work is synchronous. Even torch.cuda.stream(None) can probe a
-        # non-CUDA accelerator on hosts such as Apple Silicon.
-        return torch.cuda.stream(self._stream) if self._stream is not None else nullcontext()
 
     def _index(self, values) -> torch.Tensor:
         return torch.as_tensor(values, dtype=torch.long, device=self._device)
@@ -229,29 +216,28 @@ class PoolNetwork:
     def propose(self, selected: list[int]) -> None:
         """Run the network on the episodes ``selected`` and write their proposals ``trial = x + update``."""
         pool = self._pool
-        with self._stream_context():
-            sources, offsets, sizes = [], [], []
-            vertices = entries = 0
-            for slot in selected:
-                rows, slot_sources, slot_offsets = self._slots[slot]
-                sources.append(slot_sources + vertices)
-                offsets.append(slot_offsets + entries)
-                sizes.append(len(rows))
-                vertices += len(rows)
-                entries += len(slot_sources)
-            rows = torch.cat([self._slots[slot][0] for slot in selected])
-            lengths = self._index(sizes)
-            update, new_log_scale = self.network(
-                pool["gradient"][rows],
-                pool["last_gradient"][rows],
-                pool["last_update"][rows],
-                pool["log_scale"][selected],
-                pool["fixed"][rows] != 0,
-                torch.cat(sources),
-                torch.cat(offsets),
-                lengths,
-            )
-            pool["trial"][rows] = pool["x"][rows] + update.detach()
+        sources, offsets, sizes = [], [], []
+        vertices = entries = 0
+        for slot in selected:
+            rows, slot_sources, slot_offsets = self._slots[slot]
+            sources.append(slot_sources + vertices)
+            offsets.append(slot_offsets + entries)
+            sizes.append(len(rows))
+            vertices += len(rows)
+            entries += len(slot_sources)
+        rows = torch.cat([self._slots[slot][0] for slot in selected])
+        lengths = self._index(sizes)
+        update, new_log_scale = self.network(
+            pool["gradient"][rows],
+            pool["last_gradient"][rows],
+            pool["last_update"][rows],
+            pool["log_scale"][selected],
+            pool["fixed"][rows] != 0,
+            torch.cat(sources),
+            torch.cat(offsets),
+            lengths,
+        )
+        pool["trial"][rows] = pool["x"][rows] + update.detach()
         self._batch = (selected, rows, lengths, update, new_log_scale)
 
     def backward(self) -> tuple[list[bool], bool, bool]:
@@ -263,49 +249,45 @@ class PoolNetwork:
             whether all parameter gradients are finite, and whether all parameters are.
         """
         _, rows, lengths, update, new_log_scale = self._batch
-        with self._stream_context():
-            upstream = self._pool["trial_gradient"][rows]
-            self.network.zero_grad(set_to_none=False)
-            update.backward(upstream)
-            rows_finite = (torch.isfinite(update.detach()) & torch.isfinite(upstream)).all(dim=1)
-            sound = torch.segment_reduce(rows_finite.float(), "min", lengths=lengths, unsafe=True) > 0.0
-            sound &= torch.isfinite(new_log_scale.detach().exp()).all(dim=1)
-            parameters = list(self.network.parameters())
-            finite = [
-                torch.stack([torch.isfinite(value).all() for value in values]).all()
-                for values in ([parameter.grad for parameter in parameters], parameters)
-            ]
-            # One transfer for everything a step reads back before its time steps end.
-            *sound, gradients_finite, parameters_finite = torch.cat((sound, torch.stack(finite))).tolist()
+        upstream = self._pool["trial_gradient"][rows]
+        self.network.zero_grad(set_to_none=False)
+        update.backward(upstream)
+        rows_finite = (torch.isfinite(update.detach()) & torch.isfinite(upstream)).all(dim=1)
+        sound = torch.segment_reduce(rows_finite.float(), "min", lengths=lengths, unsafe=True) > 0.0
+        sound &= torch.isfinite(new_log_scale.detach().exp()).all(dim=1)
+        parameters = list(self.network.parameters())
+        finite = [
+            torch.stack([torch.isfinite(value).all() for value in values]).all()
+            for values in ([parameter.grad for parameter in parameters], parameters)
+        ]
+        # One transfer for everything a step reads back before its time steps end.
+        *sound, gradients_finite, parameters_finite = torch.cat((sound, torch.stack(finite))).tolist()
         return sound, gradients_finite, parameters_finite
 
     def step(self, rate: float, batch_size: int) -> None:
         """Take one step of both optimizers at the learning rate ``rate`` with the gradients over ``batch_size``."""
-        with self._stream_context():
-            for parameter in self.network.parameters():
-                parameter.grad /= batch_size
-            for optimizer in self.optimizers.values():
-                for group in optimizer.param_groups:
-                    group["lr"] = rate
-                optimizer.step()
+        for parameter in self.network.parameters():
+            parameter.grad /= batch_size
+        for optimizer in self.optimizers.values():
+            for group in optimizer.param_groups:
+                group["lr"] = rate
+            optimizer.step()
 
     def accept(self) -> None:
         """Make the proposals of the last :meth:`propose` the iterates of its episodes and the iterates before
         them the history: ``last_update``, ``x``, ``last_gradient``, ``gradient`` and ``log_scale`` of the pool."""
         pool = self._pool
         selected, rows, _, update, new_log_scale = self._batch
-        with self._stream_context():
-            pool["last_update"][rows] = update.detach()
-            pool["x"][rows] = pool["trial"][rows]
-            pool["last_gradient"][rows] = pool["gradient"][rows]
-            pool["gradient"][rows] = pool["trial_gradient"][rows]
-            # The logarithm of the step scale is kept as the network returned it, without a cap.
-            pool["log_scale"][selected] = new_log_scale.detach()
+        pool["last_update"][rows] = update.detach()
+        pool["x"][rows] = pool["trial"][rows]
+        pool["last_gradient"][rows] = pool["gradient"][rows]
+        pool["gradient"][rows] = pool["trial_gradient"][rows]
+        # The logarithm of the step scale is kept as the network returned it, without a cap.
+        pool["log_scale"][selected] = new_log_scale.detach()
 
     def weights(self) -> NetworkWeights:
         """Return a copy of the parameters as NumPy arrays."""
-        with self._stream_context():
-            arrays = {name: value.cpu().numpy() for name, value in self.network.state_dict().items()}
+        arrays = {name: value.cpu().numpy() for name, value in self.network.state_dict().items()}
         return NetworkWeights(self.declaration, arrays)
 
     def set_weights(self, weights: NetworkWeights) -> None:
@@ -313,8 +295,7 @@ class PoolNetwork:
         declared, given = self.declaration, weights.declaration
         if (declared.stages, declared.units) != (given.stages, given.units):
             raise ValueError("The weights given declare another network than the one that is trained.")
-        with self._stream_context():
-            self.network.load_state_dict({name: torch.from_numpy(array) for name, array in weights.arrays.items()})
+        self.network.load_state_dict({name: torch.from_numpy(array) for name, array in weights.arrays.items()})
 
     def _optimizer_names(self, optimizer) -> list[str]:
         """Names of the parameters of ``optimizer`` in the order in which its ``state_dict`` numbers them."""
@@ -328,12 +309,11 @@ class PoolNetwork:
         none before its first step.
         """
         state = {}
-        with self._stream_context():
-            for kind, optimizer in self.optimizers.items():
-                names = self._optimizer_names(optimizer)
-                for index, entries in optimizer.state_dict()["state"].items():
-                    for entry, value in entries.items():
-                        state[f"{kind}.{names[index]}.{entry}"] = value.cpu().numpy().copy()
+        for kind, optimizer in self.optimizers.items():
+            names = self._optimizer_names(optimizer)
+            for index, entries in optimizer.state_dict()["state"].items():
+                for entry, value in entries.items():
+                    state[f"{kind}.{names[index]}.{entry}"] = value.cpu().numpy().copy()
         return state
 
     def load_optimizer_state(self, state: dict[str, np.ndarray]) -> None:
@@ -367,7 +347,6 @@ class PoolNetwork:
             partial = [names[kind][index] for index, entries in held.items() if len(entries) < len(ENTRIES[kind])]
             if partial:
                 raise ValueError(f"The optimizer state holds some entries of {partial} for {kind!r} and not all.")
-        with self._stream_context():
-            for kind, optimizer in self.optimizers.items():
-                groups = optimizer.state_dict()["param_groups"]
-                optimizer.load_state_dict({"state": packed[kind], "param_groups": groups})
+        for kind, optimizer in self.optimizers.items():
+            groups = optimizer.state_dict()["param_groups"]
+            optimizer.load_state_dict({"state": packed[kind], "param_groups": groups})

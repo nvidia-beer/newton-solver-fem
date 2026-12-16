@@ -5,7 +5,7 @@
 
 import warp as wp
 
-from .fragment_device import FragmentArrays, _copy_fragment, _volume_device
+from .fragment_device import FragmentArrays, _copy_fragment, _volume_device, cpu_device
 
 _SCAN_GROUP = 256
 
@@ -403,7 +403,7 @@ class FragmentMerger:
     def __init__(self, parent_count, capacity, *, device):
         if parent_count < 1 or capacity < 1:
             raise ValueError("parent count and fragment capacity must be positive")
-        self.device = wp.get_device(device)
+        self.device = device = cpu_device(device)
         self.members = wp.empty(capacity, dtype=int, device=device)
         self.counts = wp.empty(parent_count, dtype=int, device=device)
         self.changed = wp.empty(parent_count, dtype=int, device=device)

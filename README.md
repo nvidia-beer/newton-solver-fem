@@ -5,21 +5,16 @@ Self-contained sparse Tet4/Hex8 FEM and interactive cutting for Newton.
 
 ## Examples
 
-One demonstration clip per example that opens a viewer. Click a preview to open its MP4. Videos show physical simulations rendered offline; playback rate is not a performance measurement.
+Click the preview to open the recorded simulation. The video was rendered offline; playback rate is not a performance measurement.
 
 See the [example guide](docs/usage.md) for controls, prerequisites and detailed setup.
 
-| Example | Example |
-| --- | --- |
-| **[diffsim_bear](src/newton_solver_fem/examples/diffsim/example_diffsim_bear.py)**<br>Optimize a full-resolution bear gait through sparse FEM, then simulate the learned controller.<br><a href="docs/media/diffsim_bear.mp4"><img src="docs/media/diffsim_bear.gif" width="420" alt="Optimize a full-resolution bear gait through sparse FEM, then simulate the learned controller."></a><br>Fresh live inference after one Adam update, using all 1,986 vertices, 5,354 tetrahedra and 80 substeps per frame.<br>`./docker/run.sh diffsim_bear` | **[linear_fem](src/newton_solver_fem/examples/example_linear_fem.py)**<br>Six deformable solids drop onto a floor: Tet4 box, sphere and Baymax; Hex8 cube, tire and pyramid.<br><a href="docs/media/linear_fem.mp4"><img src="docs/media/linear_fem.gif" width="420" alt="Six deformable solids drop onto a floor: Tet4 box, sphere and Baymax; Hex8 cube, tire and pyramid."></a><br>All six Tet4/Hex8 objects falling and deforming against the floor; default physics and resolution.<br>`./docker/run.sh linear_fem` |
-| **[soft_baymax_cg](src/newton_solver_fem/examples/example_soft_baymax_cg.py)**<br>A soft Baymax stepped by SolverFEM with conjugate gradients; cut it and lift it with the mouse.<br><a href="docs/media/soft_baymax_cg.mp4"><img src="docs/media/soft_baymax_cg.gif" width="420" alt="A soft Baymax stepped by SolverFEM with conjugate gradients; cut it and lift it with the mouse."></a><br>Six finite slices of the Baymax that SolverFEM steps with four substeps of up to 30 CG iterations per frame produce eleven disconnected material pieces; the clip then hides the skin and switches to an elevated, colored connectivity debug view.<br>`./docker/run.sh soft_baymax_cg` | **[soft_baymax_neural](src/newton_solver_fem/examples/example_soft_baymax_neural.py)**<br>A soft Baymax stepped by a learned optimizer that can be trained further first; cut it and lift it with the mouse.<br><a href="docs/media/soft_baymax_neural.mp4"><img src="docs/media/soft_baymax_neural.gif" width="420" alt="A soft Baymax stepped by a learned optimizer that can be trained further first; cut it and lift it with the mouse."></a><br>Six finite slices of the Baymax that the neural soft optimizer steps with the bundled weights, two substeps of five network iterations per frame and self-contact, leave eleven disconnected material pieces; the clip then hides the skin and switches to an elevated, colored connectivity debug view.<br>`./docker/run.sh soft_baymax_neural` |
-| **[tensor_core_mlp](src/newton_solver_fem/examples/example_tensor_core_mlp.py)**<br>A multi-layer perceptron (MLP) on tensor cores, inside the step, pulls 262,144 particles onto a spinning ring.<br><a href="docs/media/tensor_core_mlp.mp4"><img src="docs/media/tensor_core_mlp.gif" width="420" alt="A multi-layer perceptron (MLP) on tensor cores, inside the step, pulls 262,144 particles onto a spinning ring."></a><br>262,144 particles contract onto a ring and turn around its axis. Four times per frame a multi-layer perceptron 6-128-128-3 on tensor cores gives every particle its force from its position and velocity. The run ends with --test, which steps the same frames with the float32 kernels and accepts only forces of the two networks that agree within 32 float16 roundings.<br>`./docker/run.sh tensor_core_mlp` | **[train_neural_soft_optimizer](src/newton_solver_fem/examples/example_train_neural_soft_optimizer.py)**<br>Train the neural soft optimizer network from scratch in the terminal; needs PyTorch and about 1.5 hours on a GPU.<br>Runs in the terminal and has no clip.<br>`./docker/run.sh train_neural_soft_optimizer` |
+**[soft_baymax_neural](src/newton_solver_fem/examples/example_soft_baymax_neural.py)**<br>A soft Baymax stepped by a learned optimizer that can be trained further first; cut it and lift it with the mouse.<br><a href="docs/media/soft_baymax_neural.mp4"><img src="docs/media/soft_baymax_neural.gif" width="420" alt="A soft Baymax stepped by a learned optimizer that can be trained further first; cut it and lift it with the mouse."></a><br>Six finite slices of the Baymax that the neural soft optimizer steps with the bundled weights, two substeps of five network iterations per frame and self-contact, leave eleven disconnected material pieces; the clip then hides the skin and switches to an elevated, colored connectivity debug view.<br>`./run.sh soft_baymax_neural`
 
 ## How it works
 
-A soft body here is a mesh of tetrahedra. Two solvers move it, a cutter
-slices it while it moves, and both solvers keep working on the pieces. This
-page explains the ideas in the order in which a frame uses them.
+The neural renderer simulates a deformable body made of tetrahedra. A cut
+changes the mesh and the neural solver continues on the separated pieces.
 
 ## 1. A time step is a minimisation
 
@@ -65,11 +60,8 @@ iteration ago and the step it took last time. It mixes them with the mean
 over the vertex's mesh neighbours, and answers with a direction per vertex
 and one step length per axis for the whole body. Five such iterations make a
 substep, two substeps a frame. The inputs are divided by their own size, so
-the same weights serve a range of mass, stiffness and step size, and a mesh
-that a cut has just changed. The range has an end. Measured on this body: it
-lands at a tenth to ten times its density, at ten times its stiffness and at
-one to eight substeps a frame; at a tenth of its stiffness or a hundred times
-its density it is thrown into the air.
+the same weights can be used after a cut changes the mesh. This does not
+guarantee convergence on a new mesh or at a different time step.
 
 ## 3. Training without data
 
@@ -84,94 +76,67 @@ The gradient of $G$ is known in closed form, so no reference solver and no
 recorded motion is needed. Training throws random bodies about (falling,
 spinning, stretched, pulled by springs), lets the network step them, and
 rewards steps that lower $G$. The bundled weights were trained this way;
-`train_neural_soft_optimizer` trains a network from random weights in about
-1.5 hours on a GPU, and
-`soft_baymax_neural --train-steps N` continues that training on the Baymax
-before the window opens. PyTorch differentiates the network while it trains,
-as a module built from the same declaration that the solver runs; running
-the weights is Warp alone and needs no torch.
+`Trainer` can train a network from scratch, and
+`soft_baymax_neural --train-steps N` continues training on the Baymax
+before the window opens. PyTorch differentiates the network on the CPU.
+Inference does not require PyTorch.
 
 ## 4. Keeping the body out of itself
 
 A penalty alone lets fast surfaces tunnel through each other. Divide and
-Truncate adds a guarantee: for every pair of surface pieces that are close,
-a plane is placed in the gap between them, and each vertex's step is cut
-short so that it stays on its own side. Pairs that are tracked can then not
-cross, whatever the network proposed. `soft_baymax_neural` runs with it, and
-`--no-self-collision` switches it off. The same shortening keeps tetrahedra
-from turning inside out, with self-contact or without it.
+Truncate places a plane in the gap between each tracked pair of nearby
+surface pieces where it can certify a gap. It shortens the proposed steps
+to keep the vertices on their own side. This does not protect filtered or
+dropped pairs. `soft_baymax_neural` uses self-contact by default;
+`--no-self-collision` switches it off. The inversion guard still limits
+steps that would turn tetrahedra inside out.
 
 ## 5. Cutting
 
 A stroke of the line, cylinder or sphere tool clips the tetrahedra it passes
 through into fragments and gives the two sides their own vertices, so the
-material comes apart. Then each solver catches up with the new mesh:
-`SolverFEM` updates the changed entries of its matrix in place; the neural
-solver has no matrix and is simply built again for the new mesh, with the
-same weights.
+material comes apart. The renderer rebuilds the neural solver with the
+same weights and transfers its history to the new mesh.
 
-## 6. The network runs on tensor cores
+## 6. CPU and Metal execution
 
-Evaluating the network for every vertex in every iteration is the cost of
-the neural solver. Its layers run in half precision on the GPU's tensor
-cores, as Warp kernels without torch; an evaluation of the bundled network
-is five launches. `TensorCoreMLP` is the same building block for a plain
-multi-layer perceptron, one launch per evaluation; the `tensor_core_mlp`
-example shows it on its own.
+By default Warp runs the physics and the neural optimizer on the CPU.
+The network evaluates its layers in float32.
 
-The layers of the optimizer network are declared once, as a short list of
-steps. The Warp kernels in single precision and the tensor-core kernels both
-read that declaration, and a weights file carries it. A network of other
-layers is therefore a new declaration, with no kernel written for it, and
-`--weights` runs it.
+On Apple Silicon, `--network metal` runs the bundled network on the Apple
+GPU via MLX, leaving physics on the CPU. `--metal-physics` also moves the
+neural time step to Metal. Cutting and rebuilding the mesh stay on the CPU.
 
-## What it buys
-
-Measured on one NVIDIA GB10 on the Baymax (8,965 vertices, 38,730
-tetrahedra); the conditions and limits of each number are in the
-[validation results](docs/validation.md).
-
-| | Neural | `SolverFEM` with CG |
-| --- | ---: | ---: |
-| Uncut drop, time per frame at equal error (17.6 mm); neural without the inversion guard that the example keeps on | 0.95 ms | 4.05 ms |
-| Cut in three pieces, median frame, no self-contact | 2.57 ms | 5.63 ms |
-| Cut in three pieces, median frame, neural with self-contact | 4.35 ms | 5.63 ms (without) |
-| A frame with one of the three cuts of the cutting benchmark, no self-contact | 80 to 110 ms | 650 to 690 ms |
-| A frame with one of the three cuts of the cutting benchmark, neural with self-contact | 210 to 330 ms | 650 to 690 ms (without) |
-| Surface vertices deeper than 0.1 mm inside other material after the cuts | 5 with self-contact | 1,032 (without) |
+In one Apple M5 run of the six scripted cuts, live physics averaged
+20.30 ms per frame with experimental Metal physics and 74.48 ms with
+Metal inference and CPU physics. These times exclude cuts, rebuilds and
+rendering. The trajectories diverged, ending with 11 and 10 pieces
+respectively. See the [measurements and limits](docs/validation.md#experimental-metal-physics-2026-12-16).
 
 ## What does not work yet
 
 - Small pieces that a stroke cuts off do not fall as they should with the
-  neural solver: they hover or settle slowly. `soft_baymax_cg` lands them.
-  One test fails for that reason.
+  neural solver: they hover or settle slowly.
 - The bundled weights were trained on uncut bodies only.
 
-The full list is in
-[Open points of the Baymax examples](docs/validation.md#open-points-of-the-baymax-examples-2026-12-13).
-What is missing against the goal of the work, with the measured causes, is in
-[What is missing](docs/missing.md).
+See the [Baymax limitations](docs/validation.md#open-points-of-the-baymax-examples-2026-12-13)
+and the [solver limits](docs/method.md#limits).
 
 ## Try it
 
-The two Baymax examples are the same body and tools with the two solvers. The left
-button cuts, right-drag lifts, middle-click releases.
+Left-click to cut, right-drag to lift and middle-click to release a hold.
 
 ```bash
-./run.sh                                   # menu; asks about self-collision and cutting tools
-./run.sh soft_baymax_neural                # learned optimizer, bundled weights
-./run.sh soft_baymax_cg                    # SolverFEM with conjugate gradients
-./run.sh soft_baymax_neural --no-self-collision    # cut surfaces pass through each other
-./run.sh soft_baymax_neural --cutter_mode none        # no cutting tools
+./run.sh soft_baymax_neural --metal-physics
+./run.sh soft_baymax_neural --network metal
+./run.sh soft_baymax_neural --no-self-collision
+./run.sh soft_baymax_neural --cutter_mode none
 ./run.sh soft_baymax_neural --train-steps 2000 --save-weights trained.npz
-./run.sh soft_baymax_neural --weights trained.npz
-./run.sh train_neural_soft_optimizer       # train from scratch: PyTorch, about 1.5 hours
-./run.sh soft_baymax_neural --weights trained_weights.npz
 ```
 
 ## Read more
 
-- [Example guide](docs/usage.md): setup, controls and options of every example.
+- [Renderer guide](docs/usage.md): setup, controls and options.
 - [Method](docs/method.md): every equation, measurement and limit behind this page.
 - [Papers mapped to the code](docs/papers.md): Stable Neo-Hookean elasticity,
   the Neural Deformable Optimizer (NeDO), Divide and Truncate, streaming
@@ -184,46 +149,27 @@ Run natively on Apple Silicon macOS 14+ or on Linux x86-64/ARM64. The project us
 
 ```bash
 uv sync --locked --extra examples
-./run.sh --list
-./run.sh linear_fem --viewer null --num-frames 2 --test
-./run.sh linear_fem
+./run.sh soft_baymax_neural
 ```
 
-macOS runs physics and training on the CPU; CUDA graphs, native tensor cores and Nsight profiling are Linux/NVIDIA features. To run Baymax's network inference on the Apple GPU, use `./run.sh soft_baymax_neural --network metal`. See the [example guide](docs/usage.md#macos-apple-silicon) for options that are practical on a laptop.
-
-On Linux, Docker is also available:
+On Apple Silicon, run Baymax with Metal inference and experimental GPU physics:
 
 ```bash
-./docker/build.sh
-./docker/run.sh                 # Choose an automatically discovered example.
-./docker/run.sh --list          # List examples without Docker or GPU access.
-./docker/run.sh <example>       # Run one example.
+./run.sh soft_baymax_neural --metal-physics
 ```
 
-CUDA runs need an NVIDIA driver compatible with the locked CUDA 13 Warp wheel; Docker GPU runs also need NVIDIA Container Toolkit. Use `--cpu --headless` before the example name for supported CPU scenes. Visual Docker runs use the local X11 display and a readable `XAUTHORITY` file. Use `./docker/run.sh -- COMMAND ...` for an arbitrary container command. Source is mounted from this directory; rebuild after changing dependencies.
+For GPU inference with CPU physics use `./run.sh soft_baymax_neural --network metal`. Without either flag, Warp runs on the CPU. See the [Mac guide](docs/usage.md#macos-apple-silicon).
 
 ## Dependencies
 
-Installed runtime packages: `newton==1.9.0`, `warp-lang==1.20.1`, `numpy>=2,<3`. No sibling solver package or external source checkout is required. The `examples` extra supplies the viewer and USD dependencies; `uv.lock` fixes their versions.
-
-## Profiling
-
-```bash
-./docker/run.sh --nsys --list
-./docker/run.sh --nsys <example>
-./docker/run.sh --nsys --all
-```
-
-The Docker image includes pinned NVIDIA Nsight Systems CLI 2026.5.1; rebuild older images with `./docker/build.sh`. The profiler runs only examples with README videos, using their recorded settings and scripted interactions. It captures fresh initialization/training and live simulation after independent warmup, with solver/linear-solve/gradient phase markers. The default null viewer retains visualization preparation; add `--viewer gl` to include drawing.
-
-Reports, completion metadata and local history are saved under `nsys/results/` and ignored by Git. See [profiling instructions](nsys/README.md) for local setup, comparisons and reading bottlenecks. Ordinary runs have no profiling instrumentation; captured timings include profiler overhead.
+Installed runtime packages: `newton==1.9.0`, `warp-lang==1.20.1`, `numpy>=2,<3`. No sibling solver package or external source checkout is required. The `examples` extra supplies the viewer and USD dependencies, `metal` adds MLX on Apple Silicon, and `train` adds PyTorch for CPU training. The launcher chooses the extras automatically. `uv.lock` fixes their versions.
 
 ## Regenerate documentation
 
 ```bash
 python3 tools/build_readme.py
 python3 tools/build_readme.py --check
-uv run --locked python tools/record_examples.py --all
+uv run --locked --extra examples python tools/record_examples.py --all
 python3 tools/build_readme.py --require-videos
 ```
 
@@ -234,8 +180,7 @@ README generation uses only Python's standard library and discovers examples fro
 ```bash
 uv run --locked ruff check .
 uv run --locked ruff format --check .
-uv run --locked python -m unittest discover -s tests -v
-NEWTON_TEST_DEVICE=cuda:0 uv run --locked python -m unittest discover -s tests -v
+uv run --locked --all-extras python -m unittest discover -s tests -v
 uv build
 ```
 

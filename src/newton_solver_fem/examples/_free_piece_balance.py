@@ -134,8 +134,7 @@ class FreePieceBalance:
 
     Nothing is translated in a step in which ``gate`` is nonzero, when the solver balances every piece itself;
     the kernels then read the gate and write nothing. ``begin_step`` and ``finish_step`` only launch kernels on
-    arrays allocated here and on the states, and may be recorded in a CUDA graph. The sums are float64 and
-    added atomically, so on CUDA a translation repeats to float64 rounding, not bit for bit.
+    arrays allocated here and on the states. The sums use float64 arithmetic.
 
     The pieces are found on the host, at the first :meth:`mark_held`: a cut after which no hold exists does not
     pay for them. Until then no particle has a piece and nothing is translated, so ``mark_held`` has to be
@@ -192,8 +191,7 @@ class FreePieceBalance:
         """Record the pieces that carry an enabled anchor of ``holds``, a ``MaterialHolds``.
 
         The anchors are read on the device. Call it between frames, after the holds changed and before the next
-        step in which ``gate`` is 0; a recorded frame reads ``held`` at every replay. The first call downloads
-        the model and finds the pieces.
+        step in which ``gate`` is 0. The first call reads the model and finds the pieces.
         """
         if not self._labelled:
             self._label_pieces()

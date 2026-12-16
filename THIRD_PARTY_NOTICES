@@ -6,7 +6,6 @@ Apache License 2.0. Original copyright/SPDX headers are retained; see LICENSE.
 
 Modifications include package-local APIs, explicit Hex8 data, geometry-only USD
 metadata, sparse topology updates, and differentiable sparse time stepping.
-The bear controller uses sparse FEM integration and checkpointed adjoints.
 
 The neural soft optimizer in
 src/newton_solver_fem/_src/solvers/neural_soft_optimizer/ is adapted and
@@ -18,21 +17,16 @@ repository has no NOTICE file. contact/truncation.py and contact/separators.py
 derive from its Divide and Truncate modules, which are copyright (c) 2025-2026
 The Newton Developers and were adapted from Newton
 (https://github.com/newton-physics/newton), Apache License 2.0;
-contact/detection.py is adapted from Newton as well. Its tensor-core kernels
-are written by
-src/newton_solver_fem/_src/tensor_cores/ from the steps that
-declaration.py declares, and these parts of that package are adapted
-from NeDO too: in tensor_cores.cuh the LayerNorm, the stored float16 rows, the
-neighbour mean and the sum over all rows; in stage.py the wide layer computed
-in chunks; in native.py the float16 padding and rounding of weights. Every
-derived file states its origin in its header; see LICENSE.
+contact/detection.py is adapted from Newton as well. The network declaration
+and its shared stage format are also derived from NeDO. See the original
+attributions in the source headers and LICENSE.
 
 Modifications of the NeDO code: Tet4 solids instead of cloth, the incremental
 potential and penalty floor of this package, bounding-volume detection with
 fixed rows, a common translation frame and an inversion guard in the
-truncation, inference recorded with the physics in one CUDA graph, and
+truncation, CPU and Metal inference, and
 procedural training scenes. No NeDO checkpoint is bundled or used: the bundled
-network weights were trained with the example train_neural_soft_optimizer.
+network weights were trained from scratch for the Baymax scene.
 
 The optional GPU physics under neural_soft_optimizer/metal/ translates the
 above solver and contact equations to Metal. The segment closest-point

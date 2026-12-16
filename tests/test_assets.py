@@ -4,7 +4,7 @@ import importlib.util
 import unittest
 
 import numpy as np
-from fem_fixture import ASSETS
+from fem_fixture import ASSETS, BAYMAX
 
 from newton_solver_fem import load_mesh
 
@@ -25,7 +25,7 @@ class AssetTests(unittest.TestCase):
         }
         for name, counts in expected.items():
             with self.subTest(asset=name):
-                objects = load_mesh(ASSETS / f"{name}.usda")
+                objects = load_mesh(BAYMAX if name == "tet_baymax" else ASSETS / f"{name}.usda")
                 self.assertEqual(len(objects), 1)
                 mesh = objects[0]
                 self.assertEqual(

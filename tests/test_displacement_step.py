@@ -97,11 +97,11 @@ class TestDisplacementStep(unittest.TestCase):
         reduced = matrix[6:, 6:]
         warm = np.linspace(-0.011, 0.019, 24, dtype=np.float32).reshape(8, 3)
         # Even caller-provided guesses must obey stationary supports after
-        # projection, including the compact CUDA gather/scatter path.
+        # projection.
         warm[:2] = 0.7
         solver.velocity_increment.assign(warm)
         # Deliberately stale displacement telemetry must not replace the public
-        # velocity warm start used by example capture and snapshot helpers.
+        # velocity warm start used by example snapshot helpers.
         solver.displacement_increment.fill_(wp.vec3(5.0))
         residual = rhs[6:] - reduced @ warm.ravel()[6:]
         direction = np.concatenate(
@@ -155,27 +155,6 @@ class TestDisplacementStep(unittest.TestCase):
             np.testing.assert_array_equal(solver.velocity_increment.numpy(), np.zeros((model.particle_count, 3)))
             np.testing.assert_array_equal(solver.displacement_increment.numpy(), np.zeros((model.particle_count, 3)))
             np.testing.assert_array_equal(current.particle_q.numpy(), before)
-
-    def test_capture_replays_live_displacement_and_velocity_increments(self):
-        if not wp.get_device(self.device).is_cuda:
-            self.skipTest("Requires CUDA graph capture")
-        model, solver, dt, mass = self.particle_fixture()
-        current, following = model.state(), model.state()
-        external = wp.zeros(1, dtype=wp.vec3, device=self.device)
-        solver.step(current, following, None, None, dt, external_forces=external)
-        pointers = solver.velocity_increment.ptr, solver.displacement_increment.ptr
-        with wp.ScopedCapture(device=self.device) as capture:
-            solver.step(current, following, None, None, dt, external_forces=external)
-        for scale in (1.0, -2.0, 0.0):
-            acceleration = scale * np.array(((0.3, -0.7, -9.81),), dtype=np.float32)
-            external.assign(mass * acceleration)
-            solver.velocity_increment.fill_(wp.vec3(0.5))
-            wp.capture_launch(capture.graph)
-            np.testing.assert_allclose(solver.velocity_increment.numpy(), dt * acceleration, rtol=2e-5, atol=1e-7)
-            np.testing.assert_allclose(
-                solver.displacement_increment.numpy(), dt**2 * acceleration, rtol=2e-5, atol=dt * 1e-7
-            )
-            self.assertEqual(pointers, (solver.velocity_increment.ptr, solver.displacement_increment.ptr))
 
 
 if __name__ == "__main__":

@@ -1566,10 +1566,7 @@ class EmbeddedContactSurface:
         return result
 
     def embed(self, q: wp.array[wp.vec3], x: wp.array[wp.vec3]) -> None:
-        """Write the proxy positions ``x`` [m], shape (S,), for the node positions ``q`` [m], shape (P,).
-
-        One launch that allocates nothing, so it may be recorded in a CUDA graph.
-        """
+        """Write the proxy positions ``x`` [m], shape (S,), for the node positions ``q`` [m], shape (P,)."""
         if x.shape != (self.vertex_count,) or q.shape != (len(self._rest),):
             raise ValueError("Embedding needs one position per pool row and writes one per surface vertex.")
         wp.launch(_embed, self.vertex_count, [q, self.proxy_nodes, self.proxy_weights], [x], device=self.device)

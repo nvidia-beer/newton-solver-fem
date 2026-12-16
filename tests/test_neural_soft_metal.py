@@ -164,6 +164,36 @@ class TestMetalNetwork(unittest.TestCase):
             np.testing.assert_array_equal(out.particle_qd.numpy()[inactive], v[inactive])
             self.assertLess(out.particle_qd.numpy()[~inactive, 2].mean(), 0.0)
 
+    def test_metal_in_place_and_separate_steps_preserve_the_same_history(self):
+        with _cube_example("--device", "cpu", "--metal-physics") as example:
+            solver = example.solver
+
+            def advance(in_place):
+                current = example.model.state()
+                current.assign(example.state_0)
+                following = current if in_place else example.model.state()
+                solver.reset(current)
+                # Exercise a single corrected iteration, then reuse its history at the normal budget.
+                for iterations in (1, 5):
+                    solver.iterations = iterations
+                    solver.step(current, following, None, None, example.sim_dt)
+                    current, following = following, current
+                return [
+                    array.numpy().copy()
+                    for array in (
+                        current.particle_q,
+                        current.particle_qd,
+                        solver._previous_qd,
+                        solver._last_gradient,
+                        solver._last_update,
+                        solver._log_scale,
+                        solver.truncation._travel,
+                    )
+                ]
+
+            for in_place, separate in zip(advance(True), advance(False), strict=True):
+                np.testing.assert_array_equal(in_place, separate)
+
     def test_metal_floor_and_grip_force_follow_the_warp_step(self):
         results = []
         for args in (("--network", "metal"), ("--metal-physics",)):

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 # Adapted and modified from NeDO (https://github.com/zhojyu/nedo), Apache-2.0.
-"""Optimizer network as Warp kernels in single precision: any declaration, on the CPU and on CUDA.
+"""Optimizer network as single-precision Warp kernels on the CPU.
 
 The function is the one of ``declaration.py``: the frame written there around the stages of the declaration. One
 launch per step computes the stages; a ``"linear"`` takes the activation or the ``"add"`` behind it into its
@@ -411,14 +411,10 @@ def _tiled(weight: np.ndarray) -> np.ndarray:
 
 
 class ReferenceNetwork:
-    """Evaluates the optimizer network on Warp buffers of one mesh in single precision; any declaration, CPU or CUDA.
+    """Evaluate the optimizer network on one mesh in single precision.
 
-    This is the reference that the tensor-core kernels are tested against and the inference where they do not
-    apply. Every linear layer but the last, the direction, needs a multiple of four units, see the module
-    docstring. ``evaluate`` only launches kernels on arrays made at construction: it allocates nothing and reads
-    nothing back, so on CUDA it can be recorded in a ``wp.ScopedCapture`` graph and replayed, and repeated
-    evaluations of the same inputs give the same bits. A recorded graph refers to the buffers of this object,
-    which therefore has to live as long as the graph is replayed. The fixed mask is copied at construction;
+    Every linear layer except the direction head needs a multiple of four units. ``evaluate`` reuses
+    buffers allocated at construction. The fixed mask is copied at construction;
     another set of held vertices needs a new object.
     """
 

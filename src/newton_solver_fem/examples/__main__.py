@@ -124,7 +124,7 @@ def main(argv=None):
     _, headless, module = examples[name]
     asked = menu_arguments(module) if chosen_in_menu else []
     if args.select:
-        # The shell launchers use this before installing anything, opening a container or requiring a display:
+        # The shell launcher uses this before installing anything or requiring a display:
         # one line each for the name, the mode, the extras of pyproject.toml that the example names in ``EXTRAS``
         # beyond "examples" (separated by blanks) and every argument of the answers.
         print(name, "headless" if headless else "viewer", " ".join(literal(module, "EXTRAS")), *asked, sep="\n")

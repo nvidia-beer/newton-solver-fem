@@ -47,7 +47,7 @@ def project_supports(
 
 def make_beam(device="cpu"):
     builder = FEMBuilder(gravity=(0.0, 0.0, 0.0))
-    mesh = load_mesh(Path(__file__).parents[1] / "src/newton_solver_fem/examples/assets/tet_cantilever.usda")[0]
+    mesh = load_mesh(Path(__file__).parent / "assets/tet_cantilever.usda")[0]
     builder.add_soft_mesh(
         pos=wp.vec3(0.0),
         rot=wp.quat_identity(),

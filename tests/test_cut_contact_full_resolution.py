@@ -7,18 +7,17 @@ import unittest
 
 import numpy as np
 import warp as wp
+from fem_cut_fixture import FEMCutFixture
 from newton.viewer import ViewerNull
-
-from newton_solver_fem.examples.example_soft_baymax_cg import Example
 
 
 @unittest.skipUnless(os.environ.get("NEWTON_TEST_FULL_RESOLUTION") == "1", "opt-in full-resolution contact test")
 class TestFullResolutionCutContact(unittest.TestCase):
-    def test_slice_graph_replay_and_tangential_motion(self):
+    def test_slice_and_tangential_motion(self):
         with wp.ScopedDevice(os.environ.get("NEWTON_TEST_DEVICE", "cpu")):
             viewer = ViewerNull()
             try:
-                example = Example(viewer, Example.create_parser().parse_args(["--self-collision"]))
+                example = FEMCutFixture(viewer, full_resolution=True)
                 for _ in range(10):
                     example.step()
                 example.test_final()

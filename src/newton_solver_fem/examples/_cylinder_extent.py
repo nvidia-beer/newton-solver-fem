@@ -51,7 +51,7 @@ def _extent(
 
 
 class CylinderExtent:
-    """Find safe flat-cap positions using four scalar GPU reductions.
+    """Find safe flat-cap positions using four scalar reductions.
 
     The center ray must hit a current surface triangle. Endpoints bound the
     projection of every active boundary vertex, including detached pieces.
@@ -62,7 +62,7 @@ class CylinderExtent:
 
     def __init__(self, device):
         self.device = wp.get_device(device)
-        self.block_dim = 256 if self.device.is_cuda else 1
+        self.block_dim = 1
         self._result = wp.empty(4, dtype=wp.float64, device=self.device)
         wp.load_module(module=__name__, device=self.device, block_dim=self.block_dim)
 

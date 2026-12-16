@@ -275,7 +275,7 @@ def main():
     parser.add_argument("--all", action="store_true", help="Capture every automatically discovered example.")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--skip-existing", action="store_true")
-    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--device", choices=("cpu",), default="cpu")
     parser.add_argument("--frames", type=int)
     parser.add_argument("--fps", type=int)
     parser.add_argument("--width", type=int, default=960)

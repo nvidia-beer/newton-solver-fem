@@ -12,11 +12,11 @@ from unittest.mock import patch
 import newton.examples
 import numpy as np
 import warp as wp
+from fem_cut_fixture import FEMCutFixture
 from newton.viewer import ViewerNull
 
-from newton_solver_fem import SolverLinearFEM
+from newton_solver_fem import CutConnectivityDebug, LinearTetCut, MaterialHolds, SolverLinearFEM, TetrahedralTunnelGuide
 from newton_solver_fem.examples import _soft_baymax
-from newton_solver_fem.examples import example_soft_baymax_cg as cutting
 
 
 def _cube():
@@ -33,27 +33,11 @@ def _cube():
 
 @contextmanager
 def _example(device=None):
-    args = cutting.Example.create_parser().parse_args(
-        [
-            "--drop_height",
-            "1",
-            "--linear_damping",
-            "0",
-            "--material_damping",
-            "0",
-            "--ground_stiffness",
-            "0",
-            "--piece_contact_stiffness",
-            "0",
-            "--fragment_capacity",
-            "64",
-        ]
-    )
     device = os.environ.get("NEWTON_TEST_DEVICE", "cpu") if device is None else device
     with wp.ScopedDevice(device), patch.object(_soft_baymax, "load_baymax", side_effect=_cube):
         viewer = ViewerNull()
         try:
-            yield cutting.Example(viewer, args)
+            yield FEMCutFixture(viewer)
         finally:
             viewer.close()
 
@@ -112,6 +96,16 @@ def _surface_faces(example):
 
 
 class TestCutPipeline(unittest.TestCase):
+    def test_unsupported_device_is_rejected_before_allocation(self):
+        for factory, args in (
+            (LinearTetCut, _cube()),
+            (MaterialHolds, ()),
+            (TetrahedralTunnelGuide, ()),
+            (CutConnectivityDebug, ()),
+        ):
+            with self.subTest(factory=factory), self.assertRaisesRegex(ValueError, "CPU"):
+                factory(*args, device="unsupported")
+
     def test_newton_runs_the_example_whose_viewer_shows_another_model_than_its_solver_steps(self):
         # newton.examples.run gives the viewer what the example names control and solver; the viewer refuses a
         # Control of another model than the one it shows. Headless, it raises what a step or a render raises.
@@ -137,13 +131,11 @@ class TestCutPipeline(unittest.TestCase):
             self.assertIs(value, objects[name], name)
         self.assertEqual(_persistent_pointers(example), pointers)
 
-    def test_accepted_cuts_reuse_physics_graph_and_buffers(self):
+    def test_accepted_cuts_reuse_physics_buffers(self):
         with _example() as example:
             # CPU construction does not warm the iterative solver until step.
             example.step()
             objects, pointers = _persistent_objects(example), _persistent_pointers(example)
-            if example.device.is_cuda:
-                self.assertIsNotNone(example.graph)
             self.assertTrue(example.cut(_blade(ymax=0.013)), example.cut_error)
             self.assert_persistent(example, objects, pointers)
             self.assertEqual(example.model.cut_fragment_count, example.fragment_count)

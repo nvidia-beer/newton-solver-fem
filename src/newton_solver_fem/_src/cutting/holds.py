@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import warp as wp
 
-from .fragment_device import FragmentArrays
+from .fragment_device import FragmentArrays, cpu_device
 
 _GRID = 8
 _SAMPLES = _GRID * _GRID
@@ -512,7 +512,7 @@ class MaterialHolds:
             raise ValueError("Hold force limit must be positive")
         if math.isfinite(maximum_force) and not stiffness > 0.0:
             raise ValueError("A hold force limit requires a positive stiffness")
-        self.device = wp.get_device(device)
+        self.device = device = cpu_device(device)
         self.capacity = int(capacity)
         self.samples_per_grip = _SAMPLES
         self.anchor_capacity = self.capacity * _SAMPLES
@@ -539,7 +539,7 @@ class MaterialHolds:
         self._tet_surface = None
 
     def set_tet_surface(self, tetrahedra, triangles, fixed_vertices=()):
-        """Bind a static Tet4 boundary for :meth:`begin_surface`, outside capture.
+        """Bind a static Tet4 boundary for :meth:`begin_surface`.
 
         Every boundary vertex uses its owning tet's ordered four-node basis.
         This retains the same finite-patch sampling as clipped material holds,
@@ -674,7 +674,7 @@ class MaterialHolds:
         return True
 
     def grip_position(self, q, grip=0):
-        """Read one area-weighted grip center [m] for diagnostics, outside capture."""
+        """Read one area-weighted grip center [m] for diagnostics."""
         wp.launch(
             _grip_position,
             dim=1,
@@ -745,15 +745,11 @@ class MaterialHolds:
         :meth:`remove` releases one: the last finished grip takes the freed slot. A caller that keeps one
         record per finished grip compacts it the same way, index by index in the returned order. A grip that
         is being dragged stays the last grip, behind the finished ones; without an anchor it is cancelled,
-        and ``active`` is None afterwards. The anchor flags of the grips in use are read back here, so this
-        is for the host, not for a recorded graph.
+        and ``active`` is None afterwards.
         """
         if not self.count:
             return []
-        if self.device.is_cuda:
-            flags = self.enabled[: self.count * _SAMPLES].numpy()
-        else:
-            flags = self.enabled.numpy()[: self.count * _SAMPLES]
+        flags = self.enabled.numpy()[: self.count * _SAMPLES]
         held = flags.reshape(self.count, _SAMPLES).any(axis=1)
         if self.active is not None and not held[self.active]:
             self.cancel()
@@ -822,7 +818,7 @@ class MaterialHolds:
             ],
             device=self.device,
         )
-        # Refresh in place so the solver's captured block-Jacobi operator sees
+        # Refresh in place so the solver's block-Jacobi operator sees
         # these additional diagonal blocks without replacing its device arrays.
         solver.refresh_preconditioner()
 

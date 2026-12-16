@@ -18,7 +18,7 @@ def build_surface_vertex_ids(surface, count):
     treated as equal, including tiny coefficients at a parent-face boundary.
 
     This is a host topology operation for construction and accepted topology
-    changes, outside capture. Assign its result into persistent device storage.
+    changes. Assign its result into persistent device storage.
     The IDs describe shared endpoints, not all local surface adjacency: equal
     mechanical support alone does not make two distinct surface points adjacent.
     """

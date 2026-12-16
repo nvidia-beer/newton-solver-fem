@@ -1059,7 +1059,7 @@ class Trainer:
     generator seeded with ``(config.seed, 1)`` and every draw of the run from one seeded with ``config.seed``.
 
     Two trainers built alike start from the same weights and the same episodes. Their steps agree as far as
-    torch repeats its sums on the device, which it does not promise on CUDA, and the same holds for a trainer
+    torch repeats its reductions. The same holds for a trainer
     that continues from :meth:`state` or from a checkpoint; ``docs/method.md`` says what was measured.
 
     Args:
@@ -1068,7 +1068,7 @@ class Trainer:
         config: Schedule of the run.
         distribution: Ranges of the episodes.
         self_contact: One flag per pool slot, True for a slot whose episodes include self-contact; none by default.
-        device: Warp device; the current default when None.
+        device: CPU Warp device. Defaults to the CPU.
         declaration: The network to train; ``NetworkDeclaration.bundled()``, that of the bundled weights, when
             None.
 
@@ -1107,10 +1107,8 @@ class Trainer:
             from .torch_network import PoolNetwork  # here and nowhere else: the rest of the package needs no torch
         except ImportError as error:
             raise ImportError(
-                "Training the optimizer network needs PyTorch 2.10 or newer (torch.optim.Muon), which is not "
-                "installed here: it is the extra train of this project (uv sync --locked --extra examples --extra "
-                "train; ./run.sh adds it for --train-steps; a Docker image has it when built with --build-arg "
-                'TRAIN="--extra train"); running a network needs none.'
+                "Training needs PyTorch 2.10 or newer (torch.optim.Muon). Run "
+                "uv sync --locked --extra examples --extra train. Inference does not require PyTorch."
             ) from error
         self_contact = [False] * len(meshes) if self_contact is None else list(self_contact)
         if len(meshes) != config.pool_size or len(self_contact) != config.pool_size:
@@ -1120,7 +1118,9 @@ class Trainer:
             )
         self.config = config
         self.distribution = distribution
-        self.device = device = wp.get_device(device)
+        self.device = device = wp.get_device("cpu" if device is None else device)
+        if not device.is_cpu:
+            raise ValueError("Training requires a CPU Warp device.")
         self._rng = np.random.default_rng(config.seed)
         self.step_count = 0
         self._convergence = {budget: (0.0, 0) for budget in config.iteration_budgets}

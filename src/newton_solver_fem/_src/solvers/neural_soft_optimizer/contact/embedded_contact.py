@@ -220,9 +220,6 @@ class ProxyEmbedding:
     The surface binds proxies to particles of the model; a solver that keeps one row per active particle names
     them by ``particles``. A proxy with weight on a particle that has no row is refused.
 
-    Both methods launch one kernel on arrays allocated by the caller or here and read nothing back, so they may
-    be recorded in a CUDA graph.
-
     Args:
         surface: The embedded contact surface.
         row_count: Number R of rows of the solver.
@@ -294,7 +291,6 @@ class ProxyEmbedding:
         for array, count in ((values, self.row_count), (embedded, self.proxy_count)):
             if array.dtype != wp.vec3 or array.shape != (count,):
                 raise ValueError("The embedding takes one vec3 per row of the solver and one per proxy.")
-            # A launch with an array of another device is not always refused: a CUDA array on the CPU crashes.
             if array.device != self.device:
                 raise ValueError("The embedding requires its arrays on the device of its contact surface.")
 
@@ -341,8 +337,6 @@ class EmbeddedDivideAndTruncate(DivideAndTruncate):
     docs/method.md, "Self-contact of a cut body", proves that this keeps the proxies apart and lists the limits: the
     guarantee is for the proxy surface and the pairs that its filters leave, and pairs that lie micrometres apart
     lock their nodes unless ``EmbeddedContactSurface(rest_exclusion_radius=...)`` leaves them out, unguarded.
-
-    On CUDA both methods allocate nothing and read nothing back, so they may be recorded in a CUDA graph.
 
     Args:
         embedding: The proxies as functions of the rows of the solver.
@@ -428,8 +422,6 @@ class EmbeddedSelfContactPenalty:
     The gradient has the same bits in every run: that of the penalty at the proxies does, and every row adds
     its proxies in one fixed order. For a proxy bound to one node the gradient of the node is the gradient of
     :class:`SelfContactPenalty` at the proxy.
-
-    On CUDA ``add_gradient`` allocates nothing and reads nothing back, so it may be recorded in a CUDA graph.
 
     Args:
         embedding: The proxies as functions of the rows of the solver.

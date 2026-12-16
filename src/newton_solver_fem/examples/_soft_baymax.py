@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""The soft Baymax of the examples soft_baymax_neural and soft_baymax_cg: body, cutting tools, holds and panel.
+"""The soft Baymax scene: body, cutting tools, holds and panel.
 
 Baymax falls under gravity and deforms against the floor. Cylinder is the
 default cutter: left-click to drill through the body. Select Line and
@@ -27,7 +27,6 @@ from pathlib import Path
 from time import perf_counter
 
 import newton
-import newton.examples
 import numpy as np
 import warp as wp
 
@@ -41,13 +40,13 @@ from newton_solver_fem.examples._screen_cylinder_cut import ScreenCylinderCutToo
 from newton_solver_fem.examples._screen_pick import ScreenPickTool
 from newton_solver_fem.examples._screen_sphere_cut import ScreenSphereCutTool
 from newton_solver_fem.examples._surface_pick import SurfacePicker
+from newton_solver_fem.examples._viewer_parser import create_viewer_parser
 
 # The final check fails when a point of the surface is farther than this from the origin [m]: sixteen times
 # the height of the body at rest, 0.31 m, which starts above the origin.
 SCENE_RADIUS = 5.0
 # The final check fails when a point of the surface is deeper than this under a floor that has a stiffness [m]:
-# the body at rest, 0.31 m high, then lies under the floor almost whole. While it lands, SolverFEM lets the body
-# sink 0.25 m into the penalty floor at one substep and 74 mm at its default four; the lying one sinks 32 mm.
+# the body at rest is 0.31 m high, so this would put nearly all of it below the floor.
 FLOOR_DEPTH = 0.3
 
 
@@ -84,8 +83,8 @@ class SoftBaymax:
     * ``SOLVER`` and ``ITERATIONS``, the name of the solver and of its iterations in the panel, and
       ``SOLVER_PARTS``, the names of its attributes that are built for one body and let go with it;
     * ``_make_holds()``, which returns the ``MaterialHolds`` of the mouse;
-    * ``_build_solver()``, which sets ``solver``, ``skin`` (the surface positions for drawing and picking) and
-      ``graph`` (one frame recorded as a CUDA graph, or ``None``) for the model, state and surface in use;
+    * ``_build_solver()``, which sets ``solver`` and ``skin`` (surface positions for drawing and picking)
+      for the model, state and surface in use;
     * ``simulate()``, which advances ``state_0`` by one frame;
     * ``_follow_cut(surface_count, clone_count)``, which makes the solver follow the model that a cut has just
       published, before the cutter commits it, and ``_revert_cut(surface_count)``, which undoes that for the
@@ -264,13 +263,11 @@ class SoftBaymax:
         self.cut_error = ""
 
     def _release_body(self):
-        """Let go of the cutter, the models, the solver and the recorded frame of the body before a reset.
+        """Let go of the cutter, the models and the solver before a reset.
 
         A reset builds all of them anew. Built while the old ones are still bound, the device held two
-        bodies at once: the cutter alone is 3.6 GiB for the Baymax of this example. The recorded frame goes
-        first: a solver and what steps with it have to outlive the graph that recorded their steps.
-        SolverFEM and its model refer to each other, so the collector is run once for what the reference
-        counts alone do not free.
+        bodies at once: the cutter alone is 3.6 GiB for the Baymax of this example.
+        Collect cycles once so that internal references do not keep the old buffers alive.
         """
         self.graph = None
         for name in (
@@ -355,7 +352,7 @@ class SoftBaymax:
         published = False
         holds_staged = False
         previous_count, previous_surface_count = self.fragment_count, self._surface_count
-        previous_surface_buffers = self.skin, self.surface, self._render_indices, self.graph
+        previous_surface_buffers = self.skin, self.surface, self._render_indices
         try:
             wp.copy(self._cut_positions, self.state_0.particle_q)
             diagnostics = propose(self._cut_positions)
@@ -401,8 +398,6 @@ class SoftBaymax:
             self.state_0.assign(self._staged_state)
             self.state_1.assign(self._staged_state)
             self._follow_cut(surface_count, diagnostics["clone_count"])
-            if self.device.is_cuda:
-                wp.synchronize_device(self.device)
             self.cutter.commit()
             self._finish_cut()
             self.fragment_count, self._surface_count = diagnostics["fragment_count"], surface_count
@@ -411,7 +406,7 @@ class SoftBaymax:
             self.cutter.discard()
             if holds_staged:
                 self.holds.restore()
-            self.skin, self.surface, self._render_indices, self.graph = previous_surface_buffers
+            self.skin, self.surface, self._render_indices = previous_surface_buffers
             if published:
                 self._model_factory.copy_into(self.model, self._backup_model)
                 self.state_0.assign(self._backup_state)
@@ -551,10 +546,7 @@ class SoftBaymax:
     def step(self):
         self._apply_tools()
         self._prepare_frame()
-        if self.graph is None:
-            self.simulate()
-        else:
-            wp.capture_launch(self.graph)
+        self.simulate()
         self.sim_time += self.frame_dt
 
     def render(self):
@@ -639,8 +631,8 @@ class SoftBaymax:
 
     @staticmethod
     def create_parser():
-        """Return the parser of the options that both examples have; an example adds its own and its budgets."""
-        parser = newton.examples.create_parser()
+        """Return the scene parser; the neural renderer adds network options and solver budgets."""
+        parser = create_viewer_parser()
         parser.set_defaults(num_frames=1200)
         parser.add_argument(
             "--cutter_mode",

@@ -128,7 +128,7 @@ def _pool(hidden):
 
 
 class MetalNetwork:
-    """Read and write CPU Warp buffers synchronously; all network math runs on the Apple GPU."""
+    """Evaluate the same network on device arrays or on bound Warp buffers."""
 
     def __init__(self, weights: NetworkWeights, edges: np.ndarray, fixed: np.ndarray, *, device):
         check_weights(weights)
@@ -174,7 +174,8 @@ class MetalNetwork:
         )
         return (result, residual) if save else result
 
-    def _predict(self, gradient, last_gradient, last_update, log_scale):
+    def evaluate_mlx(self, gradient, last_gradient, last_update, log_scale):
+        """Return the update and log scale on the caller's MLX stream, without a host transfer."""
         raw = mx.where(self._fixed, 0.0, gradient)
         # Scaling by the peak avoids squaring large gradients on a GPU without FP64.
         peak = mx.max(mx.abs(raw))
@@ -211,11 +212,12 @@ class MetalNetwork:
         self._buffers = (gradient, last_gradient, last_update, log_scale), (update, new_log_scale)
 
     def evaluate(self) -> None:
+        """Evaluate the bound Warp buffers for a CPU physics iteration."""
         if self._buffers is None:
             raise RuntimeError("The network has no buffers yet; call bind before evaluate.")
         inputs, outputs = self._buffers
         with mx.stream(mx.gpu):
-            results = self._predict(*(mx.array(array.numpy()) for array in inputs))
+            results = self.evaluate_mlx(*(mx.array(array.numpy()) for array in inputs))
             mx.eval(*results)
         # MLX must finish before Warp uses the update for its next CPU physics iteration.
         for target, result in zip(outputs, results, strict=True):

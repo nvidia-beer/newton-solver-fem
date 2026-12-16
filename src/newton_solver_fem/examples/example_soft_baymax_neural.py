@@ -10,8 +10,8 @@ The neural soft optimizer steps the body. A fixed number of network iterations p
 incremental potential of the fragments, to which the floor adds a penalty on the actual surface and every hold
 its springs. A hold pulls with at most the weight of the uncut body plus the force that accelerates it at
 9.81 m/s^2, and while a hold exists the pieces that it does not grip keep their own momentum along the floor
-only with --no-self-collision. After an accepted cut a new solver is built for the changed model, takes the
-history of the one before and its frame is recorded anew. With --no-self-collision cut surfaces pass through
+only with --no-self-collision. After an accepted cut a new solver is built for the changed model and takes the
+history of the one before. With --no-self-collision cut surfaces pass through
 each other. By default the solver keeps a contact surface apart from itself that lies 0.75 mm under every cut
 face, so the drawn faces of a cut may overlap: by up to 1.5 mm where the material at the cut is not stretched,
 and by more at single vertices where it is. Pairs of that surface closer than 0.5 mm at rest are not kept
@@ -204,8 +204,8 @@ class Example(SoftBaymax):
         The floor is ``EmbeddedPlaneContact``, the penalty ``k A/3`` [N/m] per surface vertex with the surface
         stiffness ``k`` [N/m^3] of ``--ground_stiffness``; it copies the surface that the cutter holds and
         therefore belongs to this topology alone. The holds add the energy of their springs. Both are gradient
-        terms of the solver, which reads the hold arrays in every step, so a recorded frame follows a hold
-        that is made, moved or released later. The floor adds its gradient alone: no step reads its energy,
+        terms of the solver, which reads the hold arrays in every step as holds are made, moved or released.
+        The floor adds its gradient alone: no step reads its energy,
         and nothing reads the energy [J] that the holds add up beside their gradient.
         The momentum is balanced along the floor, whose normal the floor term pushes along, and along all
         three axes without a floor. The solver is built at ``state_0``: it starts as after a ``reset`` there.
@@ -249,7 +249,7 @@ class Example(SoftBaymax):
 
         The limit of each hold is the weight of the uncut body plus the force that accelerates that body at
         ``HOLD_ACCELERATION`` [N]. It bounds the pull at the positions that a substep starts from, see
-        :meth:`_frame`, so a request that the material cannot follow pulls or presses with about that force;
+        :meth:`simulate`, so a request that the material cannot follow pulls or presses with about that force;
         without the limit the springs of a request under the floor threw the body.
         """
         corners = self.reference_positions[self.reference_elements]
@@ -274,37 +274,26 @@ class Example(SoftBaymax):
             axes=(True, True, not self.args.ground_stiffness),
         )
 
-    def _frame(self, solver, free_balance):
-        """Advance ``state_0`` by one frame with ``solver``: per substep the hold targets, then a step in place.
+    def simulate(self):
+        """Advance ``state_0`` by one frame: per substep the hold targets, then a step in place.
 
         The targets advance at their limited speed and stay within the force limit of the holds at the
         positions that the substep starts from. ``free_balance`` is the balance of the pieces without a hold
-        that belongs to ``solver``, or ``None``; it acts around every step.
+        that belongs to the solver, or ``None``; it acts around every step.
         """
+        free_balance = self._free_balance
         q, qd = self.state_0.particle_q, self.state_0.particle_qd
         for _ in range(self.args.substeps):
             if not self.args.metal_physics:
                 self.holds.advance_targets(self.sim_dt, q)
             if free_balance is not None:
                 free_balance.begin_step(q, qd)
-            solver.step(self.state_0, self.state_0, None, None, self.sim_dt)
+            self.solver.step(self.state_0, self.state_0, None, None, self.sim_dt)
             if free_balance is not None:
                 free_balance.finish_step(q, qd)
 
-    def _record_frame(self, solver, free_balance):
-        """Record one frame of ``solver`` as a CUDA graph; ``None`` on the CPU, which steps eagerly.
-
-        A capture records the launches without running them and the solver allocated its buffers at
-        construction, so there is nothing to warm and no state to restore.
-        """
-        if not self.device.is_cuda:
-            return None
-        with wp.ScopedCapture(device=self.device) as capture:
-            self._frame(solver, free_balance)
-        return capture.graph
-
     def _build_solver(self):
-        """A skin for drawing and picking, the solver, its balance of the free pieces and its recorded frame."""
+        """Build a skin for drawing and picking, the solver and its balance of the free pieces."""
         self.skin = CutSkin(self.surface)
         self.solver = self._make_solver()
         self._free_balance = self._make_free_balance(self.solver)
@@ -312,15 +301,14 @@ class Example(SoftBaymax):
         self._balanced = True
         # Surface pairs (vertex-triangle, edge-edge) that the solvers of this body dropped from full contact rows.
         self.dropped_pairs = (0, 0)
-        self.graph = self._record_frame(self.solver, self._free_balance)
 
     def _follow_cut(self, surface_count, clone_count):
-        """Build skin, solver and recorded frame for the model that a cut has just published; install nothing.
+        """Build skin and solver for the model that a cut has just published; install nothing.
 
         The cutter still holds the candidate surface with its ``surface_count`` triangles and the
         ``clone_count`` node copies that the cut activated. The new solver starts from the live state and takes
-        the history of the solver in use, a copy that of the node it was copied from. The solver and the graph
-        in use are left as they are, so an edit that fails after this point keeps them.
+        the history of the solver in use, a copy that of the node it was copied from. The existing solver is
+        left untouched so a failed edit keeps it.
         """
         capacity = self._grown_capacity(surface_count)
         surface = CutSurfaceContact.reserve_surface(self.cutter.surface, surface_count, capacity)
@@ -331,18 +319,16 @@ class Example(SoftBaymax):
         solver = self._make_solver(self.solver.contact_surface, clones)
         solver.adopt_history(self.solver, clones)
         free_balance = self._make_free_balance(solver)
-        graph = self._record_frame(solver, free_balance)
-        self._replacement = surface, CutSkin(surface), indices, solver, free_balance, graph
+        self._replacement = surface, CutSkin(surface), indices, solver, free_balance
         self._count_dropped_pairs()
 
     def _finish_cut(self):
-        """Install what :meth:`_follow_cut` built. The graph is replaced first: a solver and its balance of the
-        free pieces have to outlive the graph that recorded their steps."""
-        self.surface, self.skin, self._render_indices, solver, free_balance, self.graph = self._replacement
-        self.solver, self._free_balance, self._balanced, self._replacement = solver, free_balance, True, None
+        """Install what :meth:`_follow_cut` built."""
+        self.surface, self.skin, self._render_indices, self.solver, self._free_balance = self._replacement
+        self._balanced, self._replacement = True, None
 
     def _revert_cut(self, surface_count):
-        """Drop what :meth:`_follow_cut` built: the solver and the graph in use belong to the model before the edit."""
+        """Drop what :meth:`_follow_cut` built and retain the solver for the model before the edit."""
         self._replacement = None
 
     def _count_dropped_pairs(self):
@@ -369,9 +355,6 @@ class Example(SoftBaymax):
             self._balanced = balanced
         if not balanced and self._free_balance is not None:
             self._free_balance.mark_held(self.holds)
-
-    def simulate(self):
-        self._frame(self.solver, self._free_balance)
 
     def _gui_solver(self, ui):
         if not self.args.self_collision:
@@ -400,8 +383,9 @@ class Example(SoftBaymax):
         parser.add_argument(
             "--network",
             choices=("auto", "float32", "tensor_core", "metal"),
+            metavar="{auto,float32,metal}",
             default="auto",
-            help="Inference backend. Metal runs the bundled network architecture on an Apple GPU with CPU physics.",
+            help="Run inference on the CPU (auto or float32) or Apple GPU (metal).",
         )
         parser.add_argument(
             "--metal-physics",
@@ -412,8 +396,7 @@ class Example(SoftBaymax):
             "--train-steps",
             type=int,
             default=0,
-            help="Train the weights further for this many steps on episodes of this Baymax before the body runs; "
-            "about 30 steps per second on an NVIDIA GB10 (default: %(default)s, no training).",
+            help="Train the weights further on the CPU for this many steps before the body runs (0 skips training).",
         )
         parser.add_argument(
             "--save-weights", type=Path, help="Write the weights that step the body to this file, for --weights."

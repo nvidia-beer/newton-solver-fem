@@ -18,9 +18,6 @@ _EDGE_DEGENERACY = wp.constant(1.0e-18)
 # Longest pair list that is allocated when the caller names no capacity, 8 MB.
 _PAIR_CAPACITY = 1048576
 
-# Most threads of a launch over the pair list, see pair_threads: beyond it a CUDA launch that finds no entry costs more.
-_PAIR_THREADS = 262144
-
 # The row arrays and the pair counter are indexed with int32.
 _INT32_MAX = 2**31 - 1
 
@@ -50,18 +47,6 @@ def _morton_order(points):
         cells = (cells | (cells << np.uint64(shift))) & np.uint64(mask)
     codes = cells[:, 0] | (cells[:, 1] << np.uint64(1)) | (cells[:, 2] << np.uint64(2))
     return np.argsort(codes, kind="stable")
-
-
-def pair_threads(entries: int, device) -> int:
-    """Return the launch dimension of a kernel whose thread k takes the entries k, k + dimension, ... of a list.
-
-    On CUDA every entry gets a thread of its own up to ``_PAIR_THREADS`` entries, and a list without entries
-    still gets one thread. On the CPU, where the threads of a launch run one after the other, a single thread
-    takes all entries in their order.
-    """
-    if device.is_cuda:
-        return max(min(int(entries), _PAIR_THREADS), 1)
-    return 1
 
 
 def positive_integer(value, message: str) -> int:
@@ -329,7 +314,6 @@ def _detect_vertex_row(
         for k in range(held):
             if not _row_contains(filter_offsets, filter_faces, row, boxes[row, k]):
                 found = _record_triangle(p, boxes[row, k], x, faces, radius, pairs, row, found)
-    # Sorting after the tests keeps the threads of a warp in step; inserting in order during them does not.
     stored = wp.min(found, pairs.shape[1])
     _sort_ascending(pairs, row, stored)
     count[row] = stored
@@ -412,7 +396,6 @@ def _detect(
     face_bvh: wp.uint64,
     edge_bvh: wp.uint64,
     radius: float,
-    row_order: wp.array[wp.int32],
     box_limit: int,
     vt_boxes: wp.array2d[wp.int32],
     ee_boxes: wp.array2d[wp.int32],
@@ -425,12 +408,9 @@ def _detect(
     pair_count: wp.array[wp.int32],
     list_overflow: wp.array[wp.int32],
 ):
-    # The threads of a warp wait for each other, so a launch is bound by its slowest rows and by how far a warp
-    # stays in step; docs/method.md has the times. The traversal loop only keeps the boxes it meets, in the row's
-    # part of ``vt_boxes`` or ``ee_boxes``, and must hold nothing else: the filter and distance tests run in a loop
-    # of their own. A row that meets more than ``box_limit`` boxes traverses again and tests every box where it
-    # meets it, which gives the same sorted row. Thread k takes the row ``row_order[k]``: rows of a warp traverse alike.
-    row = row_order[wp.tid()]
+    # Traverse vertex rows before edge rows so that the compact pair list is in row order.
+    # If a row exceeds the box buffer, traverse again with inline tests.
+    row = wp.tid()
     vertex_rows = vertices.shape[0]
     if row < vertex_rows:
         _detect_vertex_row(
@@ -569,14 +549,12 @@ class SurfaceContactDetector:
 
     The recorded pairs are also kept as one list, ``pairs``: (v, f) for the mesh vertex v and the triangle f of a
     vertex-triangle pair, (-1 - i, j) for the edges i < j of an edge-edge pair. While ``pair_count`` is at most
-    ``pair_capacity``, the first ``pair_count`` entries of the list are exactly the pairs of the rows, in an order
-    that the thread schedule decides. Above it the list is incomplete and must not be read; the rows hold every pair.
+    ``pair_capacity``, the first ``pair_count`` entries match the rows in order, vertices before edges, for
+    both serial and threaded queries. Above it the list is incomplete: use the rows and check ``overflow``.
 
     Two ``wp.Bvh`` hold the triangle and edge boxes. Their topology is built
-    once at ``surface.rest_positions`` and every detection refits the boxes:
-    a refit is one counter reset and one kernel, it allocates nothing, and a
-    hierarchy grouped by material neighbourhood stays tight while the solid
-    deforms. CUDA uses 256 box ids, 1 KiB, of scratch per row. The threaded
+    once at ``surface.rest_positions`` and every detection refits the boxes.
+    Serial queries use 256 box ids, 1 KiB, of scratch per row. The threaded
     CPU path tests boxes on the fly and keeps a filter stamp per primitive
     per worker instead.
 
@@ -587,9 +565,7 @@ class SurfaceContactDetector:
         ee_capacity: Largest number of edges recorded per edge.
         pair_capacity: Length of the pair list; ``None`` takes the sum of the row capacities, at most 1,048,576.
         bvh_constructor: Constructor of the two hierarchies: "sah", "median" or "lbvh". The rows do not depend
-            on it. The surface-area heuristic gives the shortest detections; "lbvh" builds much faster on CUDA
-            and suits a detector that is replaced after few detections, see ``_BVH_CONSTRUCTOR``. On the CPU
-            "lbvh" builds with the heuristic.
+            on it. "lbvh" is accepted as an alias for "sah".
         parallel_cpu: Split CPU queries among workers and pack the results in serial row order.
 
     Attributes:
@@ -665,7 +641,7 @@ class SurfaceContactDetector:
         self._update_bounds(surface.rest_positions)
         self.bvh_constructor = bvh_constructor
         # Warp has no "lbvh" on the CPU: it would warn and build with the surface-area heuristic.
-        constructor = bvh_constructor if self.device.is_cuda or bvh_constructor != "lbvh" else "sah"
+        constructor = "sah" if bvh_constructor == "lbvh" else bvh_constructor
         self._face_bvh = wp.Bvh(self._face_lower, self._face_upper, constructor=constructor)
         self._edge_bvh = wp.Bvh(self._edge_lower, self._edge_upper, constructor=constructor)
 
@@ -677,17 +653,6 @@ class SurfaceContactDetector:
         # The boxes that each row keeps from its traversal. Written before they are read.
         self._vt_boxes = wp.empty((vertex_rows, _BOX_BUFFER), dtype=wp.int32, device=self.device)
         self._ee_boxes = wp.empty((edge_count, _BOX_BUFFER), dtype=wp.int32, device=self.device)
-        # The row that each thread of the detection takes, vertex rows before edge rows so that only one warp
-        # holds both kinds. On CUDA each kind follows a Morton curve through the rest positions; on the CPU,
-        # where threads run one after the other, the rows keep their order and the pair list follows it.
-        if self.device.is_cuda:
-            rest = surface.rest_positions.numpy()
-            vertex_order = _morton_order(rest[surface.vertices.numpy()])
-            edge_order = vertex_rows + _morton_order(rest[surface.edges.numpy()].mean(axis=1))
-            order = np.concatenate((vertex_order, edge_order))
-        else:
-            order = np.arange(vertex_rows + edge_count)
-        self._row_order = wp.array(order, dtype=wp.int32, device=self.device)
         # Private: the tests lower it to send rows through the second traversal with its tests.
         self._box_limit = _BOX_BUFFER
 
@@ -730,13 +695,11 @@ class SurfaceContactDetector:
     def detect(self, x: wp.array[wp.vec3]) -> None:
         """Record the pairs closer than ``query_radius`` at positions ``x`` [m], shape (V,), on ``device``.
 
-        ``x`` is copied to ``reference``. On CUDA the call allocates nothing and reads nothing back, so it may be
-        recorded in a CUDA graph. An array of another type, shape or device raises ``ValueError`` before
-        anything is written.
+        ``x`` is copied to ``reference``. Invalid type, shape or device raises ``ValueError``
+        before anything is written.
         """
         if x.dtype != wp.vec3 or x.shape != self.reference.shape:
             raise ValueError("Contact detection requires one vec3 position for every vertex of the mesh.")
-        # A launch with an array of another device is not always refused: a CUDA array on the CPU crashes.
         if x.device != self.device:
             raise ValueError("Contact detection requires positions on the device of its contact surface.")
         wp.copy(self.reference, x)
@@ -747,7 +710,7 @@ class SurfaceContactDetector:
         if self.cpu_workers > 1:
             parallel.run(*self._parallel)
         else:
-            inputs = [*self._query_inputs(x), self._row_order, min(self._box_limit, _BOX_BUFFER)]
+            inputs = [*self._query_inputs(x), min(self._box_limit, _BOX_BUFFER)]
             outputs = [self._vt_boxes, self._ee_boxes, self.vt_pairs, self.vt_count, self.ee_pairs, self.ee_count]
             outputs += [self.overflow, self.pairs, self.pair_count, self.list_overflow]
-            wp.launch(_detect, len(self._row_order), inputs, outputs, device=self.device)
+            wp.launch(_detect, len(self.vt_count) + len(self.ee_count), inputs, outputs, device=self.device)

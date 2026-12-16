@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Repeated cutting and resetting must replay the current physics buffers."""
+"""Repeated cutting and resetting must use the current physics buffers."""
 
 import gc
 import unittest

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 import numpy as np
 import warp as wp
 
-from .fragment_device import FragmentArrays
+from .fragment_device import FragmentArrays, cpu_device
 from .knife import _polygon_overlap_2d
 
 _EdgeMasks = wp.types.vector(length=64, dtype=wp.uint64)
@@ -294,7 +294,7 @@ class CutConnectivityDebug:
             self.ends = wp.empty_like(self.starts)
 
     def __init__(self, *, device):
-        self.device = wp.get_device(device)
+        self.device = cpu_device(device)
         self.enabled = False
         self.show_connections = False
         self.show_wireframe = True

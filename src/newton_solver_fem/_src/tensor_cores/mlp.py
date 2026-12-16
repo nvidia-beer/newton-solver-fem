@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
-"""A multi-layer perceptron (MLP) per row of a Warp array: on tensor cores as one fused kernel, and in float32 anywhere.
+"""A multi-layer perceptron (MLP) per row of a CPU Warp array.
 
-Both classes compute, for every row ``x`` of the inputs and the layers ``(W_1, b_1) .. (W_L, b_L)``::
+For every row ``x`` of the inputs and layers ``(W_1, b_1) .. (W_L, b_L)`` compute::
 
     h_0 = x
     h_l = activation(W_l h_(l-1) + b_l)        for l = 1 .. L - 1
@@ -11,17 +11,12 @@ Both classes compute, for every row ``x`` of the inputs and the layers ``(W_1, b
 with one of the activations ``silu(u) = u / (1 + exp(-u))``, ``gelu(u) = u / 2 * (1 + erf(u / sqrt(2)))``,
 ``relu(u) = max(u, 0)`` and ``tanh``. A solver gives its features as an array of shape (rows, inputs) and gets
 (rows, outputs): a row can be a particle, an element, a contact or a world.
-
-:class:`TensorCoreMLP` runs the whole network as one kernel on the tensor cores of a CUDA device, with float16
-weights and hidden activations and float32 sums; :class:`Float32MLP` runs it as one float32 Warp kernel per layer
-on any device. They take the same arguments.
 """
 
 import numpy as np
 import warp as wp
 
-from . import native
-from .stage import ACTIVATIONS, MAX_ROWS, Stage
+from .stage import ACTIVATIONS
 
 
 def _checked_layers(layers) -> tuple[list[tuple[np.ndarray, np.ndarray]], tuple[int, ...]]:
@@ -51,7 +46,6 @@ def _checked_layers(layers) -> tuple[list[tuple[np.ndarray, np.ndarray]], tuple[
             )
         if not (np.isfinite(weight).all() and np.isfinite(bias).all()):
             raise ValueError(f"layers[{index}] has a weight or a bias that is not finite.")
-        # Sums and biases are float32 in both classes.
         if max(np.abs(weight).max(), np.abs(bias).max()) > np.finfo(np.float32).max:
             raise ValueError(f"layers[{index}] has a weight or a bias beyond the float32 range.")
         sizes.append(weight.shape[0])
@@ -89,102 +83,6 @@ def _checked_rows(device, sizes: tuple[int, ...], inputs, outputs) -> int:
     return inputs.shape[0]
 
 
-# --- Tensor cores ------------------------------------------------------------------------------------------------
-
-
-def steps(sizes: tuple[int, ...], activation: str) -> tuple:
-    """The perceptron of ``sizes`` as the steps of one stage; layer ``l`` is named ``str(l)``, counted from zero."""
-    layers = []
-    for layer in range(len(sizes) - 1):
-        layers += [("linear", str(layer)), (activation,)]
-    return (("input", sizes[0]), *layers[:-1], ("output", sizes[-1]))
-
-
-class TensorCoreMLP:
-    """Evaluates a perceptron per row on the tensor cores of a CUDA device, as one fused kernel.
-
-    Weights and hidden activations are float16, sums and biases float32; the activations stay in registers, so
-    there is no array between the layers. The network is one stage of ``stage.py``, declared by :func:`steps`.
-    ``evaluate`` only launches its kernel: it allocates nothing and reads nothing back, so it can be recorded in a
-    ``wp.ScopedCapture`` graph and replayed, and repeated evaluations of the same inputs give the same bits. The
-    kernel of an architecture, its sizes and its activation, is compiled when the first object of that
-    architecture is constructed and shared by all later ones. Construction also places the weights on the device
-    and reads back what was compiled, so it belongs before a recording.
-
-    Where it applies: a CUDA device for which Warp compiles sm_80 or newer, see :meth:`is_available`. A warp
-    keeps a layer of up to 256 units in its registers; a wider hidden layer has to stand between two layers of
-    at most 256 units and is computed 64 units at a time, and the outputs are at most 256 wide.
-    :class:`Float32MLP` takes the same arguments everywhere else.
-
-    Range. A weight beyond the float16 range, whose largest finite value is 65504, is refused. Inputs and hidden
-    activations are rounded to float16 as well: a row with an input, or with a hidden activation, that is NaN,
-    infinite or 65520 or more in size gets NaN in every output, and the other rows are not affected. Inputs of
-    that size have to be scaled before they are given.
-
-    Accuracy and speed. Float16 carries 11 significant bits, so about three digits of the outputs hold with two
-    or three hidden layers, and every further layer rounds once more. The measurements, on one NVIDIA GB10, are in
-    "Networks on tensor cores" of docs/method.md with their workloads and how each was timed: against float64,
-    against :class:`Float32MLP`, and against tuned float32 layer kernels, which it outran 20 and 31 times.
-    """
-
-    def __init__(self, layers, activation: str = "silu", *, device=None):
-        """
-        Args:
-            layers: The layers in the order they are applied, each a pair of a weight of shape (outputs, inputs)
-                and a bias of shape (outputs,) as NumPy arrays; they are copied.
-            activation: The function between the layers, one of ``ACTIVATIONS``.
-            device: Warp CUDA device of the arrays given to ``evaluate``; the default device if ``None``.
-
-        Raises ``ValueError`` where the kernel does not apply, with the refusal of the stage for sizes that it
-        does not take (layer ``'1'`` there is ``layers[1]``), and ``RuntimeError`` where its native code does not
-        build or load.
-        """
-        layers, self.sizes = _checked_layers(layers)
-        _checked_activation(activation)
-        self.activation = activation
-        self.device = device = wp.get_device(device)
-        if not native.is_available(device):
-            raise ValueError(
-                f"TensorCoreMLP needs a CUDA device for which Warp compiles sm_{native.MINIMUM_ARCHITECTURE} or "
-                f"newer, got {device}. Float32MLP runs on every device."
-            )
-        parameters = {}
-        for index, (weight, bias) in enumerate(layers):
-            parameters[f"{index}.weight"], parameters[f"{index}.bias"] = weight, bias
-        try:
-            label = f"{activation}_{len(layers)}"
-            self._stage = Stage(steps(self.sizes, activation), parameters, device=device, label=label)
-        except OverflowError as error:
-            index = int(error.parameter.split(".")[0])
-            raise ValueError(
-                f"TensorCoreMLP holds the weight of layers[{index}] as float16, whose largest finite value is "
-                f"{float(np.finfo(np.float16).max):g}; it has an entry of size {np.abs(layers[index][0]).max():g}. "
-                f"Float32MLP evaluates such weights."
-            ) from None
-
-    @staticmethod
-    def is_available(device=None) -> bool:
-        """Whether the kernel can run on ``device``: a CUDA device for which Warp compiles sm_80 or newer."""
-        return native.is_available(device)
-
-    def evaluate(self, inputs: wp.array, outputs: wp.array) -> None:
-        """Write the outputs of the rows of ``inputs`` to ``outputs``.
-
-        Args:
-            inputs: ``wp.float32`` array of shape (rows, inputs) on the device of this object, contiguous.
-            outputs: ``wp.float32`` array of shape (rows, outputs) on the same device, sharing no memory with
-                ``inputs``.
-        """
-        rows = _checked_rows(self.device, self.sizes, inputs, outputs)
-        if rows > MAX_ROWS:
-            raise ValueError(f"TensorCoreMLP evaluates at most {MAX_ROWS} rows at a time, got {rows}.")
-        self._stage.bind(rows, inputs=inputs, outputs=outputs)
-        self._stage.launch()
-
-
-# --- Float32 -----------------------------------------------------------------------------------------------------
-
-
 @wp.func
 def activate(x: float, activation: int):
     """The function of ``ACTIVATIONS[activation]``; the last layer passes -1 and keeps ``x``."""
@@ -217,25 +115,7 @@ def _layer(
 
 
 class Float32MLP:
-    """Evaluates a perceptron per row in single precision with one Warp kernel per layer, on the CPU or on CUDA.
-
-    The function and the arguments are those of :class:`TensorCoreMLP`, of which this is the reference and the
-    replacement where tensor cores are missing. It is written plainly, one thread per row and output, and is no
-    tuned float32 implementation: "Networks on tensor cores" in docs/method.md gives the measured times of both
-    and of a tiled float32 layout.
-
-    The activations between the layers are kept in arrays of shape (rows, units) on the device. The first
-    evaluation of a number of rows allocates them, and they are kept for every number of rows the object has
-    evaluated: a later evaluation of such a number only launches, and a ``wp.ScopedCapture`` graph recorded with
-    one number of rows stays valid when another is evaluated. An object that meets many numbers of rows holds a
-    set of arrays for each. Repeated evaluations of the same inputs give the same bits.
-
-    That first evaluation belongs before a recording, like the construction of :class:`TensorCoreMLP`. Memory
-    that Warp allocates while a CUDA graph is recorded exists only once that graph has run, so an eager
-    evaluation before the first replay would read and write memory that is not there; ``evaluate`` raises
-    ``RuntimeError`` instead of allocating inside a recording on a CUDA device. A perceptron of one layer has no
-    such arrays.
-    """
+    """Evaluate each layer in single precision, reusing hidden arrays by batch size."""
 
     def __init__(self, layers, activation: str = "silu", *, device=None):
         """
@@ -243,12 +123,14 @@ class Float32MLP:
             layers: The layers in the order they are applied, each a pair of a weight of shape (outputs, inputs)
                 and a bias of shape (outputs,) as NumPy arrays; they are copied.
             activation: The function between the layers, one of ``ACTIVATIONS``.
-            device: Warp device of the arrays given to ``evaluate``; the default device if ``None``.
+            device: CPU Warp device for inputs and outputs.
         """
         layers, self.sizes = _checked_layers(layers)
         self._activation = _checked_activation(activation)
         self.activation = activation
-        self.device = device = wp.get_device(device)
+        self.device = device = wp.get_device("cpu" if device is None else device)
+        if not device.is_cpu:
+            raise ValueError("Float32MLP requires CPU Warp arrays.")
         self._layers = [
             (wp.array(weight, dtype=wp.float32, device=device), wp.array(bias, dtype=wp.float32, device=device))
             for weight, bias in layers
@@ -266,12 +148,6 @@ class Float32MLP:
         """
         rows = _checked_rows(self.device, self.sizes, inputs, outputs)
         if rows not in self._hidden:
-            if len(self.sizes) > 2 and self.device.is_cuda and self.device.is_capturing:
-                raise RuntimeError(
-                    f"Float32MLP allocates the arrays of its hidden activations at the first evaluation of a "
-                    f"number of rows, here {rows}, and memory allocated while a CUDA graph is recorded exists only "
-                    f"once that graph has run. Evaluate {rows} rows once before the recording."
-                )
             # Every entry is written by its layer before the next layer reads it.
             self._hidden[rows] = [
                 wp.empty((rows, units), dtype=wp.float32, device=self.device) for units in self.sizes[1:-1]
@@ -281,3 +157,22 @@ class Float32MLP:
             activation = self._activation if index < len(self._layers) - 1 else -1
             launch = [arrays[index], weight, bias, activation, arrays[index + 1]]
             wp.launch(_layer, (rows, self.sizes[index + 1]), launch, device=self.device)
+
+
+class TensorCoreMLP:
+    """Compatibility interface for callers that select an implementation with ``is_available``."""
+
+    _UNAVAILABLE = "TensorCoreMLP is unavailable in this build. Use Float32MLP."
+
+    def __init__(self, layers, activation: str = "silu", *, device=None):
+        _checked_layers(layers)
+        _checked_activation(activation)
+        raise ValueError(self._UNAVAILABLE)
+
+    @staticmethod
+    def is_available(device=None) -> bool:
+        """Tensor-core execution is unsupported on all devices in this build."""
+        return False
+
+    def evaluate(self, inputs: wp.array, outputs: wp.array) -> None:
+        raise ValueError(self._UNAVAILABLE)

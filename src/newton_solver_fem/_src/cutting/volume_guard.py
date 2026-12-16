@@ -98,9 +98,11 @@ def _apply(
 
 
 class CutVolumeGuard:
-    """Keep cut cells away from zero volume with a fixed GPU work budget."""
+    """Keep cut cells away from zero volume with a fixed projection budget."""
 
     def __init__(self, model, *, minimum=0.05, iterations=16, components=None):
+        if not model.device.is_cpu:
+            raise ValueError("CutVolumeGuard requires a CPU model")
         if not math.isfinite(minimum) or not 0 < minimum < 1:
             raise ValueError("minimum must be finite and between zero and one")
         if not isinstance(iterations, int) or iterations < 1:
@@ -124,7 +126,7 @@ class CutVolumeGuard:
         if not math.isfinite(dt) or dt <= 0:
             raise ValueError("dt must be finite and positive")
 
-        def project():
+        for _ in range(self.iterations):
             self.correction.zero_()
             self.degree.zero_()
             self.max_degree.zero_()
@@ -151,18 +153,6 @@ class CutVolumeGuard:
                 device=self.model.device,
             )
 
-        project()
-
-        def remaining_projections():
-            for _ in range(self.iterations - 1):
-                project()
-
-        if self.model.device.is_capturing and self.iterations > 1:
-            # Ordinary frames pay for one check, not sixteen projection
-            # sweeps. The device condition adds no host readback or allocation.
-            wp.capture_if(self.max_degree, remaining_projections)
-        else:
-            remaining_projections()
         if previous_q is not None:
             self.node_components.fill_(-1)
             self.step_fraction.fill_(1.0)

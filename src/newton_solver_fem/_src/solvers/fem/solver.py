@@ -102,7 +102,6 @@ from .kernels import (
     restore_displacement_increment,
     update_state_displacement,
 )
-from .packed_bsr import packed_aslinearoperator
 from .soft_surface_contacts import SoftBodySurfaceContacts
 from .sparse_update import accumulate_triplet_blocks, clear_stored_blocks, map_triplet_blocks
 
@@ -158,11 +157,8 @@ class SolverFEM(SolverBase):
         linear_solver_maxiter: Maximum solver iterations per substep.
         linear_solver_tolerance: Relative residual tolerance for the fast-path
             linear solve. The differentiable path retains its checked solve.
-        linear_solver_use_cuda_graph: Allow device-side early exit at the same
-            residual tolerance on CUDA devices supporting conditional graphs.
-            Disabling this keeps the fixed-budget, graph-capturable solve.
-            CPU, unsupported devices and host residual checks retain their
-            existing paths. Does not affect the differentiable solve.
+        linear_solver_use_cuda_graph: Retained for compatibility. CPU solves
+            always run eagerly, regardless of this setting.
         min_stretch: Lower element principal-stretch clamp (dimensionless).
             Pass a negative value to disable.
         max_stretch: Upper element principal-stretch clamp (dimensionless).
@@ -196,7 +192,7 @@ class SolverFEM(SolverBase):
             original showcase/cutting launch sequence.
         defer_differentiation_checks: Accumulate true linear residual checks
             on device. Call ``check_differentiation()`` after forward/backward
-            frame or graph launches; this avoids per-substep synchronization.
+            passes to avoid checking every substep.
         tet_volume_weights: Optional model-device float32 array of nonnegative
             material fractions, shape ``(tet_count,)``, for volume telemetry.
             Clipped elements use their occupied fraction; unused slots use zero.
@@ -242,6 +238,8 @@ class SolverFEM(SolverBase):
         linear_solver_tolerance: float = 1.0e-2,
         linear_solver_use_cuda_graph: bool = True,
     ):
+        if not model.device.is_cpu:
+            raise ValueError("SolverFEM requires a CPU model")
         if not math.isfinite(linear_solver_tolerance) or linear_solver_tolerance <= 0:
             raise ValueError("linear_solver_tolerance must be finite and positive")
         self.linear_solver_tolerance = float(linear_solver_tolerance)
@@ -279,11 +277,7 @@ class SolverFEM(SolverBase):
         self.linear_solver_chebyshev_degree = 0
         self.linear_solver_chebyshev_ratio = 256.0
         self.linear_solver_compact = True
-        self._chebyshev_instances = {}
-        self._fsai = None
-        # 0 = graph-capturable, with device-side early exit when conditional
-        # graphs are enabled and supported; otherwise runs the full budget.
-        # >0 = host-side residual checks, which are not graph-capturable.
+        # Positive intervals request host residual checks and iteration counts.
         self.linear_solver_check_every = 0
         self.last_cg_iters: int | None = None
         self.min_stretch = float(min_stretch)
@@ -354,7 +348,7 @@ class SolverFEM(SolverBase):
         self._normalized_rhs = wp.empty_like(self.dv)
         self._normalized_increment = self.dx
         self._rhs_maximum = wp.zeros(1, dtype=float, device=model.device)
-        # Scratch reused across steps so nothing allocates inside a captured graph.
+        # Scratch reused across steps.
         self._force_bufs: dict[str, wp.array] = {}
         for key in (
             "spring",
@@ -436,7 +430,7 @@ class SolverFEM(SolverBase):
 
         Particle/tet capacity or storage changes require a new solver. Updating
         resident masses/connectivity/materials uses ``refresh_topology`` between
-        graph launches, so the current linearization state is unambiguous.
+        steps, so the current linearization state is unambiguous.
         """
         self._invalidate_differentiation()
         from newton import ModelFlags
@@ -455,7 +449,7 @@ class SolverFEM(SolverBase):
             force.zero_()
 
     def prepare_differentiation(self):
-        """Own the current sparse matrix revision before recording/capture.
+        """Own the current sparse matrix revision before recording a tape.
 
         The recorded solve differentiates positions, velocities, external
         forces and enabled tet activations with this matrix held fixed.
@@ -468,7 +462,7 @@ class SolverFEM(SolverBase):
     def check_differentiation(self, *, reset=True):
         """Check aggregate forward/transpose residuals after a recorded frame.
 
-        Required after forward and backward graph launches when
+        Required after forward and backward passes when
         ``defer_differentiation_checks=True``. Returns maximum relative
         forward/backward residuals and raises on an unconverged solve.
         """
@@ -489,7 +483,7 @@ class SolverFEM(SolverBase):
 
     @property
     def velocity_increment(self):
-        """Solved ``d / h`` [m/s]; writable warm start and capture snapshot."""
+        """Solved ``d / h`` [m/s]; writable warm start."""
         return self.dv
 
     @property
@@ -498,7 +492,7 @@ class SolverFEM(SolverBase):
 
         This is not the total displacement ``x_next - x``. Set numerical warm
         starts through :attr:`velocity_increment`; each solve converts them
-        using its timestep. Storage is reused by subsequent solves/captures.
+        using its timestep. Storage is reused by subsequent solves.
         """
         return self.dx
 
@@ -506,7 +500,7 @@ class SolverFEM(SolverBase):
         """Prepare reusable affine mechanics without integrating physical state.
 
         Returns a persistent :class:`PreparedFEMStep` with the constrained
-        momentum operator, preconditioner, base impulse and graph-safe trial
+        momentum operator, preconditioner, base impulse and trial
         reconstruction. The caller owns tangent refresh and must reprepare for
         every new accepted state, control, contact set or matrix revision.
         Only the ordinary non-differentiable assembled path is supported;
@@ -515,14 +509,12 @@ class SolverFEM(SolverBase):
         from .prepared_step import PreparedFEMStep
 
         PreparedFEMStep.check_supported(self)
-        if self.model.device.is_capturing:
-            raise RuntimeError("Prepare FEM mechanics before CUDA graph capture")
         if not hasattr(self, "_prepared_step"):
             self._prepared_step = PreparedFEMStep(self)
         return self._prepared_step.prepare(state_in, control, contacts, dt, external_forces)
 
     def refresh_preconditioner(self):
-        """Refresh the existing inverse blocks without invalidating CUDA graphs."""
+        """Refresh the preconditioner from the current matrix."""
         self._refresh_preconditioner()
 
     def rebuild_element_blocks(self, particle_q, dt, *, update_preconditioner=True):
@@ -571,10 +563,7 @@ class SolverFEM(SolverBase):
     ) -> None:
         """Write ``state_in.particle_f = h · Σf`` from all force terms."""
         if self._soft_surface_contacts is not None:
-            # update() (BVH refit) must be called by the caller before step()
-            # when using CUDA graphs — mesh.refit() goes through the C++ runtime
-            # and may not be captured.  _accumulate_forces is called inside the
-            # graph, so we only do the pure-GPU force evaluation here.
+            # The caller refits the surface BVHs before stepping.
             surface_contact_forces = self._soft_surface_contacts.eval_forces(
                 state_in.particle_q,
                 state_in.particle_qd,
@@ -585,9 +574,7 @@ class SolverFEM(SolverBase):
         else:
             surface_contact_forces = self._forces("surface")
 
-        # Accumulate in place: wp.array arithmetic allocates a fresh array per
-        # operand, and any allocation inside a captured CUDA graph is freed after
-        # capture while the graph keeps writing to it.
+        # Accumulate in place to avoid allocating a fresh array per operand.
         particle_f = state_in.particle_f
         particle_f.zero_()
         for term in (
@@ -665,20 +652,7 @@ class SolverFEM(SolverBase):
         """Recompute tet and/or hex Hessian BSR blocks from the current particle positions.
 
         Rebuilds every active element type's Hessian from the current deformation
-        gradient F.  Must be called outside a CUDA graph: ``bsr_set_from_triplets``
-        internally calls CUB ``DeviceRadixSort``, which allocates temporary
-        storage and cannot be captured.  Invoke from the frame loop before
-        ``wp.capture_launch``.
-
-        When a CUDA graph is active, pass ``update_preconditioner=False``.
-        ``bsr_set_from_triplets`` reuses the same ``A_bsr`` buffer (same GPU
-        pointer), so the captured graph reads the freshly written values.
-        ``preconditioner()`` allocates a *new* inv_diag buffer; reassigning
-        ``self.M_bsr`` drops the old object's refcount to zero, Python frees
-        it, and the graph accesses freed GPU memory.  Skipping the M update
-        keeps the captured pointer alive and valid.
-
-        Also refits the surface-contact BVHs if they were registered via
+        gradient F. Also refits the surface-contact BVHs if registered via
         :meth:`set_soft_surface_contacts`.
 
         Args:
@@ -705,12 +679,9 @@ class SolverFEM(SolverBase):
             values=self.bsr_values,
             prune_numerical_zeros=False,
         )
-        # block_diag refreshes in place (pointers stable) so it is safe even
-        # while a CUDA graph is active; other types reallocate M_bsr.
+        # block_diag refreshes in place; other types reallocate M_bsr.
         if update_preconditioner or self.preconditioner_type == "block_diag":
             self._refresh_preconditioner()
-        else:
-            self._project_tangent()
 
     def _rebuild_tet_blocks(self, *args, **kwargs) -> None:
         """Deprecated alias for :meth:`_rebuild_element_blocks`."""
@@ -719,7 +690,7 @@ class SolverFEM(SolverBase):
     def prepare_tetrahedral_updates(self, original_node_count: int) -> None:
         """Reserve persistent sparse connections for duplicated Tet4 basis nodes.
 
-        Call before capturing a physics graph. Pool node ``i`` must represent
+        Call before stepping. Pool node ``i`` must represent
         original node ``i % original_node_count``. Future tetrahedra may choose
         any reserved copy of their original corners; the incision geometry is
         not predefined. Unsupported new connections are rejected before matrix
@@ -734,8 +705,8 @@ class SolverFEM(SolverBase):
         if self._fixed_particles is not None:
             raise ValueError("Streaming topology is not supported with fixed_particle_indices")
         self._invalidate_differentiation()
-        if self.model.device.is_capturing or self._lin_solver is not None:
-            raise RuntimeError("Prepare tetrahedral updates before capturing or stepping the solver")
+        if self._lin_solver is not None:
+            raise RuntimeError("Prepare tetrahedral updates before stepping the solver")
         if self._streaming is not None:
             raise RuntimeError("Tetrahedral updates are already prepared")
         if self._component_scaling is not None:
@@ -752,7 +723,7 @@ class SolverFEM(SolverBase):
         exact solution and physical particle masses remain unchanged, while
         finite-budget Krylov iterations account for small separated pieces.
         Requires ``block_diag`` preconditioning. Call after preparing sparse
-        topology and before stepping or capturing a graph.
+        topology and before stepping.
 
         Labels must be uniform across every mechanically coupled component.
         They may change in place after a topology edit; publish the new masses
@@ -767,8 +738,8 @@ class SolverFEM(SolverBase):
         if self._fixed_particles is not None:
             raise ValueError("Component scaling is not supported with fixed_particle_indices")
         self._invalidate_differentiation()
-        if self.model.device.is_capturing or self._lin_solver is not None:
-            raise RuntimeError("Prepare component scaling before capturing or stepping the solver")
+        if self._lin_solver is not None:
+            raise RuntimeError("Prepare component scaling before stepping the solver")
         if self._component_scaling is not None:
             raise RuntimeError("Component scaling is already prepared")
         if self.preconditioner_type != "block_diag":
@@ -793,22 +764,19 @@ class SolverFEM(SolverBase):
         self._component_scaling.refresh()
 
     def refresh_tangent(self, particle_q: wp.array[wp.vec3], dt: float | None = None) -> None:
-        """Refresh element stiffness in place, with CUDA graph support.
+        """Refresh element stiffness in place.
 
-        Call once before capture to prepare the fixed sparse structure. Later
+        The first call prepares the fixed sparse structure. Later
         calls update its values without sparse sorting or reallocating matrix
-        buffers. Use ``preconditioner_type="block_diag"`` for captured calls.
-        Use :meth:`refresh_topology` after connectivity changes within existing
-        capacities. Construct a new solver if capacities or array storage change;
-        captured graphs remain tied to the original model arrays.
+        buffers. Use :meth:`refresh_topology` after connectivity changes within
+        existing capacities. Construct a new solver if capacities or array storage change.
 
         At unchanged timestep, only tetrahedral and hexahedral stiffness is
         refreshed. A changed timestep also rebuilds the mass, spring and
         triangle blocks. This is supported only for non-differentiable,
-        non-streaming solvers outside tapes and capture. Recapture any caller-
-        owned step graphs, whose kernel arguments retain the previous timestep.
+        non-streaming solvers outside tapes.
         The velocity-increment warm start is cleared when the timestep changes.
-        Surface-contact BVHs must still be refitted outside capture by the caller.
+        The caller must still refit surface-contact BVHs.
 
         Args:
             particle_q: Current particle positions [m], shape (particle_count,).
@@ -820,18 +788,15 @@ class SolverFEM(SolverBase):
             raise ValueError("refresh_tangent dt must be finite and positive")
         model = self.model
         changed_dt = dt != self.dt
-        capturing = model.device.is_capturing
         if changed_dt:
             if self.differentiable:
                 raise ValueError("Differentiable tangent refresh requires the construction timestep")
-            if differentiation.active_tape() is not None or capturing:
-                raise RuntimeError("Change the tangent timestep outside tapes and CUDA graph capture")
+            if differentiation.active_tape() is not None:
+                raise RuntimeError("Change the tangent timestep outside tapes")
             if self._streaming is not None:
                 raise ValueError("Streaming tangent refresh requires the construction timestep")
         if particle_q.shape != model.particle_q.shape or particle_q.device != model.device:
             raise ValueError("particle_q must match the model's particle shape and device")
-        if capturing and self.preconditioner_type != "block_diag":
-            raise RuntimeError("Captured tangent refresh requires the block_diag preconditioner")
         self._invalidate_differentiation()
         if self._fixed_particles is not None:
             self._fixed_particles.restore_positions(particle_q)
@@ -848,8 +813,6 @@ class SolverFEM(SolverBase):
             self.dx.zero_()
             self._build_constant_matrix(model, dt, particle_q=particle_q)
         if self._tangent_triplet_slots is None:
-            if capturing:
-                raise RuntimeError("Call refresh_tangent once before CUDA graph capture")
             # Include initially zero blocks: deformation can make them nonzero.
             self._rebuild_element_blocks(particle_q, dt)
             self._tangent_triplet_slots = wp.empty_like(self.bsr_rows)
@@ -866,7 +829,7 @@ class SolverFEM(SolverBase):
                 device=model.device,
             )
             # Sparse preparation may have replaced buffers held by an earlier
-            # iterative-solver functor. Warm it again before capturing a step.
+            # iterative-solver functor.
             self._lin_solver = None
             self._lin_solver_key = None
             self.dt = dt
@@ -911,20 +874,18 @@ class SolverFEM(SolverBase):
         *,
         element_sources: wp.array[wp.int32] | None = None,
     ) -> None:
-        """Refresh changed tetrahedral connectivity and masses between graph launches.
+        """Refresh changed tetrahedral connectivity and masses between steps.
 
         Particle and element capacities and the model's array pointers must
         remain unchanged. Update their contents in place, using zero material
         coefficients and valid node indices for unused tetrahedral slots. All
         updated rest poses must describe the reference geometry.
 
-        By default this sorts the new sparse structure outside capture. After
+        By default this sorts the new sparse structure. After
         :meth:`prepare_tetrahedral_updates`, it instead applies element deltas
-        to persistent GPU entries without sorting. Unchanged cached tangents
+        to persistent entries without sorting. Unchanged cached tangents
         are reused only at identical material, connectivity and positions.
-        Matrix, preconditioner, and iterative-solver storage remain valid for
-        an existing physics graph. Call only between completed graph
-        launches, on the same ordered stream. The caller owns validation and
+        The caller owns validation and
         transactional publication of new geometry and state.
 
         Args:
@@ -938,8 +899,6 @@ class SolverFEM(SolverBase):
         self._invalidate_differentiation()
         model = self.model
         dt = self.dt if dt is None else float(dt)
-        if model.device.is_capturing:
-            raise RuntimeError("refresh_topology must run outside CUDA graph capture")
         if self.preconditioner_type != "block_diag":
             raise ValueError("Persistent topology updates require the block_diag preconditioner")
         if dt != self.dt:
@@ -972,8 +931,6 @@ class SolverFEM(SolverBase):
             inputs=[self.bsr_rows, self.bsr_cols, self.A_bsr.offsets, self.A_bsr.columns, self._tangent_triplet_slots],
             device=model.device,
         )
-        if self._fixed_particles is not None:
-            self._fixed_particles._projected_key = None
         self._refresh_preconditioner()
         self.dv.zero_()
         self.dx.zero_()
@@ -1011,7 +968,6 @@ class SolverFEM(SolverBase):
             dt: Substep duration [s].
             external_forces: Optional additional nodal forces [N], shape
                 (particle_count,), dtype ``wp.vec3``, on the model device.
-                Persistent input storage is supported by CUDA graph capture.
         """
         self.validate_observables(observables, contacts)
         if not math.isfinite(dt) or dt <= 0.0:
@@ -1193,9 +1149,7 @@ class SolverFEM(SolverBase):
         Neo-Hookean elasticity produces; retaining it markedly reduces the
         CG iteration count.
 
-        The inverse-block buffer is allocated **once** and refreshed in place,
-        so the operator's device pointers stay valid for the lifetime of any
-        CUDA graph that captures a solve.
+        The inverse-block buffer is allocated once and refreshed in place.
         """
         if self.preconditioner_type != "block_diag":
             return preconditioner(self.A_bsr, ptype=self.preconditioner_type)
@@ -1220,15 +1174,11 @@ class SolverFEM(SolverBase):
     def _refresh_preconditioner(self) -> None:
         """Recompute the preconditioner from the current :attr:`A_bsr`.
 
-        For ``"block_diag"`` this writes in place, leaving ``M_bsr`` and its
-        device pointers untouched — safe to call every frame even while a CUDA
-        graph holds references to them.  Other types reallocate, so callers
-        must skip this while a graph is active.
+        ``"block_diag"`` updates in place; other types replace ``M_bsr``.
         """
         if self.preconditioner_type != "block_diag":
             self.M_bsr = preconditioner(self.A_bsr, ptype=self.preconditioner_type)
             self._lin_solver = None
-            self._project_tangent()
             return
 
         if self._streaming is not None:
@@ -1247,133 +1197,6 @@ class SolverFEM(SolverBase):
             device=self.model.device,
         )
 
-        self._project_tangent()
-        if self._fixed_particles is not None:
-            self._fixed_particles.gather_diagonal(self._pc_inv_diag)
-        self._refresh_chebyshev()
-
-    def _prepare_free_operator(self) -> bool:
-        """Make the operator of the free nodes follow the structure and storage of the matrix.
-
-        A host comparison while they are unchanged; a rebuild, outside capture, drops the
-        Krylov workspace that was bound to the operator before.
-
-        Returns:
-            True if the operator was rebuilt, which also projects the matrix values into it.
-        """
-        rebuilt = self._fixed_particles.prepare(self.A_bsr)
-        if rebuilt:
-            self._lin_solver = None
-            self._lin_solver_key = None
-            # Before any capture: the captured hold updates and projections then rebuild it.
-            self._fsai = self._make_fsai()
-        return rebuilt
-
-    def _project_tangent(self) -> None:
-        """Give the operator of the free nodes the matrix values just written.
-
-        Issued by whatever writes them, in the same body: a captured tangent refresh
-        projects in every replay, and no step does.
-        """
-        if self._fixed_particles is not None and not self._prepare_free_operator():
-            self._fixed_particles.project(self.A_bsr)
-            if self._fsai is not None:
-                self._fsai.build()
-
-    def _fused_compact(self, operator):
-        """Whether ``operator`` is the packed compact operator of a CUDA solve without gradients."""
-        fixed = self._fixed_particles
-        return (
-            fixed is not None
-            and fixed.compact_matrix is not None
-            and operator is fixed.compact_operator
-            and getattr(operator, "_packed_bsr_group_size", None) == 16
-            and self.model.device.is_cuda
-            and not self.differentiable
-            and not getattr(self.model, "requires_grad", False)
-            and differentiation.active_tape() is None
-        )
-
-    def _make_fsai(self):
-        """The block FSAI of a new compact matrix, built from its values; ``None`` off the fused compact solve."""
-        fixed = self._fixed_particles
-        if self.linear_solver_chebyshev_degree < 2 or not self._fused_compact(fixed.compact_operator):
-            return None
-        from .fsai import BlockFSAI  # noqa: PLC0415
-
-        try:
-            return BlockFSAI(fixed.compact_matrix, fixed.compact_half, fixed.free_world, fixed.solving)
-        except ValueError:
-            # A lower pattern wider than the largest FSAI tile keeps the Chebyshev preconditioner.
-            return None
-
-    def _chebyshev_preconditioner(self, operator, inverse_diagonal):
-        """Create or reuse a Chebyshev acceleration of the block-Jacobi inverse."""
-        from .chebyshev import ChebyshevJacobi  # noqa: PLC0415
-
-        operator = aslinearoperator(operator)
-        key = (
-            id(operator),
-            inverse_diagonal.ptr,
-            int(self.linear_solver_chebyshev_degree),
-            float(self.linear_solver_chebyshev_ratio),
-        )
-        instance = self._chebyshev_instances.get(key)
-        if instance is None:
-            if len(self._chebyshev_instances) >= 4:
-                self._chebyshev_instances.clear()
-            factory = ChebyshevJacobi
-            options = {}
-            fixed = self._fixed_particles
-            if self._fused_compact(operator) and inverse_diagonal is fixed.compact_diagonal:
-                from .fused_chebyshev import FusedPackedChebyshev  # noqa: PLC0415
-
-                factory = FusedPackedChebyshev
-                options = {
-                    "half": fixed.compact_half,
-                    "compact": True,
-                    "bound_source": (self.A_bsr, fixed.mask, self._pc_inv_diag),
-                    "row_world": fixed.free_world,
-                    "solving": fixed.solving,
-                }
-            instance = factory(
-                operator,
-                inverse_diagonal,
-                degree=int(self.linear_solver_chebyshev_degree),
-                ratio=float(self.linear_solver_chebyshev_ratio),
-                device=self.model.device,
-                **options,
-            )
-            self._chebyshev_instances[key] = instance
-            self._refresh_chebyshev()
-        return instance
-
-    def _refresh_chebyshev(self):
-        # The spectral bound always comes from the assembled matrix and its
-        # full-indexed inverse diagonal: the free-free blocks are identical in
-        # the compact formulation, so one bound serves every instance.
-        fixed = None if self._fixed_particles is None else self._fixed_particles.mask
-        for instance in self._chebyshev_instances.values():
-            instance.refresh(self.A_bsr, fixed=fixed, bound_diagonal=self._pc_inv_diag)
-
-    def _compact_jacobi(self, fixed):
-        operator = getattr(fixed, "compact_preconditioner", None)
-        if operator is None or operator.shape[0] != fixed.free.size:
-            count = fixed.free.size
-            diagonal = fixed.compact_diagonal
-
-            def compact_jacobi_mv(x, y, z, alpha, beta):
-                wp.launch(
-                    kernel=block_jacobi_mv_kernel,
-                    dim=count,
-                    inputs=[diagonal, x, y, z, wp.float32(alpha), wp.float32(beta)],
-                    device=self.model.device,
-                )
-
-            operator = LinearOperator((count, count), wp.vec3, self.model.device, compact_jacobi_mv)
-            fixed.compact_preconditioner = operator
-        return operator
-
     def _linear_workspace_key(self, operator, inverse, settings):
         """Cache only nondifferentiable CG scratch bound to stable storage.
 
@@ -1381,12 +1204,10 @@ class SolverFEM(SolverBase):
         interval and restores it afterward. Those levels need distinct Krylov
         functors, but not a fresh allocation every time a level returns.
         Tangent values may change in place; replacing their storage or the
-        fixed-particle operator must select a new workspace. During capture,
-        retain the workspace explicitly prepared by the graph's owner.
+        fixed-particle operator must select a new workspace.
         """
         if (
-            self.model.device.is_capturing
-            or self.differentiable
+            self.differentiable
             or getattr(self.model, "requires_grad", False)
             or differentiation.active_tape() is not None
             or self.solver_type != "cg"
@@ -1400,7 +1221,7 @@ class SolverFEM(SolverBase):
         def storage(array):
             return None if array is None else (array.ptr, array.shape, array.strides, array.dtype)
 
-        matrix, fixed = self.A_bsr, self._fixed_particles
+        matrix = self.A_bsr
         arrays = [
             matrix.offsets,
             matrix.columns,
@@ -1409,98 +1230,32 @@ class SolverFEM(SolverBase):
             self._normalized_rhs,
             self._normalized_increment,
         ]
-        if fixed is not None:
-            for name in ("compact_rhs", "compact_increment", "compact_diagonal"):
-                arrays.append(getattr(fixed, name, None))
-            compact = fixed.compact_matrix
-            if compact is not None:
-                arrays.extend((compact.offsets, compact.columns, compact.values))
         return (
             settings,
             id(operator),
             id(inverse),
-            None if fixed is None else id(fixed.compact_operator),
             matrix.nrow,
             matrix.ncol,
             matrix.nnz,
-            float(self.linear_solver_chebyshev_ratio),
             tuple(storage(array) for array in arrays),
         )
 
     def _linear_solver_settings(self, tolerance=None):
-        """Numerical settings shared by normal and captured solve workspaces."""
-        use_cuda_graph = (
-            self.linear_solver_use_cuda_graph
-            and self.linear_solver_check_every == 0
-            and self.model.device.is_cuda
-            and wp.is_conditional_graph_supported()
-        )
+        """Numerical settings shared by ordinary and prepared solves."""
         return (
             self.solver_type,
             self.linear_solver_maxiter,
             self.linear_solver_check_every,
             self.linear_solver_tolerance if tolerance is None else tolerance,
-            use_cuda_graph,
-            int(self.linear_solver_chebyshev_degree) if use_cuda_graph else 0,
-            bool(self.linear_solver_compact and use_cuda_graph),
         )
 
     def _make_linear_solver(self, operator, inverse, settings, *, rhs=None, increment=None):
         """Allocate persistent Krylov scratch without running a discarded solve."""
-        kind, maxiter, check_every, tolerance, use_cuda_graph, chebyshev_degree, compact = settings
-        standard = (
-            kind == "cg"
-            and inverse is self.M_bsr
-            and self.preconditioner_type == "block_diag"
-            and self._pc_inv_diag is not None
-            and self._streaming is None
-        )
-        fixed = self._fixed_particles
-        compact_solve = (
-            compact
-            and standard
-            and rhs is None
-            and increment is None
-            and fixed is not None
-            and getattr(fixed, "compact_operator", None) is not None
-            and operator is fixed.operator
-        )
-        chebyshev = None
-        if compact_solve:
-            fixed.gather_diagonal(self._pc_inv_diag)
-            operator = fixed.compact_operator
-            rhs, increment = fixed.compact_rhs, fixed.compact_increment
-            inverse = self._compact_jacobi(fixed)
-            if chebyshev_degree >= 2:
-                if self._fsai is None and not self.model.device.is_capturing:
-                    # The degree was set after the operator of the free nodes was made. The factor
-                    # is laid out from host copies of the matrix structure, so not inside a capture.
-                    self._fsai = self._make_fsai()
-                fsai = self._fsai if self._fused_compact(operator) else None
-                chebyshev = fsai or self._chebyshev_preconditioner(operator, fixed.compact_diagonal)
-                inverse = chebyshev.preconditioner
-        elif chebyshev_degree >= 2 and standard:
-            # Same matrix, right-hand side and stopping rule; only the SPD
-            # preconditioner improves. See chebyshev.py for the construction.
-            inverse = self._chebyshev_preconditioner(operator, self._pc_inv_diag).preconditioner
-        if (
-            standard
-            and fixed is None
-            and operator is self.A_bsr
-            and self.model.device.is_cuda
-            and not self.differentiable
-            and not getattr(self.model, "requires_grad", False)
-            and differentiation.active_tape() is None
-        ):
-            # Free bodies need the same packed product as constrained solves,
-            # without allocating a second matrix or identity gather/scatter.
-            # The persistent Krylov functor owns this wrapper; its workspace
-            # key already invalidates on replacement of A_bsr's storage.
-            operator = packed_aslinearoperator(self.A_bsr)
+        kind, maxiter, check_every, tolerance = settings
         solve = {"cg": cg, "bicgstab": bicgstab, "gmres": gmres, "cr": cr}.get(kind)
         if solve is None:
             raise ValueError(f"Invalid solver type: {kind}")
-        if self.model.device.is_cpu and kind == "cg":
+        if kind == "cg":
             operator = aslinearoperator(operator)
             if operator.batch_offsets is None:
                 scalar_count = 3 * self.model.particle_count
@@ -1523,16 +1278,12 @@ class SolverFEM(SolverBase):
             maxiter=maxiter,
             M=inverse,
             check_every=check_every,
-            # Warp 1.20 names this use_graph; True would also capture on the CPU, so it stays a bool that
-            # _linear_solver_settings only sets for CUDA devices with conditional graphs.
-            use_graph=use_cuda_graph,
+            use_graph=False,
             run=False,
         )
         # Callers pass M explicitly on every call; record the preconditioner
         # this workspace was built around so they apply the same one.
         functor.bound_preconditioner = inverse
-        functor.compact_solve = compact_solve
-        functor.bound_rhs = self._normalized_rhs if rhs is None else rhs
         return functor
 
     def implicit_integration(
@@ -1579,7 +1330,6 @@ class SolverFEM(SolverBase):
         inverse = self.M_bsr
         if self._fixed_particles is not None:
             self._fixed_particles.project_rhs(rhs)
-            self._prepare_free_operator()
             operator = self._fixed_particles.operator
         if self._component_scaling is not None:
             matrix = self.A_bsr if self._streaming is None else self._streaming.compact_matrix
@@ -1601,11 +1351,9 @@ class SolverFEM(SolverBase):
             device=model.device,
         )
         if self._fixed_particles is not None:
-            # Compact scatter writes free nodes only. A caller-provided guess
-            # must not leave a correction on stationary nodes in either view.
+            # A caller-provided guess must not move stationary nodes.
             self._fixed_particles.project_rhs(self.dx)
-        # Persistent functor: the one-shot solver functions allocate their scratch
-        # buffers on every call, which is not safe inside a captured CUDA graph.
+        # Reuse Krylov scratch instead of allocating it on every call.
         key = self._linear_solver_settings()
         workspace_key = self._linear_workspace_key(operator, inverse, key)
         if self._lin_solver is None:
@@ -1626,12 +1374,7 @@ class SolverFEM(SolverBase):
                 self._linear_workspaces.move_to_end(workspace_key)
             self._lin_solver, self._lin_solver_key = workspace, key
             self._linear_workspace_storage = workspace_key
-        compact = self._lin_solver.compact_solve
-        if compact:
-            self._fixed_particles.gather_solve_operands(self._normalized_rhs, self.dx)
-        result = self._lin_solver(b=self._lin_solver.bound_rhs, M=self._lin_solver.bound_preconditioner)
-        if compact:
-            self._fixed_particles.scatter_increment(self.dx)
+        result = self._lin_solver(b=self._normalized_rhs, M=self._lin_solver.bound_preconditioner)
         wp.launch(
             restore_displacement_increment,
             dim=model.particle_count,

@@ -7,9 +7,9 @@ solve of the FEM step, with Divide and Truncate self-contact, first on the
 uncut Baymax and then with cutting, faster than conjugate gradients, in code
 that stays small, as the base of a paper on fast cutting of soft bodies.
 
-What works, with its numbers, is in the [overview](overview.md). This page
-lists what does not, the most important first. Every figure was measured on
-one NVIDIA GB10 unless said otherwise.
+This is a historical list of limitations from the original development
+machine, not a benchmark of the Mac branch. See the [overview](overview.md)
+for the current implementation.
 
 ## 1. Cut-off pieces do not fall, land and lie
 
@@ -18,7 +18,7 @@ at every size, with and without self-contact. Dropped alone, a half of the
 body gets 0.57 to 0.66 of its free fall, a limb 0.3 to 0.6, a slab 0.1 to
 0.4 and a crumb 0 to 0.3: the crumbs hover. With self-contact the pieces on
 the body are slower still and do not come to rest (50 to 220 mm/s after 600
-frames). Nothing passes through the body or the floor. `soft_baymax_cg` lands
+frames). Nothing passes through the body or the floor. The `SolverFEM` reference landed
 every piece on time.
 
 The causes, each switched off and on again for the same pieces:
@@ -92,8 +92,8 @@ More on holds without self-contact is in the
 Nothing asks whether an update of the network lowered the objective, so the
 network can leave the balance. One test shows it:
 `tests.test_cut_example_neural.TestNeuralCutPipeline.test_a_hold_asked_under_the_floor_presses_with_its_limited_force`
-fails on the aarch64 development machine (residual 0.109 N on `cuda:0` and
-0.017 N on the CPU, where 0.01 N is allowed) and passes on the x86-64 runner
+fails on the aarch64 development CPU (residual 0.017 N, where 0.01 N is
+allowed) and passes on the x86-64 runner
 of the CI. Its outcome hangs on the last bit of an update, so it must not be
 marked as an expected failure.
 
@@ -133,15 +133,8 @@ obtained with them may be quoted.
   UI hidden the tools act but their markers are not drawn. The tools read
   `RendererGL._get_scene_viewport`, a private name of Newton: check it at
   every move of the Newton version.
-- On `cuda:0` the cutter refuses a stroke now and then with "Material node
-  reserve exhausted" (the second of two strokes three frames apart in 1 to 2
-  of 7 runs).
-- `network="auto"` falls back to the float32 kernels without a word where
-  tensor cores are not available.
 - The final check of the example (`--test`) passes for a body that never
   lands.
-- The CI installs no `train` extra, so the 51 tests of the trainer never run
-  there, and the README does not name that extra among the dependencies.
 - `SolverFEM` writes `state_in.particle_f` in its step, which Newton 1.9.0
   documents as an input: a force a caller writes there before the step is
   not applied. Newton's kinematic particles are neither refused nor read by

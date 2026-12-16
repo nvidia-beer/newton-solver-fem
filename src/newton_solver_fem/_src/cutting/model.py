@@ -112,7 +112,7 @@ class CutModel:
 
     Geometry and basis arrays remain device resident. ``build(capacity=...)``
     reserves a fixed tetrahedron capacity; ``update`` and ``copy_into`` preserve
-    the live model's array addresses so its simulation graph remains valid.
+    the live model's array addresses so existing operators remain valid.
     ``cut_fragment_count`` marks the active prefix, while ``tet_count`` is the
     fixed capacity. The base model contains only the reserved particle pool.
     """
@@ -127,6 +127,8 @@ class CutModel:
         poisson_ratio: float = 0.3,
         damping: float = 0.0,
     ):
+        if not base_model.device.is_cpu:
+            raise ValueError("CutModel requires a CPU model")
         if any(
             (base_model.tet_count, getattr(base_model, "hex_count", 0), base_model.tri_count, base_model.spring_count)
         ):
@@ -285,7 +287,7 @@ class CutModel:
     @staticmethod
     def _advance_revision(model):
         # Revisions belong to the destination, including rollback publication.
-        # Captured solves retain the old expected value and reject it.
+        # A stale contact snapshot must not match the new revision.
         model.cut_topology_revision += 1
         model.cut_topology_revision_device.fill_(model.cut_topology_revision)
 

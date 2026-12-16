@@ -1,21 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Free-body CG uses the same physical matrix through its packed CUDA product."""
+"""Free-body CG agrees with the dense physical system as the tangent changes."""
 
 import os
 import unittest
-from unittest.mock import patch
 
 import newton
 import numpy as np
 import warp as wp
 from test_fixed_particles import dense
-from warp.optim.linear import aslinearoperator
 
 from newton_solver_fem import SolverFEM
-from newton_solver_fem._src.solvers.fem import solver as solver_module
 
 
-class TestAllFreePackedSolver(unittest.TestCase):
+class TestAllFreeSolver(unittest.TestCase):
     def fixture(self, *, requires_grad=False, fixed=()):
         builder = newton.ModelBuilder(gravity=(0, 0, 0))
         for point in ((0, 0, 0), (0.125, 0, 0), (0, 0.125, 0), (0, 0, 0.125)):
@@ -48,72 +45,41 @@ class TestAllFreePackedSolver(unittest.TestCase):
         np.testing.assert_allclose(following.particle_q.numpy(), q + 0.002 * (v + increment.reshape(4, 3)), atol=2e-8)
         np.testing.assert_allclose(following.particle_qd.numpy(), v + increment.reshape(4, 3), atol=2e-7)
 
-    def test_free_solve_matches_dense_without_compact_storage(self):
-        model, solver, current, following, loads = self.fixture()
+    def test_free_solve_matches_dense_and_reuses_workspace(self):
+        _, solver, current, following, loads = self.fixture()
         current.particle_qd.assign(np.linspace(-0.02, 0.03, 12).reshape(4, 3))
         solver.refresh_tangent(current.particle_q)
         before = dense(solver.A_bsr).copy()
-        with patch.object(
-            solver_module, "packed_aslinearoperator", wraps=solver_module.packed_aslinearoperator
-        ) as wrap:
-            solver.step(current, following, None, None, 0.002, external_forces=loads)
-            self.assertEqual(wrap.call_count, int(model.device.is_cuda))
-            self.check_solution(solver, current, following)
-            workspace = solver._lin_solver
-            solver.step(current, following, None, None, 0.002, external_forces=loads)
-            self.assertIs(solver._lin_solver, workspace)
-            self.assertEqual(wrap.call_count, int(model.device.is_cuda))
+        solver.step(current, following, None, None, 0.002, external_forces=loads)
+        self.check_solution(solver, current, following)
+        workspace = solver._lin_solver
+        solver.step(current, following, None, None, 0.002, external_forces=loads)
+        self.assertIs(solver._lin_solver, workspace)
         self.assertIsNone(solver._fixed_particles)
-        self.assertFalse(solver._lin_solver.compact_solve)
         self.assertEqual(solver.linear_solver_maxiter, 80)
         self.assertEqual(solver.linear_solver_tolerance, 1e-6)
         np.testing.assert_array_equal(dense(solver.A_bsr), before)
 
-    def test_gradient_storage_does_not_use_full_matrix_packed_dispatch(self):
+    def test_gradient_storage_preserves_the_dense_solution(self):
         _, solver, current, following, loads = self.fixture(requires_grad=True)
-        with patch.object(
-            solver_module, "packed_aslinearoperator", wraps=solver_module.packed_aslinearoperator
-        ) as wrap:
-            solver.step(current, following, None, None, 0.002, external_forces=loads)
-            wrap.assert_not_called()
+        solver.step(current, following, None, None, 0.002, external_forces=loads)
         self.check_solution(solver, current, following)
 
-    def test_captured_live_tangent_matches_native_and_dense(self):
-        model, packed, current, following, loads = self.fixture()
-        if not model.device.is_cuda:
-            self.skipTest("Requires CUDA graph replay")
-        _, native, native_current, native_following, native_loads = self.fixture()
-        packed.refresh_tangent(current.particle_q)
-        native.refresh_tangent(native_current.particle_q)
-        packed.step(current, following, None, None, 0.002, external_forces=loads)
-        with patch.object(solver_module, "packed_aslinearoperator", side_effect=aslinearoperator):
-            native.step(native_current, native_following, None, None, 0.002, external_forces=native_loads)
-        with wp.ScopedCapture(device=model.device) as packed_capture:
-            packed.refresh_tangent(current.particle_q)
-            packed.step(current, following, None, None, 0.002, external_forces=loads)
-        with wp.ScopedCapture(device=model.device) as native_capture:
-            native.refresh_tangent(native_current.particle_q)
-            native.step(native_current, native_following, None, None, 0.002, external_forces=native_loads)
+    def test_live_tangent_matches_dense(self):
+        model, solver, current, following, loads = self.fixture()
         rest = model.particle_q.numpy()
         for scale in (1.0, -0.5, 2.0):
             q = rest.copy()
             q[2] += scale * np.array((0.002, -0.001, 0.001), dtype=np.float32)
             velocity = scale * np.linspace(-0.02, 0.03, 12).reshape(4, 3)
             force = scale * np.linspace(-0.03, 0.04, 12).reshape(4, 3)
-            for state in (current, native_current):
-                state.particle_q.assign(q)
-                state.particle_qd.assign(velocity)
-            for load in (loads, native_loads):
-                load.assign(force)
-            packed.velocity_increment.zero_()
-            native.velocity_increment.zero_()
-            wp.capture_launch(packed_capture.graph)
-            wp.capture_launch(native_capture.graph)
-            self.check_solution(packed, current, following)
-            self.check_solution(native, native_current, native_following)
-            np.testing.assert_array_equal(dense(packed.A_bsr), dense(native.A_bsr))
-            np.testing.assert_allclose(following.particle_q.numpy(), native_following.particle_q.numpy(), atol=2e-8)
-            np.testing.assert_allclose(following.particle_qd.numpy(), native_following.particle_qd.numpy(), atol=3e-7)
+            current.particle_q.assign(q)
+            current.particle_qd.assign(velocity)
+            loads.assign(force)
+            solver.velocity_increment.zero_()
+            solver.refresh_tangent(current.particle_q)
+            solver.step(current, following, None, None, 0.002, external_forces=loads)
+            self.check_solution(solver, current, following)
 
 
 if __name__ == "__main__":

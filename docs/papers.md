@@ -6,15 +6,15 @@
 | Sifakis, Der and Fedkiw, [Arbitrary Cutting of Deformable Tetrahedralized Objects (2007)](https://pages.cs.wisc.edu/~sifakis/papers/cutting.pdf), §3 | [LinearTetCut](../src/newton_solver_fem/_src/cutting/tetrahedral_cut.py) clips embedded material regions; [CutModel](../src/newton_solver_fem/_src/cutting/model.py) retains parent affine basis functions with duplicated nodes, fragment volume weights and barycentric mass integrals. |
 | Acharya and Hyde, [STA-FEM (2026)](https://arxiv.org/abs/2605.11673), §3.4 and Algorithm 1 | [StreamingTetAssembly](../src/newton_solver_fem/_src/solvers/fem/streaming.py) maintains additive element blocks under local topology changes. It adapts the element-assembly idea to reserved copies of basis nodes; it does not implement the paper's graph-Laplacian proxy or benchmark. |
 | Chen et al., [Divide and Truncate (2026)](https://arxiv.org/abs/2604.15513), §§3–5 | [CutSelfCollision](../src/newton_solver_fem/_src/cutting/self_collision.py) adapts separating-plane VT/EE bounds and the query-radius motion bound to the embedded cut boundary. One common mechanical displacement scale preserves its affine bindings; moving planes handle touching lips. The proposal still comes from `SolverFEM`, not VBD. Contact response combines [stabilized penalties](../src/newton_solver_fem/_src/cutting/contact_forces.py) with a [mass-weighted projection](../src/newton_solver_fem/_src/cutting/contact_projection.py) of sampled rows; it does not implement the paper's OGC response. No paper performance or unconditional nonpenetration claim is made. |
-| Zhou, Zhou, Cao, Macklin and Chen, [Neural Deformable Optimizer (2026)](https://zhoujingyu.com/nedo/), released code | [SolverNeuralSoftOptimizer](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/solver.py) ports the learned optimizer from cloth to Tet4 solids: the graph network with its carried step scale per axis, the adaptive predictor, the self-supervised training on the incremental potential and the fused FP16 inference. The potential, the floor, the detection, the inversion guard and the training scenes are this repository's. See the [mapping and the differences](#neural-deformable-optimizer-and-divide-and-truncate). No NeDO checkpoint is used and no paper result is claimed. |
+| Zhou, Zhou, Cao, Macklin and Chen, [Neural Deformable Optimizer (2026)](https://zhoujingyu.com/nedo/), released code | [SolverNeuralSoftOptimizer](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/solver.py) adapts the graph network, carried step scale per axis, adaptive predictor and self-supervised training on the incremental potential from cloth to Tet4 solids. The potential, floor, detection, inversion guard and training scenes are this repository's. See the [mapping and differences](#neural-deformable-optimizer-and-divide-and-truncate). No NeDO checkpoint is used and no paper result is claimed. |
 | Chen et al., [Divide and Truncate (2026)](https://arxiv.org/abs/2604.15513), §3.3, §3.5, Algorithms 2 and 3 | [DivideAndTruncate](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/contact/truncation.py) truncates the updates of the neural soft optimizer per vertex with division planes for boundary VT/EE pairs, a travel bound relative to a common translation and an inversion guard for tetrahedra. Divide and Project, rotational and animated degrees of freedom and the OGC response are not implemented. |
 
 ## Streaming assembly pseudocode to code
 
 | STA-FEM Algorithm 1 step | Current implementation |
 | --- | --- |
-| 1–2: initialize persistent connectivity and matrix state | [SolverFEM.prepare_tetrahedral_updates](../src/newton_solver_fem/_src/solvers/fem/solver.py) constructs `StreamingTetAssembly` before graph capture. It reserves candidate BSR connections for a finite pool of copied original nodes. Incision geometry itself is chosen at runtime. |
-| 4–5: receive edits and update connectivity | [LinearTetCut.propose*](../src/newton_solver_fem/_src/cutting/tetrahedral_cut.py) stages clipped geometry, [FragmentConnectivityGPU.launch](../src/newton_solver_fem/_src/cutting/fragment_connectivity_gpu.py) identifies separated basis regions, and [CutModel.update](../src/newton_solver_fem/_src/cutting/model.py) writes the accepted topology/masses. Capacity checks precede publication. |
+| 1–2: initialize persistent connectivity and matrix state | [SolverFEM.prepare_tetrahedral_updates](../src/newton_solver_fem/_src/solvers/fem/solver.py) constructs `StreamingTetAssembly`. It reserves candidate BSR connections for a finite pool of copied original nodes. Incision geometry itself is chosen at runtime. |
+| 4–5: receive edits and update connectivity | [LinearTetCut.propose*](../src/newton_solver_fem/_src/cutting/tetrahedral_cut.py) stages clipped geometry and resolves fragment connectivity to identify separated basis regions. [CutModel.update](../src/newton_solver_fem/_src/cutting/model.py) writes the accepted topology and masses. Capacity checks precede publication. |
 | 6–15: increment only affected contributions | [StreamingTetAssembly.update](../src/newton_solver_fem/_src/solvers/fem/streaming.py) stages changed elements; `_remove_elements`, `_reuse_blocks`, and `_add_elements` subtract cached old blocks and add new ones. This corresponds to §3.4's additive element extension, **not** Algorithm 1's six-edge multiplicity thresholding. |
 | 16: finalize the sparse operator | [_compact_rows](../src/newton_solver_fem/_src/solvers/fem/streaming.py), `_map_compact_slots`, and `_restore_matrix` assemble active rows into persistent storage; mass terms and the block-diagonal preconditioner are refreshed. |
 | 17: solve the current system | [SolverFEM.implicit_integration](../src/newton_solver_fem/_src/solvers/fem/solver.py) runs the existing sparse Krylov solve. No dense inverse, Cholesky rank update or Woodbury solve is added. |
@@ -25,25 +25,6 @@ unchanged blocks are reused only when those inputs agree. Tests in
 maintained matrix with a full rebuild. This verifies the implemented sparse
 update, not the paper's full fracture/refinement/merge performance results.
 See [method](method.md) for time integration and differentiation scope.
-
-## Sparse preconditioning
-
-[chebyshev.py](../src/newton_solver_fem/_src/solvers/fem/chebyshev.py) implements
-fixed-coefficient Chebyshev semi-iteration of the block-Jacobi splitting as an
-SPD CG preconditioner. `_block_gershgorin` computes two global spectral bounds;
-`_chebyshev_coefficients` constructs the polynomial, and `matvec` applies it.
-[fused_chebyshev.py](../src/newton_solver_fem/_src/solvers/fem/fused_chebyshev.py)
-fuses its sparse product/vector update and stores a symmetrically scaled half
-copy for preconditioning only.
-
-[fsai.py](../src/newton_solver_fem/_src/solvers/fem/fsai.py) implements the block
-factorized sparse approximate inverse construction associated with Kolotilina
-and Yeremin: local Cholesky solves obtain the last block row of each inverse
-factor, and two sparse products apply $G^T G$. It uses the existing lower
-sparsity pattern, bounded GPU tiles, and symmetric rounded factor storage.
-The outer Krylov solve still uses the float32 FEM matrix; these preconditioners
-preserve `SolverFEM` time integration. See [method](method.md)
-for equations, fallback paths and derivative scope.
 
 ## Displacement coordinates
 
@@ -75,8 +56,9 @@ updates with Divide and Truncate (DAT). Two sources were used:
   `nedo/collision/separators.py`.
 
 [Method](method.md#neural-soft-optimizer) gives the equations as implemented.
-All modules are in `src/newton_solver_fem/_src/solvers/neural_soft_optimizer/`: the solver at its top, the two
-networks in `inference/`, the trainer and its torch module in `training/`, the self-contact in `contact/`.
+All modules are in `src/newton_solver_fem/_src/solvers/neural_soft_optimizer/`:
+the solver at its top, CPU Warp and MLX inference in `inference/`, optional
+Metal physics in `metal/`, training in `training/` and Warp contact in `contact/`.
 
 ### NeDO code to code
 
@@ -84,20 +66,18 @@ networks in `inference/`, the trainer and its torch module in `training/`, the s
 | --- | --- | --- |
 | `nedo/nn/network.py`: `LearnedOptimizer`, `MeanGraphBlock`, `node_features`, `soft_clip`, `free_rms`, `scale_controller` | `ReferenceNetwork` with the kernels `_gradient_rms`, `_features`, `_layer_norm`, `_neighbour_mean`, `_step_scale` and `_update` in [network.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/inference/network.py); `NetworkDeclaration.bundled` in [declaration.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/declaration.py) | Same nine features, soft clip at 10, layers and scale increment $2\tanh(z/2)-1$, as Warp kernels in FP32. The layers are declared as stages of steps, which the kernels read; NeDO's network is the bundled family, with NeDO's parameter names and shapes. |
 | `MeshGraph`; `NormalizeBackward`, `NormalizePackedBackward` | `mesh_neighbours` in network.py; `TorchNetwork` and `NormalizeBackward` in [torch_network.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/training/torch_network.py) | Neighbours are the tetrahedron edges. The trained torch module is built from the declaration and takes the episodes of a batch packed one after the other; one `NormalizeBackward` gives the gradient of every episode unit length, at the direction over its vertices and at the scale increment over its three axes. |
-| `nedo/nn/fused.py`: `fused_reduce`, `fused_encode`, `fused_update`, `fused_finish`, `_pack_weight`, `_pack_bias`, `FusedOptimizer` | The stages of `NetworkDeclaration.bundled`, the kernels `_gradient_statistics`, `_scale_hidden` and `_step` and `TensorCoreNetwork` in [tensor_core_network.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/inference/tensor_core_network.py); the pieces `layer_norm`, `store_rows`, `neighbour_mean` and `pool_rows` of [tensor_cores.cuh](../src/newton_solver_fem/_src/tensor_cores/tensor_cores.cuh), from which [stage.py](../src/newton_solver_fem/_src/tensor_cores/stage.py) writes the kernel of each stage; `float16`, `weight_records`, `column_records` in [native.py](../src/newton_solver_fem/_src/tensor_cores/native.py); `_stages` in tensor_core_network.py, which folds the LayerNorms | NeDO's split at the neighbour mean, FP16 weights and activations, pooled sum in $2^{-32}$ fixed point. The layers per vertex are one generated CUDA kernel per stage, two for NeDO's network at depth 1, that Warp compiles and launches, in place of Triton; statistics of the gradient, features, scale head and step are Warp kernels. |
 | `nedo/state.py`: `History` | Buffers of the solver for the last gradient, the last update and the step scale; `INITIAL_LOG_SCALE`, `MIN_LOG_SCALE` | Start scale $10^{-4}$ m, or the solver's cap of the scale where that is lower; floor $-20$. |
 | `nedo/solver/solver.py`: `_predict_step`, `Solver.prepare` | `_predict` in [solver.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/solver.py), `IncrementalPotential.begin_step` | Adaptive predictor, here along any gravity direction and with a drop that fades below half of gravity. |
 | `Solver.iterate`, `Solver.accept`, `Solver.clamp_log_scale`, `Solver._truncate`, `Solver.finish` | `SolverNeuralSoftOptimizer.step` with `_propose`, `_accept_projection`, `_accept_update`; `IncrementalPotential.finish_step` | Same order of gradient, network, truncation and acceptance; same cap $\ln(\gamma r_q/2)$ on the step scale. |
-| `nedo/solver/graph.py`: `IterationGraph`, `_accept`, `_check_capacity` | The caller's `wp.ScopedCapture` around `step`; detection as a `wp.capture_if` node; `contact_overflow()`, `pair_list_overflow()` | No resident graph object and no regrowth of pair buffers. |
 | `nedo/energy/tet.py`: `_tet_energy`, `_tet_gradient`, `TetEnergy`; `nedo/energy/kernels.py`: `vertex_gradient`, `trajectory_total_energy` | `_corner_gradients`, `_nodal_gradient`, `_elastic_energy`, `_nodal_energy` of `IncrementalPotential` in [energy.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/energy.py) | Another density and another layout; see the differences. |
 | `nedo/energy/contact.py`: `contact_potential`; `nedo/energy/kernels.py`: `cloth_vt_gradient`, `cloth_ee_gradient`, `_scatter_contact_gradient` | `_normal_load`, `_add_pushes`, `_add_gradient` of `SelfContactPenalty` in [self_contact.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/contact/self_contact.py) | Gradient of the cubic penalty $k(r_c-d)^3/(3r_c)$; the energy itself is not evaluated. The pushes on a vertex are summed in integers, where NeDO scatters with atomic additions. `friction_work` is not ported. |
 | `nedo/collision/topology.py`: `contact_filter_keys`; `nedo/collision/hash.py`: `_add_rest_exclusions` | `ContactSurface` in [surface.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/contact/surface.py) | Ring filter and rest exclusion, with rings counted on the edge graph of the tetrahedra. |
 | `nedo/collision/hash.py`: `GridQuery`, `SurfaceDetector` | `SurfaceContactDetector` in [detection.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/contact/detection.py) | Replaced: two refitted `wp.Bvh`, fixed rows and one flat list of the pairs of the rows instead of a hash grid with flat pair buffers. |
 | `nedo/collision/separators.py`: `separation_eps`, `vt_separator`, `ee_separator`, `division_plane`, `plane_truncation_t`, `_pair_eps`, `vt_division_plane`, `ee_division_plane` | `_vt_separator`, `_ee_separator`, `_division_point`, `plane_truncation_t`, `pair_separation_eps`, `vt_division_plane`, `ee_division_plane` in [separators.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/contact/separators.py) | Same rules, same constants. `pair_separation_eps` holds both `separation_eps` and `_pair_eps`. |
 | `nedo/collision/dat.py`: `DAT.project`, `_init_projection`, `_vt_truncate`, `_ee_truncate`, `_apply_truncation` | `DivideAndTruncate.project` with `_relative_displacement`, `_truncate_pairs`, `_apply` in [truncation.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/contact/truncation.py) | Same fractions and the same ray and ball rule; frame, travel and inversion guard differ. |
-| `nedo/train/runner.py`: `learning_rate`, `contact_scale`, `build_optimizers`, `train` | `TrainingConfig.learning_rate`, `TrainingConfig.stiffness_scale`, `Trainer`, `Trainer.step` in [training.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/training/training.py); [example_train_neural_soft_optimizer.py](../src/newton_solver_fem/examples/example_train_neural_soft_optimizer.py); `PoolNetwork` in torch_network.py | Half cosine $10^{-4}$ to $10^{-7}$, weight decay $10^{-6}$, `torch.optim.Muon` with `match_rms_adamw` on the hidden weight matrices and `torch.optim.AdamW` on the rest, the summed gradients divided by the batch size, as in NeDO. |
+| `nedo/train/runner.py`: `learning_rate`, `contact_scale`, `build_optimizers`, `train` | `TrainingConfig.learning_rate`, `TrainingConfig.stiffness_scale`, `Trainer`, `Trainer.step` in [training.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/training/training.py); `PoolNetwork` in torch_network.py | Half cosine $10^{-4}$ to $10^{-7}$, weight decay $10^{-6}$, `torch.optim.Muon` with `match_rms_adamw` on the hidden weight matrices and `torch.optim.AdamW` on the rest, the summed gradients divided by the batch size, as in NeDO. |
 | `nedo/train/pool.py`: `horizons`, `EpisodePool.new_episode`, `accept_many` | `TrainingConfig.active_horizons`, `draw_horizon`, `Episode`, `Trainer.reset_pool` | Pool of 12, horizons 1 to 128 with unlocking, window and caps. |
-| `nedo/train/batch.py`: `TrainingBatch.iterate_and_backward`, `_TotalEnergy`, `_StaticGraphBucket.backward` | `Trainer.step`, `Episode.evaluate`, `PoolNetwork.backward` | The loss is the potential after the update; its analytic gradient, evaluated in Warp kernels, is the upstream gradient of `update.backward`. The arrays of the pool reach torch through `wp.to_torch` without a copy. |
+| `nedo/train/batch.py`: `TrainingBatch.iterate_and_backward`, `_TotalEnergy` | `Trainer.step`, `Episode.evaluate`, `PoolNetwork.backward` | The loss is the potential after the update; its analytic gradient, evaluated in Warp kernels, is the upstream gradient of `update.backward`. The arrays of the pool reach torch through `wp.to_torch` without a copy. |
 | `train.yaml`; `nedo/model.py`: `Model.edge_ratios` | Defaults of `TrainingConfig`; `Episode.finish_time_step` | Batch 8, budgets 10, 20 and 30, ramp from 1/300 over 100,000 steps, edge ratio 4 on 5 % of the edges, training without DAT. |
 
 ### DAT paper to code
@@ -111,11 +91,11 @@ networks in `inference/`, the trainer and its torch module in `training/`, the s
 | §3.4, Eq. 17: Divide and Project | Not implemented | |
 | §3.5, Fig. 4: inversion constraint | `_truncate_tetrahedra` | The four planes of a vertex against its opposite face, as in the paper, and three pairs of opposite edges, which the paper does not have. |
 | §3.6, Eq. 18–20 and Algorithm 1; §3.7: rotational and animated degrees of freedom | Not ported | |
-| Algorithm 2, lines 2–7: planes and `atomic_min` | `_truncate_pairs` | On CUDA one thread per pair of the detector's list, as in the paper, up to 262,144 threads, which share a longer list; one thread per detector row where the list is incomplete. |
+| Algorithm 2, lines 2–7: planes and `atomic_min` | `_truncate_pairs` | Limits are reduced over the detector's pair list, or over the rows if the list is incomplete. |
 | Algorithm 2, lines 8–12: bound $0.5\gamma_rr_q$ | `_apply`, `DivideAndTruncate.travel_radius` | The bound holds for the travel summed since the last detection, relative to the common translation, and for boundary vertices only. |
 | Eq. 16 and Algorithm 2 for surface points that are not degrees of freedom | `EmbeddedDivideAndTruncate` with `_limit_proxy` and `_truncate_proxy_pairs` in [embedded_contact.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/contact/embedded_contact.py) | Not in the paper. On a cut body the planes of §3.3 are placed between contact proxies $s_j=\sum_kw_{jk}q_k$ and the fractions go to the nodes: with $A_j$ the weighted sum of the positive approaches of the nodes of a proxy and $\rho_j$ its room, every approaching node keeps at most $\gamma\rho_j/A_j$ when $A_j>\rho_j$. For a proxy bound to one node this is `plane_truncation_t`. The bound $0.5\gamma_rr_q$ holds for the nodes that support a proxy. See [Method](method.md#self-contact-of-a-cut-body). |
 | Algorithm 3: simulation step | `SolverNeuralSoftOptimizer.step` | The network replaces the solver iteration; iterates are committed after every truncation. |
-| §4.1: detection once every 5 iterations; $r_c\approx0.2$ mm, $r_q=1.5r_c$ | `wp.capture_if` on `DivideAndTruncate.refresh`; `SelfContact` | Detection when a boundary vertex has used its travel. Defaults $r_q=10$ mm and $r_c=1.5$ mm, with $r_c\le(1-\gamma)r_q$ enforced. |
+| §4.1: detection once every 5 iterations; $r_c\approx0.2$ mm, $r_q=1.5r_c$ | `DivideAndTruncate.refresh`; `SelfContact` | Detection when a boundary vertex has used its travel. Defaults $r_q=10$ mm and $r_c=1.5$ mm, with $r_c\le(1-\gamma)r_q$ enforced. |
 
 ### Deliberate differences
 
@@ -194,50 +174,19 @@ networks in `inference/`, the trainer and its torch module in `training/`, the s
   to eight times. The gravity drop of the solver is multiplied by
   $\min(1,s/0.5)$, where $s$ is the share of the gravity acceleration that
   the previous step added to the damped inertia of the vertex. In VBD and in
-  NeDO the drop follows the measured acceleration down to zero; at two
-  substeps per frame of five iterations each, the default of
-  `soft_baymax_neural`, that
-  drop repeated from step to step what the iterations had moved the lightest
-  vertices and kept the body from coming to rest in 10 of 33 runs with
-  self-contact. With the factor all 33 came to rest; at some other numbers of
-  substeps and iterations not every run did
+  NeDO the drop follows the measured acceleration down to zero. In
+  `soft_baymax_neural` the extra factor limits feedback from the previous
+  step. It does not guarantee convergence
   ([Predictor and network](method.md#predictor-and-network)).
-- **Fused inference.** NeDO's design is kept: its split of the network at
-  the neighbour mean into fused kernels, FP16 weights and stored activations
-  with FP32 sums and an FP32 scale head, the second and the output LayerNorm
-  folded into the layers behind them, the root mean square of the gradient
-  taken relative to its peak, the wide perceptron in chunks of 64 hidden
-  units, a neighbour table whose unused slots name a row of zeros, and the
-  pooled sum as $2^{-32}$ fixed-point integers added atomically. This
-  repository's own: the network is declared in Python as stages of steps,
-  two stages for the bundled weights, and the kernels of those are CUDA code
-  that is written from generic pieces
-  and that Warp compiles and launches, without Triton or torch; the matrix
-  products are the tensor-core instruction `mma.sync` (m16n8k16, FP16
-  operands, FP32 sums) written out, with one warp owning 16 rows, the sums of
-  one product serving as the operand of the next without an exchange between
-  lanes, and the weights stored per lane in the order of the products; the
-  pooled sum is spread over 16 copies. The statistics of the gradient, the
-  features, the scale head and the step are Warp kernels around the
-  stages, whose sums are FP32 sums per block added in a fixed order, so that
-  an evaluation repeats bit for bit; they read the solver's Warp buffers
-  directly instead of a staged copy of the gradient and zero the fixed rows
-  in `_step`. The FP16 weights are rounded once in NumPy from parameters
-  folded in float64. All are launched like any Warp kernel, so one
-  `wp.ScopedCapture` holds network and physics. Declarations and devices
-  that the kernels do not serve run the network as FP32 Warp kernels. The
-  matrix products, the layout of a warp, the records of the weights and the
-  generator of a stage are a package of their own, in which a perceptron for
-  any Warp array of rows is declared as well
-  ([Networks on tensor cores](method.md#networks-on-tensor-cores)).
 - **Metal inference.** Ofir Ozeri's [NeDO-Metal](https://github.com/eDeveloperOZ/NeDO-Metal/tree/6322482),
   `two_layers/garment_network.py`, supplies the SIMD LayerNorm and residual
   pattern (`_normalize`), neighbour gathering (`_neighbour_mean`) and two-pass
   pooling (`_pool_rows`, `_pool_blocks`) in
   [metal_network.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/inference/metal_network.py).
-  The neighbour kernel uses the solver's tetrahedral CSR graph; `_predict`
-  applies this repository's inputs, fixed-vertex rules, and weights using MLX
-  dense layers. No cloth forces, geometry or weights were ported.
+  The neighbour kernel uses the solver's tetrahedral CSR graph.
+  `MetalNetwork.evaluate_mlx` applies this repository's inputs, fixed-vertex
+  rules, and weights using MLX dense layers. `evaluate` wraps that computation
+  for bound Warp buffers. No cloth forces, geometry or weights were ported.
   With this backend, large surfaces use the CPU `_detect_cpu` and
   `_pack_rows` kernels in `detection.py` for the same two BVHs and filters.
   The parallel reductions in `parallel.py` and `self_contact.py` combine
@@ -245,19 +194,23 @@ networks in `inference/`, the trainer and its torch module in `training/`, the s
   equations.
 - **Metal physics.** The optional
   [GPU step](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/metal/step.py)
-  runs this package's Tet4 adaptation of the NeDO loop. `MetalEnergy`
+  follows `SolverNeuralSoftOptimizer.step`. `MetalStep.step` gathers the active
+  Newton rows, predicts positions, and publishes the final state and history.
+  `MetalStep._solve` projects the predictor and runs each learned iteration:
+  `_evaluate_gradient`, `evaluate_mlx`, final-iteration cut corrections, then
+  `_project`. The history stores the displacement accepted by projection.
+  `MetalEnergy`
   evaluates the incremental potential gradient and cut corrections;
   `MetalDetector` and `MetalPenalty` replace the Warp pair search and
   contact gradient. `MetalProjection.project` implements the DAT relative
   travel rule and `planes.py` supplies the VT/EE separators. The embedded
   proxy limits and seven-pair tet guard are this package's extensions.
   These physics kernels are not part of Ofir's inference port.
-- **Declared network.** NeDO's network is one torch module and its fused
-  kernels are written for that module. Here the layers are one declaration,
-  stages of steps, which the FP32 kernels and the tensor-core kernels both
-  read, from which the trained torch module is built and which the weights
-  file carries: a network of other layers is a new declaration, is trained
-  by the same trainer and runs through the same Warp kernels
+- **Declared network.** The weights file carries a declaration of the
+  network's stages. Both the FP32 Warp kernels and the PyTorch training
+  module use this declaration, so the same trainer and CPU solver can run
+  networks with different layers. Metal inference requires the bundled
+  architecture
   ([A variant of the network](method.md#a-variant-of-the-network)).
 - **Training.** The stiffness ramp of an episode is fixed when the episode is
   drawn; NeDO applies it at every step. A time step of training starts from
@@ -272,15 +225,14 @@ networks in `inference/`, the trainer and its torch module in `training/`, the s
   `.npz` that stores the pool beside the network and the optimizers, so that
   a resumed run continues every episode where it was. The trained weights of
   this package
-  come from the example `train_neural_soft_optimizer`; no NeDO checkpoint is
+  were trained from scratch for the Baymax scene; no NeDO checkpoint is
   bundled or required.
 
 ### Not ported
 
 Cloth membrane, bending and stitch energies; contact with body meshes and
-joints; friction; batched worlds and the resident iteration graph with
-regrowth of the pair buffers; Morton reordering of vertices; the static-graph
-training buckets; Divide and Project (§3.4), rotational (§3.6) and animated
+joints; friction; batched worlds; regrowth of the pair buffers; Morton
+reordering of vertices; Divide and Project (§3.4), rotational (§3.6) and animated
 (§3.7) degrees of freedom and the OGC contact response of the DAT paper. No
 performance or accuracy result of either paper is claimed for this
 implementation.

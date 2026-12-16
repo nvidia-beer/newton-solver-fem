@@ -10,7 +10,7 @@ The spherical cutter still subtracts only its swept volume from actual material.
 import numpy as np
 import warp as wp
 
-from .fragment_device import FragmentArrays
+from .fragment_device import FragmentArrays, cpu_device
 
 
 @wp.func
@@ -132,7 +132,7 @@ def _follow(
 
 
 class TetrahedralTunnelGuide:
-    """GPU cell-boundary queries with a four-node guide between edits.
+    """Cell-boundary queries with a four-node guide between edits.
 
     ``next_boundary`` returns the nearest boundary strictly beyond ``epsilon``
     meters. ``distance`` follows that same moving face and returns a signed
@@ -142,8 +142,8 @@ class TetrahedralTunnelGuide:
     def __init__(self, device=None, *, epsilon=1.0e-6):
         if not np.isfinite(epsilon) or epsilon <= 0:
             raise ValueError("Guide epsilon must be positive and finite")
-        self.device, self.epsilon = wp.get_device(device), float(epsilon)
-        self.block_dim = 256 if self.device.is_cuda else 1
+        self.device, self.epsilon = cpu_device(device), float(epsilon)
+        self.block_dim = 1
         self.origin, self.direction = (wp.zeros(1, dtype=wp.vec3d, device=self.device) for _ in range(2))
         self._cached_origin = self._cached_direction = None
         self.result = wp.zeros(1, dtype=wp.float64, device=self.device)
