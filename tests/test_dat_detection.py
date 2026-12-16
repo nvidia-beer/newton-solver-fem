@@ -15,6 +15,8 @@ from unittest import mock
 import numpy as np
 import warp as wp
 
+from newton_solver_fem._src.geometry.collision_groups import vertex_groups
+from newton_solver_fem._src.solvers.neural_soft_optimizer.contact import detection
 from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.detection import (
     _BOX_BUFFER,
     _PAIR_CAPACITY,
@@ -125,6 +127,53 @@ def _other_device():
 
 
 class TestSurfaceContactDetector(unittest.TestCase):
+    def test_grouped_trees_keep_cross_component_contacts_after_refit(self):
+        rest, tetrahedra = _two_blocks()
+        surface = ContactSurface(tetrahedra, rest, filter_rings=2, device=DEVICE)
+        groups = vertex_groups(surface.vertex_count, surface.edges.numpy())
+        active_groups = np.unique(groups[surface.vertices.numpy()])
+        self.assertEqual(len(active_groups), 2)
+        for primitive in (surface.faces.numpy(), surface.edges.numpy()):
+            np.testing.assert_array_equal(groups[primitive], np.repeat(groups[primitive[:, :1]], primitive.shape[1], 1))
+        x = wp.array(rest.astype(np.float32), dtype=wp.vec3, device=DEVICE)
+        for constructor in ("sah", "median", "lbvh"):
+            for capacity in (3, 128):
+                with self.subTest(constructor=constructor, capacity=capacity):
+                    options = dict(vt_capacity=capacity, ee_capacity=capacity, bvh_constructor=constructor)
+                    grouped = SurfaceContactDetector(surface, 0.016, **options)
+                    with mock.patch.object(detection, "vertex_groups", return_value=np.zeros_like(groups)):
+                        reference = SurfaceContactDetector(surface, 0.016, **options)
+                    np.testing.assert_array_equal(grouped._face_groups.numpy(), groups[surface.faces.numpy()[:, 0]])
+                    np.testing.assert_array_equal(grouped._edge_groups.numpy(), groups[surface.edges.numpy()[:, 0]])
+                    grouped.detect(x)
+                    graph = None
+                    if wp.get_device(DEVICE).is_cuda:
+                        with wp.ScopedCapture(device=DEVICE) as capture:
+                            grouped.detect(x)
+                        graph = capture.graph
+                    # A component leaves its original subtree's location, then returns through the other body.
+                    for offset in (0.0, 1.0, -0.05, 0.0):
+                        positions = rest.astype(np.float32).copy()
+                        positions[groups == active_groups[1], 0] += offset
+                        x.assign(positions)
+                        grouped.overflow.zero_()
+                        reference.overflow.zero_()
+                        if graph is None:
+                            grouped.detect(x)
+                        else:
+                            wp.capture_launch(graph)
+                        reference.detect(x)
+                        self.assert_same_rows(grouped, reference)
+                        np.testing.assert_array_equal(grouped.overflow.numpy(), reference.overflow.numpy())
+                        self.assert_list_holds_the_rows(grouped)
+                        listed = _listed(grouped)
+                        vt = listed[listed[:, 0] >= 0]
+                        cross = groups[vt[:, 0]] != groups[surface.faces.numpy()[vt[:, 1], 0]]
+                        if offset == 0.0:
+                            self.assertGreater(np.count_nonzero(cross), 0)
+                        if offset == 1.0:
+                            self.assertEqual(np.count_nonzero(cross), 0)
+
     def assert_pairs_match_reference(self, surface, x, radius, least_pairs, capacities=(128, 128)):
         """Check a detection at ``x`` against the float64 distances of all pairs; returns its detector."""
         detector = SurfaceContactDetector(surface, radius, vt_capacity=capacities[0], ee_capacity=capacities[1])

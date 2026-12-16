@@ -47,7 +47,8 @@ ACTIVE = int(newton.ParticleFlags.ACTIVE)
 LEFT, MIDDLE, RIGHT, ESCAPE = 1, 2, 4, 65307
 PYGLET = types.SimpleNamespace(
     window=types.SimpleNamespace(
-        mouse=types.SimpleNamespace(LEFT=LEFT, MIDDLE=MIDDLE, RIGHT=RIGHT), key=types.SimpleNamespace(ESCAPE=ESCAPE)
+        mouse=types.SimpleNamespace(LEFT=LEFT, MIDDLE=MIDDLE, RIGHT=RIGHT),
+        key=types.SimpleNamespace(ESCAPE=ESCAPE),
     ),
     event=types.SimpleNamespace(EVENT_HANDLED=True),
 )
@@ -607,13 +608,52 @@ class TestSoftBaymaxMouse(unittest.TestCase):
             edge = [pixel(corner) for corner in example.screen_cut.consume()[0, :2]]
             np.testing.assert_allclose(edge, ((500.0, 500.0), (506.0, 500.0)), atol=1.0e-6)
 
-            # The sphere starts eight pixels wide on the screen.
+            # The sphere keeps its configured physical radius; only its outline is projected.
             example.set_cutter_mode("sphere")
             self.assertTrue(window.dispatch("on_mouse_press", *belly, LEFT, 0))
             sphere = example.screen_sphere
+            self.assertEqual(sphere.radius, example.args.sphere_radius)
             _, radius = project_sphere_marker(viewer.camera, sphere.center, sphere.radius, SCENE[2:])
             self.assertAlmostEqual(2.0 * radius, 8.0, places=3)
             sphere.cancel()
+
+            # Resize gestures only preview, even as the example processes tool input between drag events.
+            for mode in ("sphere", "cylinder"):
+                example.set_cutter_mode(mode)
+                tool = getattr(example, f"screen_{mode}")
+                original_radius = tool.radius
+                with (
+                    mock.patch.object(example, "cut_sphere") as cut_sphere,
+                    mock.patch.object(example, "cut_cylinder_ray") as cut_cylinder,
+                    mock.patch.object(example, "_next_sphere_boundary") as boundary,
+                ):
+                    self.assertTrue(window.dispatch("on_mouse_press", *belly, LEFT, 0))
+                    center, direction = tool.center.copy(), tool.direction.copy()
+                    self.assertTrue(window.dispatch("on_mouse_drag", belly[0] + 100, belly[1], 100, 0, LEFT, 0))
+                    example._advance_sphere()
+                    example._consume_cylinder()
+                    # A right press cannot start a material grab during the resize.
+                    window.dispatch("on_mouse_press", *belly, RIGHT, 0)
+                    self.assertEqual(holds.count, 0)
+                    cut_sphere.assert_not_called()
+                    cut_cylinder.assert_not_called()
+                    boundary.assert_not_called()
+                    self.assertTrue(window.dispatch("on_mouse_release", belly[0] + 100, belly[1], LEFT, 0))
+                    example._apply_tools()
+                    example._apply_tools()
+                    if mode == "sphere":
+                        cut_sphere.assert_called_once()
+                        start, end, final_radius = cut_sphere.call_args.args
+                        np.testing.assert_array_equal(start, center)
+                        np.testing.assert_array_equal(end, center)
+                        cut_cylinder.assert_not_called()
+                    else:
+                        cut_cylinder.assert_called_once()
+                        _, ray, final_radius = cut_cylinder.call_args.args
+                        np.testing.assert_array_equal(ray, direction)
+                        cut_sphere.assert_not_called()
+                    self.assertAlmostEqual(final_radius, 2.0 * original_radius)
+                self.assertAlmostEqual(tool.radius, 2.0 * original_radius)
 
             # The debug view draws a line for every anchor of a live hold: at the press from the anchor to itself.
             self.assertTrue(window.dispatch("on_mouse_press", *belly, RIGHT, 0))
@@ -648,8 +688,11 @@ class TestSoftBaymaxWithoutTools(unittest.TestCase):
                     panel = Panel()
                     example.gui(panel)
                     self.assertEqual(panel.combos, ["Cutter"])
-                    # A left click on the belly is consumed and asks the cylinder for a hole.
-                    self.assertTrue(window.dispatch("on_mouse_press", *pixel(centre_of_mass(example)), LEFT, 0))
+                    # A left press previews the hole; only release submits it.
+                    belly = pixel(centre_of_mass(example))
+                    self.assertTrue(window.dispatch("on_mouse_press", *belly, LEFT, 0))
+                    self.assertIsNone(example.screen_cylinder.consume())
+                    self.assertTrue(window.dispatch("on_mouse_release", *belly, LEFT, 0))
                     self.assertIsNotNone(example.screen_cylinder.consume())
                 with soft_baymax(module, "--cutter_mode", "none", window=True) as example:
                     window, viewer, tool = example.viewer.renderer.window, example.viewer, example.screen_pick

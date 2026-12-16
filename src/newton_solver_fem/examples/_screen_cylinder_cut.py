@@ -1,27 +1,44 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Click the visible surface to request one complete cylindrical through-hole."""
+"""Press to place a cylinder, drag to scale it, and release to drill through."""
 
 from collections import deque
 from collections.abc import Callable
 
 import numpy as np
 
-from ._screen_pick import ScreenTool, intersect_drag_plane
+from ._screen_radius import ScreenRadiusTool
 
 
-class ScreenCylinderCutTool(ScreenTool):
-    """Preview a blue circle and submit a fixed camera ray on each left click.
+def project_cylinder_marker(camera, center, direction, radius, scene_size):
+    """Project the entry disk's world-space rim to scene pixels, including camera changes."""
+    axis = np.eye(3)[np.argmin(np.abs(direction))]
+    u = np.cross(direction, axis)
+    u /= np.linalg.norm(u)
+    v = np.cross(direction, u)
+    angles = np.arange(64) * (2.0 * np.pi / 64)
+    points = center + radius * (np.cos(angles)[:, None] * u + np.sin(angles)[:, None] * v)
+    view = camera.get_view_matrix().reshape((4, 4), order="F")
+    projection = camera.get_projection_matrix().reshape((4, 4), order="F")
+    clip = np.column_stack((points, np.ones(len(points)))) @ view.T @ projection.T
+    if np.any(clip[:, 3] <= 0.0) or np.any(np.abs(clip[:, 2]) > clip[:, 3]):
+        return None
+    return (clip[:, :2] / clip[:, 3, None] + 1.0) * np.asarray(scene_size) / 2.0
+
+
+class ScreenCylinderCutTool(ScreenRadiusTool):
+    """Preview a cylinder during a left drag and submit one cut on release.
 
     ``begin(origin, direction)`` returns the first visible surface point [m], or
-    ``None``. The hit depth sets the cylinder's world radius from a diameter of
-    ``diameter_pixels`` framebuffer pixels. The caller consumes ``(origin, direction, radius)``
+    ``None``. The world radius persists across camera movements and picks.
+    Left-drag changes it from horizontal mouse movement without cutting.
+    The caller consumes ``(origin, direction, radius)``
     and removes material through the object's full depth along that ray.
 
-    A press submits one request; dragging or holding never repeats it. Release
-    clears the marker without losing an unconsumed click. Cancellation clears
-    both markers and requests. Hover only previews the next click.
+    Press fixes the ray and starts the preview. Release submits one request
+    with the final radius and clears the marker. Cancellation clears both
+    markers and requests. Hover only previews the next click.
     """
 
     def __init__(
@@ -32,16 +49,13 @@ class ScreenCylinderCutTool(ScreenTool):
         begin: Callable[[np.ndarray, np.ndarray], np.ndarray | None],
         can_start: Callable[[], bool],
         enabled: bool,
-        diameter_pixels: float,
+        radius: float = 0.004,
     ):
+        super().__init__(radius)
         self.viewer, self.model = viewer, model
         self.window = getattr(getattr(viewer, "renderer", None), "window", None)
         self._begin, self._can_start = begin, can_start
-        self.diameter_pixels = float(diameter_pixels)
-        if not np.isfinite(self.diameter_pixels) or self.diameter_pixels <= 0.0:
-            raise ValueError("The cylinder's pixel diameter must be finite and positive")
-        self.center = self.origin = self.direction = self._pixel = None
-        self.radius = 0.0
+        self.center = self.origin = self.direction = None
         self._pending = deque()
         self._pressed = False
         self._enabled = bool(enabled)
@@ -77,11 +91,11 @@ class ScreenCylinderCutTool(ScreenTool):
         return self._pressed and self.center is not None
 
     def _clear_marker(self):
-        self.center = self.origin = self.direction = self._pixel = None
-        self.radius = 0.0
+        self.center = self.origin = self.direction = None
 
     def cancel(self):
         self._clear_marker()
+        self._end_radius_drag()
         self._pending.clear()
         self._pressed = False
 
@@ -95,7 +109,6 @@ class ScreenCylinderCutTool(ScreenTool):
     def _pick(self, x, y):
         self._clear_marker()
         window_size = self.window.get_size()
-        framebuffer_size = self.window.get_framebuffer_size()
         if not 0 <= x <= window_size[0] or not 0 <= y <= window_size[1]:
             return
         try:
@@ -111,20 +124,7 @@ class ScreenCylinderCutTool(ScreenTool):
             raise ValueError("The cylinder picking backend must return a finite world point or None")
         if np.dot(hit - origin, direction) <= 0.0:
             return
-        # Size the cross-section at the picked entry depth. The offset ray
-        # intersects a disk perpendicular to the cylinder's fixed camera ray.
-        offset_x = 0.5 * self.diameter_pixels * window_size[0] / framebuffer_size[0]
-        offset_origin, offset_direction = self._ray(x + offset_x, y)
-        try:
-            edge = intersect_drag_plane(offset_origin, offset_direction, hit, direction)
-        except ValueError:
-            return
-        radius = float(np.linalg.norm(edge - hit))
-        if not np.isfinite(radius) or radius <= 0.0:
-            return
         self.origin, self.direction, self.center = origin.copy(), direction.copy(), hit.copy()
-        self.radius = radius
-        self._pixel = np.asarray((x, y), dtype=np.float64)
 
     def on_mouse_motion(self, x, y, dx, dy):
         if not self._owns_scene():
@@ -153,7 +153,7 @@ class ScreenCylinderCutTool(ScreenTool):
             return self._handled
         self._pick(x, y)
         if self.center is not None:
-            self._pending.append((self.origin.copy(), self.direction.copy(), self.radius))
+            self._begin_radius_drag(x)
         return self._handled
 
     def on_mouse_drag(self, x, y, dx, dy, buttons, modifiers):
@@ -166,6 +166,7 @@ class ScreenCylinderCutTool(ScreenTool):
         if not self._pressed or not buttons & self._left:
             return None
         self._pointer(x, y)
+        self._resize_radius(x)
         return self._handled
 
     def on_mouse_release(self, x, y, button, modifiers):
@@ -175,6 +176,10 @@ class ScreenCylinderCutTool(ScreenTool):
         if not self._pressed or button != self._left:
             return None
         self._pointer(x, y)
+        self._resize_radius(x)
+        if self.active:
+            self._pending.append((self.origin.copy(), self.direction.copy(), self.radius))
+        self._end_radius_drag()
         self._pressed = False
         self._clear_marker()
         return self._handled
@@ -195,28 +200,27 @@ class ScreenCylinderCutTool(ScreenTool):
         if not self._owns_scene():
             self.cancel()
             return
-        if self._pixel is None or not self.enabled:
+        if self.center is None or not self.enabled:
             return
         if not self._pressed and self._gui_capturing():
             self._clear_marker()
             return
-        size = np.asarray(self.window.get_size())
-        framebuffer = np.asarray(self.window.get_framebuffer_size())
-        if np.any(size <= 0) or np.any(framebuffer <= 0):
+        origin, size = self._scene()
+        pixels = project_cylinder_marker(self.viewer.camera, self.center, self.direction, self.radius, size)
+        if pixels is None:
             return
-        pixel = self._pixel * framebuffer / size
-        pixel[1] = framebuffer[1] - pixel[1]
+        pixels += origin
+        pixels[:, 1] = self.window.get_framebuffer_size()[1] - pixels[:, 1]
         viewport = imgui.get_main_viewport()
-        pixel += (viewport.pos.x, viewport.pos.y)
-        center = imgui.ImVec2(*pixel)
+        pixels += (viewport.pos.x, viewport.pos.y)
+        rim = [imgui.ImVec2(*point) for point in pixels]
         draw = imgui.get_foreground_draw_list()
         outline = imgui.color_convert_float4_to_u32(imgui.ImVec4(0.05, 0.05, 0.05, 0.95))
         blue = imgui.color_convert_float4_to_u32(imgui.ImVec4(0.15, 0.5, 1.0, 1.0))
-        draw.add_circle(center, 0.5 * self.diameter_pixels, outline, 32, 4.0)
-        draw.add_circle(center, 0.5 * self.diameter_pixels, blue, 32, 2.0)
+        draw.add_polyline(rim, outline, thickness=4.0, flags=imgui.ImDrawFlags_.closed)
+        draw.add_polyline(rim, blue, thickness=2.0, flags=imgui.ImDrawFlags_.closed)
 
     def gui(self, imgui):
-        imgui.text_wrapped("Click the body once to remove a blue cylindrical hole through its full depth.")
-        imgui.text_wrapped("The click fixes the direction and diameter. Holding does not repeat the cut. Esc cancels.")
-        if self.center is not None:
-            imgui.text(f"Hole diameter: {2000.0 * self.radius:.2f} mm")
+        imgui.text_wrapped("Press on the body to place a cylindrical hole along the viewing direction.")
+        imgui.text_wrapped("The blue outline previews its size. Only releasing the mouse drills through the body.")
+        self.radius_gui(imgui)

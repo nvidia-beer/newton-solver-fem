@@ -168,8 +168,8 @@ class SoftBaymax:
             begin=self._pick_cut_surface,
             finish=self._finish_sphere,
             can_start=lambda: not self.screen_pick.active and self.screen_cut.start is None,
-            speed=args.sphere_speed,
             enabled=self.cutter_mode == "sphere",
+            radius=args.sphere_radius,
         )
         self.screen_cylinder = ScreenCylinderCutTool(
             tool_viewer,
@@ -177,7 +177,7 @@ class SoftBaymax:
             begin=self._pick_cut_surface,
             can_start=lambda: not self.screen_pick.active and self.screen_cut.start is None,
             enabled=self.cutter_mode == "cylinder",
-            diameter_pixels=args.cylinder_diameter_pixels,
+            radius=args.cylinder_radius,
         )
         self.connection_debug = CutDebugView(viewer, self.device, self._debug_topology)
         self._hold_debug = None
@@ -451,11 +451,12 @@ class SoftBaymax:
         return None if hit is None else hit[2]
 
     def _advance_sphere(self):
+        """Advance a scripted sweep; interactive presses only preview until release."""
         now = perf_counter()
         # Avoid a long catch-up sweep after a paused debugger or blocked window.
         dt = min(now - self._sphere_clock, 0.1)
         self._sphere_clock = now
-        if not self.screen_sphere.active:
+        if not self.screen_sphere.active or self.screen_sphere.resizing:
             self._sphere_segment_start = None
             return
         if self._sphere_gesture != self.screen_sphere.gesture_id:
@@ -492,9 +493,11 @@ class SoftBaymax:
         )
 
     def _finish_sphere(self):
-        """Publish the last partial cell at the displayed tip, without advancing."""
+        """Commit the previewed sphere, or the final partial segment of a scripted sweep."""
         start, end = self._sphere_segment_start, self.screen_sphere.center
-        if start is not None and end is not None and np.linalg.norm(end - start) > self.cutter.tolerance:
+        if self.screen_sphere.resizing and end is not None:
+            self.cut_sphere(end, end, self.screen_sphere.radius)
+        elif start is not None and end is not None and np.linalg.norm(end - start) > self.cutter.tolerance:
             self.cut_sphere(start, end, self.screen_sphere.radius)
         self._sphere_segment_start = None
 
@@ -649,9 +652,12 @@ class SoftBaymax:
             help="Cutting tool at the start; none leaves the tools and their reserve of memory out.",
         )
         parser.add_argument(
-            "--cylinder_diameter_pixels", type=float, default=8.0, help="Cylinder entry diameter [framebuffer pixels]."
+            "--cylinder_radius",
+            type=float,
+            default=0.004,
+            help="Initial cylinder radius [m], independent of camera depth.",
         )
-        parser.add_argument("--sphere_speed", type=float, default=1.0, help="Held sphere advance [diameters/s].")
+        parser.add_argument("--sphere_radius", type=float, default=0.004, help="Initial sphere radius [m].")
         parser.add_argument("--substeps", type=int, help="Substeps per frame (default: %(default)s).")
         parser.add_argument(
             "--solver_iterations", type=int, help="Iterations of the solver per substep (default: %(default)s)."

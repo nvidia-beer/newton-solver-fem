@@ -1027,8 +1027,10 @@ segment to segment, is below the query radius $r_q$. Two `wp.Bvh` hold the
 triangle and the edge boxes; their topology is built at rest, with the
 surface-area heuristic unless `bvh_constructor` names another constructor,
 and a detection refits them, which allocates nothing. The recorded pairs do
-not depend on the constructor. On CUDA the heuristic builds on the host and
-`"lbvh"` on the device: the detector of Baymax is built in 2.3 ms with
+not depend on the constructor. Connected surface components occupy separate
+subtrees as described below. On CUDA the heuristic builds on the host and
+`"lbvh"` on the device. Earlier measurements with ungrouped trees (Warp
+1.20.0) built the detector of Baymax in 2.3 ms with
 `"lbvh"` against 10.9 ms, and its detections are about a tenth longer
 afterwards. Both hierarchies of the uncut Baymax are built in 8 ms by the
 heuristic and in 0.5 ms by `"lbvh"`; a detection is then 8 to 11 % shorter
@@ -1040,8 +1042,8 @@ One launch (`_detect`) fills one row per boundary vertex with triangle ids and
 one row per boundary edge with the ids of higher-numbered edges, so each
 unordered edge pair is stored once. A row first keeps the boxes that its
 traversal meets and tests them afterwards; on CUDA the threads take the rows
-along a Morton curve of the rest positions, so that the rows of a warp
-traverse alike. Rows are sorted and therefore depend on the positions alone.
+along a Morton curve of the rest positions within each connected component,
+so that the rows of a warp traverse alike. Rows are sorted and therefore depend on the positions alone.
 A row holds at most `vt_capacity` or `ee_capacity` entries: of a longer row
 the lowest ids are kept and the others are counted in `overflow`, which the
 solver returns from `contact_overflow()`.
@@ -1067,6 +1069,60 @@ row, and not in a vector of the thread, which is cleared for every row: 0.46
 instead of 0.24 ms uncut with vectors of 256 ids. And the Morton order puts
 rows that are neighbours in space, and so traverse alike, into one warp:
 another 5 to 15 % less.
+
+The component grouping follows FastCollision's `collision_mesh.cpp`
+(commit `06f98e3df19cd57b09fe882e77ee2569e0096945`). At detector construction,
+[`vertex_groups`](../src/newton_solver_fem/_src/geometry/collision_groups.py)
+labels the connected components of the boundary edge graph. A face takes the
+label of its first vertex, and an edge that of its first endpoint; all vertices
+of either primitive have the same label. The labels are passed as `groups` to
+Warp's public BVH constructor. Each component has its own spatial subtree,
+so faces on opposing cut lips do not remain interleaved in a tree built where
+their rest positions nearly coincide. CUDA query rows are sorted by label
+first, then by the existing Morton order. CPU row order stays unchanged.
+
+Every query still starts at the **global root**. If $B_i$ is a primitive's
+current AABB and $Q$ the query box, the candidate set remains
+$\{i : B_i\cap Q\ne\varnothing\}$ over all components, including contacts
+between separate pieces. Every detection refits all bounds. Construction and
+labeling happen outside capture; a new cut surface gets a new detector.
+There is no new top-K limit, temporal approximation or half-precision bound.
+The distance arithmetic, sorted lowest-id rows, overflow counters, penalty,
+division planes, travel bounds and fixed-boundary/gradient contracts are
+unchanged. The flat pair list may have another thread-dependent row order,
+which was already unspecified.
+
+`tests/benchmark_collision_groups.py` compares the preceding ungrouped
+construction with grouped trees on the **same device positions**, checking
+identical contact rows and overflow counters before timing. It runs the first
+301 frames of the full-resolution neural Baymax video scenario and samples
+frames 0, 150 and 300, with the same six incisions, query radius, contact
+capacities, two substeps and five network iterations. It reports construction
+separately from interleaved synchronized CUDA graph detection. For live
+whole-workload CUDA/NVTX evidence use `nsys/profile_examples.py
+soft_baymax_neural`; artifacts belong in ignored `nsys/results/`.
+
+On NVIDIA GB10 with Warp 1.20.1, the 2026-12-16 benchmark gave these medians
+over 20 interleaved batches of ten detections. Both trees used `lbvh`, the
+10 mm query radius, 384 VT slots and 576 EE slots. Every retained row and
+overflow counter matched.
+
+| Snapshot | Faces / edges | Ungrouped detection (ms) | Grouped detection (ms) | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Frame 0, uncut | 9,882 / 14,823 | 0.249 | 0.252 | 0.99× |
+| Frame 150, three cuts | 13,950 / 20,925 | 1.193 | 0.723 | 1.65× |
+| Frame 300, six cuts | 27,946 / 41,919 | 3.412 | 1.438 | 2.37× |
+
+Grouping adds host construction work: those three builds took 10.5, 14.9 and
+26.7 ms, versus 5.9, 5.4 and 10.8 ms for the ungrouped comparison. There is
+no per-detection labeling or allocation. In separate full 540-frame Nsight
+runs, summed detection-kernel time fell from 1.727 to 0.727 s and all GPU
+kernel time from 3.996 to 2.884 s. The live trajectories and detection counts
+differed (785 versus 883 calls); those instrumented totals support the
+workload benefit but are not a matched-state speedup or an unprofiled frame
+rate. The matched-snapshot table is the controlled comparison. Raw reports
+are under `nsys/results/fast_collision_baseline/` and
+`nsys/results/fast_collision_grouped/`, including `benchmark.json`.
 
 The same launch appends every row to one list of pairs, `pairs`, from an
 atomic counter: $(v,f)$ for a vertex and a triangle, $(-1-i,j)$ for two edges

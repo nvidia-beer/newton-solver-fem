@@ -90,10 +90,23 @@ rest where it fell and is lifted by the mouse.
 ### Cutting tools
 
 Both examples start with the cylinder tool; `--cutter_mode line` or
-`--cutter_mode sphere` starts with another. Left-click to drill through
-the body. Choose **Line**, left-drag and release for an incision; choose
-**Sphere** and hold the left button to carve along the initial viewing
-direction. Right-drag to lift material. Releasing creates a spring hold at a
+`--cutter_mode sphere` starts with another. For **Cylinder** or **Sphere**,
+press the left button on the body to place the tool, drag right to grow its
+radius or left to shrink it, and **release to cut once with the final size**.
+No material is removed while the button is held, including during dragging.
+Shift is not needed. Escape cancels without cutting. The cylinder drills
+through along the initial viewing ray; the sphere removes its displayed
+volume, centred on the picked surface point. Moving 100 window pixels doubles
+or halves the radius. Choose **Line**, left-drag and release for an incision.
+The radius stays
+fixed in metres when the camera moves or a different depth is picked; only
+the projected outline changes. Both tools start at a 4 mm radius, configurable
+with `--cylinder_radius` and `--sphere_radius` in metres (replacing the cylinder's
+pixel-diameter setting). The panel displays the current radius.
+The sphere's former held-advance control is no longer part of the interactive
+tools; scripted sphere-sweep benchmarks keep their own speed setting.
+
+Right-drag to lift material. Releasing creates a spring hold at a
 green marker; middle-click the marker or choose **Clear holds** to release it.
 A hold whose material an edit removes is released by that edit, with its
 marker; a grip that is being dragged then ends without one.
@@ -281,6 +294,26 @@ balanced by itself, with a hold or without one (see the
 arms moved 7 to 27 mm.
 
 ### Self-contact of the neural soft optimizer
+
+Collision detection automatically groups connected surface pieces in separate
+BVH subtrees, using FastCollision's component-first construction. Queries still
+include contacts between pieces. The implementation is bundled; no
+FastCollision installation, CUDA extension build or extra runtime dependency is
+needed. `SelfContact.bvh_constructor` retains its `sah`, `median` and `lbvh`
+choices. See [the method](method.md#self-contact-detection-and-penalty).
+
+To compare identical collision snapshots with the former ungrouped trees on a
+CUDA device, using the example assets and dependencies:
+
+```bash
+uv run --locked python tests/benchmark_collision_groups.py
+```
+
+The report is saved to `nsys/results/collision_groups/benchmark.json`; it checks
+contact rows and reports construction separately from detection. For the
+complete live video workload, use `uv run --locked python
+nsys/profile_examples.py soft_baymax_neural` as described in
+[the profiling guide](../nsys/README.md).
 
 The solver keeps the cut body apart from itself; `--no-self-collision` runs
 it without that:

@@ -1,13 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Hold left mouse to advance a spherical burr along the initially picked ray."""
+"""Press to place a sphere, drag to scale it, and release to remove its volume."""
 
 from collections.abc import Callable
 
 import numpy as np
 
-from ._screen_pick import ScreenTool
+from ._screen_radius import ScreenRadiusTool
 
 
 def _project_sphere_in_view(center, radius, projection, size):
@@ -35,23 +35,25 @@ def project_sphere_marker(camera, center, radius, scene_size):
     clip = projection @ point
     if clip[3] <= 0.0 or abs(clip[2]) > clip[3]:
         return None
+    if projection[3, 3] == 1.0:
+        size = np.asarray(scene_size)
+        pixel = (clip[:2] / clip[3] + 1.0) * size / 2.0
+        scale = np.linalg.norm(size[:, None] / 2.0 * projection[:2, :3], ord=2)
+        return pixel, float(radius * scale)
     return _project_sphere_in_view(point[:3], radius, projection, np.asarray(scene_size))
 
 
-class ScreenSphereCutTool(ScreenTool):
-    """Advance a fixed-radius burr only while the scene owns a left-button hold.
+class ScreenSphereCutTool(ScreenRadiusTool):
+    """Preview a sphere during a left drag and apply it once on release.
 
     ``begin(origin, direction)`` raycasts the visible surface and returns a world
-    point [m], or ``None``. The sphere starts tangent to that point, on the camera
-    side. Its initial diameter is eight framebuffer pixels: four times the
-    orange incision line width. Its world radius and initial ray remain fixed
-    throughout the hold, including when the pointer moves.
+    point [m], or ``None``. That point fixes the sphere's centre. Horizontal
+    movement changes its persistent world radius, without advancing or cutting.
+    On release, ``finish`` publishes the displayed sphere synchronously using
+    ``center`` and the final ``radius``. Cancellation never calls ``finish``.
 
-    Call :meth:`advance` once per elapsed interval. It returns the swept segment
-    and radius [m], without queuing any work. On release, ``finish`` publishes
-    the already displayed segment synchronously, without advancing the sphere.
-    Cancellation discards the gesture without calling ``finish``. The caller
-    controls the clock and material removal.
+    :meth:`advance` remains available for scripted sweeps initialized directly
+    by the profiling workload; it does nothing during an interactive preview.
     """
 
     def __init__(
@@ -62,15 +64,16 @@ class ScreenSphereCutTool(ScreenTool):
         begin: Callable[[np.ndarray, np.ndarray], np.ndarray | None],
         finish: Callable[[], None],
         can_start: Callable[[], bool],
-        speed: float,
         enabled: bool,
+        speed: float = 1.0,
+        radius: float = 0.004,
     ):
+        super().__init__(radius)
         self.viewer, self.model = viewer, model
         self.window = getattr(getattr(viewer, "renderer", None), "window", None)
         self._begin, self._can_start = begin, can_start
         self._finish = finish
         self.center = self.direction = None
-        self.radius = 0.0
         self.gesture_id = 0
         self._pressed = False
         self._enabled = bool(enabled)
@@ -103,7 +106,7 @@ class ScreenSphereCutTool(ScreenTool):
 
     @property
     def speed(self):
-        """Advance rate in sphere diameters per second."""
+        """Scripted sweep rate in sphere diameters per second."""
         return self._speed
 
     @speed.setter
@@ -119,31 +122,11 @@ class ScreenSphereCutTool(ScreenTool):
 
     def cancel(self):
         self.center = self.direction = None
-        self.radius = 0.0
+        self._end_radius_drag()
         self._pressed = False
 
     def _start_sphere(self, hit, direction):
-        camera = self.viewer.camera
-        view = camera.get_view_matrix().reshape((4, 4), order="F")
-        projection = camera.get_projection_matrix().reshape((4, 4), order="F")
-        hit_view = (view @ np.append(hit, 1.0))[:3]
-        direction_view = view[:3, :3] @ direction
-        depth, rate = -hit_view[2], -direction_view[2]
-        if depth <= 0.0 or rate <= 0.0:
-            return
-        _, size = self._scene()
-        # Solve the screen size once. Off-axis perspective and backing away
-        # from the hit by one radius both affect the initial apparent diameter.
-        lower, upper = 0.0, 0.999 * depth / (1.0 + rate)
-        for _ in range(32):
-            radius = 0.5 * (lower + upper)
-            _, pixels = _project_sphere_in_view(hit_view - radius * direction_view, radius, projection, size)
-            if 2.0 * pixels < 8.0:
-                lower = radius
-            else:
-                upper = radius
-        self.radius = 0.5 * (lower + upper)
-        self.center = hit - self.radius * direction
+        self.center = hit.copy()
         self.direction = direction.copy()
 
     def on_mouse_press(self, x, y, button, modifiers):
@@ -154,6 +137,8 @@ class ScreenSphereCutTool(ScreenTool):
             return None
         if self._gui_capturing():
             return None
+        if self._pressed:
+            return self._handled
         self.cancel()
         self._pressed = True
         self._pointer(x, y)
@@ -171,8 +156,7 @@ class ScreenSphereCutTool(ScreenTool):
                 raise ValueError("The sphere picking backend must return a finite world point or None")
             if np.dot(hit - origin, direction) > 0.0:
                 self._start_sphere(hit, direction)
-                if self.active:
-                    self.gesture_id += 1
+                self._begin_radius_drag(x)
         return self._handled
 
     def on_mouse_drag(self, x, y, dx, dy, buttons, modifiers):
@@ -182,6 +166,7 @@ class ScreenSphereCutTool(ScreenTool):
         if not self._pressed or not buttons & self._left:
             return None
         self._pointer(x, y)
+        self._resize_radius(x)
         return self._handled
 
     def on_mouse_release(self, x, y, button, modifiers):
@@ -194,17 +179,18 @@ class ScreenSphereCutTool(ScreenTool):
         self._pressed = False
         try:
             if self.active:
+                self._resize_radius(x)
                 self._finish()
         finally:
             self.cancel()
         return self._handled
 
     def advance(self, dt: float):
-        """Return the held sphere's next swept segment, using elapsed time [s]."""
+        """Return a scripted sphere's next swept segment, using elapsed time [s]."""
         if not self._owns_scene() or not self.enabled:
             self.cancel()
             return None
-        if not self.active:
+        if not self.active or self.resizing:
             return None
         dt = float(dt)
         if not np.isfinite(dt):
@@ -248,15 +234,6 @@ class ScreenSphereCutTool(ScreenTool):
         draw.add_circle(center, radius, blue, 32, 2.0)
 
     def gui(self, imgui):
-        changed, speed = imgui.slider_float("Advance (diameters/s)", self.speed, 0.0, 10.0, "%.2f")
-        if changed:
-            self.speed = speed
-        imgui.text_wrapped(
-            "Hold left mouse on the body to advance the blue sphere into it. Release to stop removing material."
-        )
-        imgui.text_wrapped("The direction stays fixed during a hold. Esc cancels the tool.")
-        imgui.text_wrapped(
-            "The tunnel updates at tetrahedral boundaries. Release completes the current partial segment."
-        )
-        if self.active:
-            imgui.text(f"Tool diameter: {2000.0 * self.radius:.2f} mm")
+        imgui.text_wrapped("Press on the body to centre the blue sphere on the picked surface point.")
+        imgui.text_wrapped("Dragging only previews its size. Only releasing the mouse removes that volume.")
+        self.radius_gui(imgui)

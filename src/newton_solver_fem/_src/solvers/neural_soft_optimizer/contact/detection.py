@@ -9,6 +9,7 @@ import operator
 import numpy as np
 import warp as wp
 
+from ....geometry.collision_groups import vertex_groups
 from .separators import _FP32_EPS
 
 # An edge whose squared length [m²] is at most this value is a point for wp.closest_point_edge_edge.
@@ -487,8 +488,10 @@ class SurfaceContactDetector:
     ``pair_capacity``, the first ``pair_count`` entries of the list are exactly the pairs of the rows, in an order
     that the thread schedule decides. Above it the list is incomplete and must not be read; the rows hold every pair.
 
-    Two ``wp.Bvh`` hold the triangle and edge boxes. Their topology is built
-    once at ``surface.rest_positions`` and every detection refits the boxes:
+    Two ``wp.Bvh`` hold the triangle and edge boxes. Edge-connected surface
+    components occupy separate subtrees, following FastCollision's grouping.
+    Queries start at the global root, retaining contacts between components.
+    Their topology is built once at ``surface.rest_positions`` and every detection refits the boxes:
     a refit is one counter reset and one kernel, it allocates nothing, and a
     hierarchy grouped by material neighbourhood stays tight while the solid
     deforms. All buffers are allocated here,
@@ -580,16 +583,26 @@ class SurfaceContactDetector:
         self.bvh_constructor = bvh_constructor
         # Warp has no "lbvh" on the CPU: it would warn and build with the surface-area heuristic.
         constructor = bvh_constructor if self.device.is_cuda or bvh_constructor != "lbvh" else "sah"
-        self._face_bvh = wp.Bvh(self._face_lower, self._face_upper, constructor=constructor)
-        self._edge_bvh = wp.Bvh(self._edge_lower, self._edge_upper, constructor=constructor)
+        edges = surface.edges.numpy()
+        groups = vertex_groups(surface.vertex_count, edges)
+        # Keep separating cut pieces in their own subtrees even where their
+        # rest boxes overlap. This is a build hint, not a collision exclusion:
+        # _detect queries the global root and visits every overlapping group.
+        self._face_groups = wp.array(groups[surface.faces.numpy()[:, 0]], dtype=wp.int32, device=self.device)
+        self._edge_groups = wp.array(groups[edges[:, 0]], dtype=wp.int32, device=self.device)
+        self._face_bvh = wp.Bvh(self._face_lower, self._face_upper, constructor=constructor, groups=self._face_groups)
+        self._edge_bvh = wp.Bvh(self._edge_lower, self._edge_upper, constructor=constructor, groups=self._edge_groups)
 
         # The row that each thread of the detection takes, vertex rows before edge rows so that only one warp
-        # holds both kinds. On CUDA each kind follows a Morton curve through the rest positions; on the CPU,
-        # where threads run one after the other, the rows keep their order and the pair list follows it.
+        # holds both kinds. On CUDA each kind follows a Morton curve within each connected component, so
+        # pieces that separate still traverse alike. On the CPU rows and their pair list keep their order.
         if self.device.is_cuda:
             rest = surface.rest_positions.numpy()
-            vertex_order = _morton_order(rest[surface.vertices.numpy()])
-            edge_order = vertex_rows + _morton_order(rest[surface.edges.numpy()].mean(axis=1))
+            vertices = surface.vertices.numpy()
+            vertex_order = _morton_order(rest[vertices])
+            edge_order = _morton_order(rest[edges].mean(axis=1))
+            vertex_order = vertex_order[np.argsort(groups[vertices[vertex_order]], kind="stable")]
+            edge_order = vertex_rows + edge_order[np.argsort(groups[edges[edge_order, 0]], kind="stable")]
             order = np.concatenate((vertex_order, edge_order))
         else:
             order = np.arange(vertex_rows + edge_count)
