@@ -304,6 +304,17 @@ class TestExampleLauncher(unittest.TestCase):
                 argv = json.loads(result.stdout)
                 self.assertEqual([argv[i + 1] for i, value in enumerate(argv) if value == "--extra"], extras)
 
+    def test_root_wrapper_installs_the_metal_extra_when_the_backend_is_requested(self):
+        for arguments, extras in (
+            (["--network", "metal"], ["examples", "metal"]),
+            (["--network=metal"], ["examples", "metal"]),
+            (["--network", "float32"], ["examples"]),
+            (["--weights", "metal.npz"], ["examples"]),
+        ):
+            with self.subTest(arguments=arguments):
+                status, installed, started, _ = self.root_wrapper("alpha", *arguments)
+                self.assertEqual((status, installed, started), (0, extras, ["alpha", *arguments]))
+
     def root_wrapper(self, *arguments, typed=None):
         """Run the copy of run.sh, with ``typed`` on its terminal if given; return (status, extras, example, stderr).
 

@@ -10,6 +10,8 @@ that guarantee in single precision, with full detector rows and for filtered pai
 
 import dataclasses
 import math
+import platform
+import sys
 import types
 import warnings
 from collections.abc import Callable, Sequence
@@ -278,7 +280,7 @@ class SelfContact:
     bvh_constructor: str = "sah"
 
 
-_NETWORKS = ("auto", "tensor_core", "float32")
+_NETWORKS = ("auto", "tensor_core", "float32", "metal")
 
 
 def _network_class(device, weights: NetworkWeights, network: str = "auto"):
@@ -289,6 +291,18 @@ def _network_class(device, weights: NetworkWeights, network: str = "auto"):
     """
     if network not in _NETWORKS:
         raise ValueError(f"The network must be one of {', '.join(map(repr, _NETWORKS))}, got {network!r}.")
+    if network == "metal":
+        if sys.platform != "darwin" or platform.machine() != "arm64" or not device.is_cpu:
+            raise ValueError('network="metal" needs Apple Silicon macOS and a CPU Warp model.')
+        try:
+            from .inference.metal_network import MetalNetwork
+        except ModuleNotFoundError as error:
+            if not (error.name == "mlx" or (error.name and error.name.startswith("mlx."))):
+                raise
+            raise ImportError(
+                'network="metal" needs MLX: install the metal extra (uv sync --locked --extra metal).'
+            ) from error
+        return MetalNetwork
     if network == "float32" or (network == "auto" and not device.is_cuda):
         return ReferenceNetwork
     from .inference import tensor_core_network
@@ -571,7 +585,8 @@ class SolverNeuralSoftOptimizer(SolverBase):
             kernels apply and their native code does not build or load, it gives the reason as a ``RuntimeWarning`` and
             takes the float32 kernels. ``"tensor_core"`` raises instead: ``ValueError`` with the reason where those
             kernels do not apply and ``RuntimeError`` where they do not build. ``"float32"`` takes the float32 kernels,
-            which also evaluate the weights beyond the float16 range that the tensor-core kernels refuse.
+            which also evaluate weights beyond the float16 range. ``"metal"`` opts into Apple GPU inference
+            for the bundled width-96, depth-1 architecture, with Warp physics on the CPU.
         state: The state that the first step starts from, its ``particle_q`` [m] and ``particle_qd`` [m/s], or ``None``
             for ``model.particle_q`` and ``model.particle_qd``. The solver starts as after a :meth:`reset` at this
             state, which then need not follow the construction: with self-contact it would detect the pairs a second
@@ -585,7 +600,7 @@ class SolverNeuralSoftOptimizer(SolverBase):
         contact_surface: The :class:`EmbeddedContactSurface` that self-contact acts on, or ``None``; the
             ``previous`` surface of the one built after the next cut.
         iterations: Network iterations per step. A recorded graph keeps the number it was recorded with.
-        network: The kernels that evaluate the network, ``"tensor_core"`` or ``"float32"``: with
+        network: The inference backend, ``"tensor_core"``, ``"float32"`` or ``"metal"``: with
             ``network="auto"`` the choice the solver made.
         balance_gate: One int32 on the device, shape (1,). The balancing translation is applied in the steps in
             which it is nonzero. It is 1 after construction and after :meth:`reset`; the caller writes it
@@ -685,7 +700,9 @@ class SolverNeuralSoftOptimizer(SolverBase):
         elif contact_surface is not None:
             raise ValueError("A contact surface belongs to self-contact: self_contact must not be None beside it.")
         network_class = _network_class(model.device, weights, network)
-        self.network = "float32" if network_class is ReferenceNetwork else "tensor_core"
+        self.network = (
+            ("float32" if network_class is ReferenceNetwork else "tensor_core") if network == "auto" else network
+        )
 
         device = model.device
         self.potential = IncrementalPotential(

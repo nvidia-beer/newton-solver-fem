@@ -230,6 +230,14 @@ networks in `inference/`, the trainer and its torch module in `training/`, the s
   generator of a stage are a package of their own, in which a perceptron for
   any Warp array of rows is declared as well
   ([Networks on tensor cores](method.md#networks-on-tensor-cores)).
+- **Metal inference.** Ofir Ozeri's [NeDO-Metal](https://github.com/eDeveloperOZ/NeDO-Metal/tree/6322482),
+  `two_layers/garment_network.py`, supplies the SIMD LayerNorm and residual
+  pattern (`_normalize`), neighbour gathering (`_neighbour_mean`) and two-pass
+  pooling (`_pool_rows`, `_pool_blocks`) in
+  [metal_network.py](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/inference/metal_network.py).
+  The neighbour kernel uses the solver's tetrahedral CSR graph; `_predict`
+  applies this repository's inputs, fixed-vertex rules, and weights using MLX
+  dense layers. No cloth forces, geometry or weights were ported.
 - **Declared network.** NeDO's network is one torch module and its fused
   kernels are written for that module. Here the layers are one declaration,
   stages of steps, which the FP32 kernels and the tensor-core kernels both

@@ -569,7 +569,7 @@ class TestSolverChoice(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "rows of a slot need a number of columns that is a multiple of 32"):
             SolverNeuralSoftOptimizer(self.model, other, dt=DT, network="tensor_core")
         for name in ("fp32", "Auto", None, 32):
-            message = f"one of 'auto', 'tensor_core', 'float32', got {name!r}"
+            message = f"one of 'auto', 'tensor_core', 'float32', 'metal', got {name!r}"
             with self.subTest(network=name), self.assertRaisesRegex(ValueError, message):
                 SolverNeuralSoftOptimizer(self.model, self.weights, dt=DT, network=name)
 

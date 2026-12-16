@@ -13,7 +13,7 @@ jobs:
           - runner: ubuntu-24.04
             extras: --extra examples
           - runner: macos-15
-            extras: --extra examples --extra train
+            extras: --all-extras
     runs-on: ${{ matrix.runner }}
     # Three times the 20 minutes the tests and the two scripts take on four cores with an empty kernel cache.
     timeout-minutes: 60
@@ -40,7 +40,7 @@ jobs:
         run: |
           uv run --locked --all-extras python -m unittest discover -s tests -v \
             -k test_assets -k test_differentiation -k test_cut_pipeline \
-            -k test_docker -k test_example_launcher -k TestTrainingExample
+            -k test_docker -k test_example_launcher -k test_neural_soft_metal -k TestTrainingExample
           /bin/bash ./run.sh linear_fem --viewer null --num-frames 2 --test
       - run: uv run --locked python tests/diffsim_optimize.py --device cpu
       - run: uv run --locked python tests/fem_fixture.py --device cpu --viewer null --num-frames 120 --test

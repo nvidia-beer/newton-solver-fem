@@ -26,4 +26,13 @@ extras=(--extra examples)
 for extra in ${selection_lines[2]:-}; do extras+=(--extra "$extra"); done
 # Torch, the extra "train", is also added for a run that names --train-steps, with which soft_baymax_neural trains.
 [[ " $* " != *" --train-steps"[=\ ]* ]] || extras+=(--extra train)
+previous=
+for argument in "$@"; do
+    [[ $argument != -- ]] || break
+    if [[ $argument == --network=metal || ( $previous == --network && $argument == metal ) ]]; then
+        extras+=(--extra metal)
+        break
+    fi
+    previous=$argument
+done
 exec uv run --project "$project_dir" --locked "${extras[@]}" python -m "$package.examples" "$@"

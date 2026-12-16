@@ -34,6 +34,40 @@ truncation, inference recorded with the physics in one CUDA graph, and
 procedural training scenes. No NeDO checkpoint is bundled or used: the bundled
 network weights were trained with the example train_neural_soft_optimizer.
 
+The optional Metal inference in
+src/newton_solver_fem/_src/solvers/neural_soft_optimizer/inference/metal_network.py
+adapts Ofir Ozeri's Apache-2.0 NeDO-Metal at commit 6322482
+(https://github.com/eDeveloperOZ/NeDO-Metal). NeDO-Metal adapts the network
+from the original NeDO release at ef77a7c9738d705e24c7d5644e4ef968ea6f485a,
+by Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin and Anka He Chen.
+This package uses its own Tet4 graph, optimizer state rules, and trained
+weights. The Metal normalization and pooling kernels follow Apple MLX
+0.32.5 (layer_norm.metal and reduction/reduce_col.h), source file copyright
+© 2024 Apple Inc. (https://github.com/ml-explore/mlx/tree/v0.32.5/mlx/backend/metal/kernels).
+NeDO-Metal carries the following license for those MLX-derived portions:
+
+MIT License
+
+Copyright © 2023 Apple Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 Research attribution: Breannan Smith, Fernando de Goes, Theodore Kim,
 Stable Neo-Hookean Flesh Simulation, ACM TOG 37(2), article 12 (2018).
 Cut topology uses the embedded affine-field construction of Eftychios Sifakis,

@@ -227,6 +227,7 @@ class Example(SoftBaymax):
             gradient_terms=terms,
             balance_momentum=True,
             balance_axes=(True, True, not stiffness),
+            network=self.args.network,
             state=self.state_0,
         )
 
@@ -382,6 +383,12 @@ class Example(SoftBaymax):
         # needs more than the four of the shared default (docs/usage.md).
         parser.set_defaults(substeps=2, solver_iterations=5, self_collision=True, node_copies=8)
         parser.add_argument("--weights", type=Path, default=WEIGHTS, help="Network weights that step the body.")
+        parser.add_argument(
+            "--network",
+            choices=("auto", "float32", "tensor_core", "metal"),
+            default="auto",
+            help="Inference backend. Metal runs the bundled network architecture on an Apple GPU with CPU physics.",
+        )
         parser.add_argument(
             "--train-steps",
             type=int,

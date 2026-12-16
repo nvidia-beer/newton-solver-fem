@@ -189,7 +189,7 @@ uv sync --locked --extra examples
 ./run.sh linear_fem
 ```
 
-macOS runs physics and training on the CPU; CUDA graphs, native tensor cores and Nsight profiling are Linux/NVIDIA features. See the [example guide](docs/usage.md#macos-apple-silicon) for options that are practical on a laptop.
+macOS runs physics and training on the CPU; CUDA graphs, native tensor cores and Nsight profiling are Linux/NVIDIA features. To run Baymax's network inference on the Apple GPU, use `./run.sh soft_baymax_neural --network metal`. See the [example guide](docs/usage.md#macos-apple-silicon) for options that are practical on a laptop.
 
 On Linux, Docker is also available:
 

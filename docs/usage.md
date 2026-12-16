@@ -58,9 +58,23 @@ uv sync --locked --extra examples
 ./run.sh tensor_core_mlp --particles 256
 ```
 
-Warp selects the CPU automatically on macOS. CUDA graphs, FP16 tensor-core kernels
-and Nsight CUDA profiling are not available. The neural examples use their
-float32 Warp kernels, and optional PyTorch training runs on the CPU.
+Warp selects the CPU automatically on macOS. CUDA graphs, CUDA tensor-core
+kernels and Nsight CUDA profiling are not available. The neural examples
+default to float32 Warp kernels, and optional PyTorch training runs on the CPU.
+
+To run Baymax's neural optimizer on the Apple GPU:
+
+```bash
+./run.sh soft_baymax_neural --network metal
+./run.sh soft_baymax_neural --network metal --viewer null --num-frames 2 --test
+```
+
+The launcher installs the optional `metal` extra for those commands. Metal runs
+only the network inference; tetrahedral physics, contact and cutting stay on
+the CPU. It supports the bundled Baymax architecture (width 96, one graph
+block), including custom weights that fit in FP16. For other architectures, use
+`--network float32` or omit the option.
+
 The default scenes and training schedules were sized for an NVIDIA GPU:
 start with a small particle count for `tensor_core_mlp`, try `soft_baymax_cg`
 before `soft_baymax_neural`, and use `diffsim_bear --inference` to skip bear
@@ -268,8 +282,13 @@ an sm_75 card a newer one runs the FP32 kernels unless
 compiled; this is read from Warp 1.20.1 and was not run. The tensor-core
 kernels were run on one device, an NVIDIA GB10 (sm_121).
 
-On CUDA one frame of physics is one CUDA graph. With `--device cpu` the
-solver steps eagerly through the FP32 kernels and is far from interactive:
+On Apple Silicon, `network="metal"` opts into Metal inference with CPU
+Warp physics. Install `uv sync --locked --extra metal` if using the solver
+directly. An explicit request raises if Metal or the required architecture
+is unavailable; `auto` never selects Metal.
+
+On CUDA one frame of physics is one CUDA graph. With `--device cpu` and
+the default network, the solver steps eagerly through the FP32 kernels:
 1.1 s per frame at the default budget on the CPU of the GB10
 (the first six frames of the falling body took 1.09 to 1.10 s each in one run and 1.15 to 1.18 s in another, while other jobs ran on the machine).
 

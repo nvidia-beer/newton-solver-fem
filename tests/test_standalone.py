@@ -130,8 +130,10 @@ from newton_solver_fem.examples._soft_baymax import load_baymax
 from newton_solver_fem.examples.diffsim._bear_training import ASSET_PATH
 
 for module in pkgutil.walk_packages(runtime.__path__, runtime.__name__ + "."):
-    # The trainer's torch module needs the optional extra train.
-    if module.name.endswith(".torch_network") and importlib.util.find_spec("torch") is None:
+    # The trainer and Apple GPU backend each have an optional dependency.
+    name = module.name.rsplit(".", 1)[-1]
+    extra = {"torch_network": "torch", "metal_network": "mlx"}.get(name)
+    if extra is not None and importlib.util.find_spec(extra) is None:
         continue
     importlib.import_module(module.name)
 root = Path(importlib.resources.files(package)).resolve()

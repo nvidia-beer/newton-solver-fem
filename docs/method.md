@@ -696,8 +696,8 @@ The network adds its increment, which is below 1, before the cap applies, so
 no component of an update exceeds $eR$ or $eL$, and the scale cannot grow
 until positions overflow.
 
-Two classes evaluate the network on the Warp buffers of the solver, without a
-copy. Both only launch kernels, allocate nothing and read nothing back, so
+The two Warp inference classes evaluate the network on the solver's buffers
+without a copy. Both only launch kernels, allocate nothing and read nothing back, so
 `wp.ScopedCapture` records either of them together with the other kernels of a
 step in one CUDA graph, and both give the same bits when an evaluation is
 repeated. With `network="auto"`, its default, the solver takes the second
@@ -705,9 +705,24 @@ where it applies and the first otherwise; where the native code of the second
 does not build or load, it warns with Warp's message (`RuntimeWarning`) and
 takes the first. `network="float32"` and `network="tensor_core"` ask for one
 of them, the latter raising where it cannot run, and the attribute `network`
-of the solver names the one in use. Neither needs torch. A third reader of
-the declaration computes the same function for the trainer alone: the torch
-module that is differentiated ([Training](#training)).
+of the solver names the one in use. Neither needs torch. The trainer computes
+the same function in the torch module that is differentiated
+([Training](#training)).
+
+On Apple Silicon, `network="metal"` selects
+[MetalNetwork](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/inference/metal_network.py)
+for the bundled width-96, single-block architecture. CPU Warp still computes
+the forces, contact and position updates. At each iteration Metal receives the
+current and previous gradients, previous update, and log scale, and returns
+the new update and log scale synchronously. It keeps the weights, fixed mask
+and CSR neighbour graph on the GPU for reuse between iterations.
+MLX runs the dense layers with FP16 weights and activations; the custom Metal
+kernels accumulate LayerNorm, neighbour and pooling reductions in FP32.
+Gradient RMS is computed in FP32 relative to the largest free component to
+avoid overflow in the sum of squares; the carried log scale and step scaling
+are also FP32. This preserves the algorithm and fixed-boundary rules, not
+bitwise equality with Warp.
+
 [ReferenceNetwork](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/inference/network.py)
 is written in the Warp language in FP32, on the CPU and on CUDA, and takes any
 declaration whose linear layers, the last one of the direction aside, have a

@@ -617,3 +617,20 @@ Warp 1.20.0 and Newton 1.8.0, in a process each.
 - Not run with the new versions: a window on a screen, a framebuffer of
   another size than its window, the Docker image, CI and the recording of
   the videos.
+
+## Baymax Metal inference (2026-12-16)
+
+On an Apple M5 with macOS 26.7.1, MLX 0.32.5 and CPU Warp 1.20.1, the
+uncut `soft_baymax_neural` scene took a median of 850 ms per physics frame
+(833–913 ms) with `--network float32` and 52 ms (27–139 ms) with
+`--network metal`. This was one run per backend: 16 consecutive live
+`Example.step()` calls after four warm-up frames, using the default collision
+settings, two substeps and five iterations per substep, with no rendering,
+initialization or replay in the measurement. Neither run included cuts.
+
+With the bundled weights on 24- and 9,261-vertex tet graphs, the worst
+absolute differences in the tested inputs were 0.0038 in the predicted
+direction (update divided by its step scale) and 0.000058 in log step scale.
+The full Metal Baymax scene also stepped for 270 frames with self-contact
+and all six scripted incisions, rebuilding the network after each cut and
+ending with 10 material pieces.

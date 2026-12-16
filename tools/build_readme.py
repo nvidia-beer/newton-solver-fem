@@ -94,7 +94,8 @@ def make_readme(root=ROOT, *, require_videos=False):
         "then from this directory:\n",
         "```bash\nuv sync --locked --extra examples\n./run.sh --list\n./run.sh linear_fem --viewer null --num-frames 2 --test\n./run.sh linear_fem\n```\n",
         "macOS runs physics and training on the CPU; CUDA graphs, native tensor cores and Nsight profiling "
-        "are Linux/NVIDIA features. See the [example guide](docs/usage.md#macos-apple-silicon) "
+        "are Linux/NVIDIA features. To run Baymax's network inference on the Apple GPU, use "
+        "`./run.sh soft_baymax_neural --network metal`. See the [example guide](docs/usage.md#macos-apple-silicon) "
         "for options that are practical on a laptop.\n",
         "On Linux, Docker is also available:\n",
         "```bash\n./docker/build.sh\n./docker/run.sh                 # Choose an automatically discovered example.\n./docker/run.sh --list          # List examples without Docker or GPU access.\n./docker/run.sh <example>       # Run one example.\n```\n",
