@@ -69,11 +69,41 @@ To run Baymax's neural optimizer on the Apple GPU:
 ./run.sh soft_baymax_neural --network metal --viewer null --num-frames 2 --test
 ```
 
-The launcher installs the optional `metal` extra for those commands. Metal runs
-only the network inference; tetrahedral physics, contact and cutting stay on
-the CPU. It supports the bundled Baymax architecture (width 96, one graph
+The launcher installs the optional `metal` extra for those commands. With
+`--network metal` alone, the GPU runs inference; tetrahedral physics, contact
+and cutting stay on the CPU. Large surfaces automatically use up to eight
+CPU workers for contact. Metal supports the bundled Baymax architecture (width 96, one graph
 block), including custom weights that fit in FP16. For other architectures, use
 `--network float32` or omit the option.
+
+For the experimental **GPU physics and inference** path, run:
+
+```bash
+./run.sh soft_baymax_neural --metal-physics
+./run.sh soft_baymax_neural --metal-physics --viewer null --num-frames 30 --test
+```
+
+This selects the Metal network automatically. Keep self-collision enabled.
+Newton's state arrays still live on the CPU; do not set `--device metal`.
+The time step runs on the Apple GPU, including FEM forces, contact, projection,
+grips and the ground. Cutting, topology rebuilds and host orchestration stay
+on the CPU. This is an MLX/Metal backend, not Core ML or the Neural Engine.
+Different rounding can change the trajectory and what a later stroke cuts.
+Use the hybrid `--network metal` mode for the Warp reference behavior.
+
+To time live physics through the six scripted cuts and compare against serial
+CPU contact with the same Metal network, run from the repository root:
+
+```bash
+uv run --locked --extra examples --extra metal python -m tests.benchmark_metal --compare
+```
+
+Omit `--compare` for just the optimized run. The benchmark reports cut times
+separately, checks signed volume ratios, and in comparison mode requires
+identical hashes of particle states and ordered contact lists.
+Replace `--compare` with `--metal-physics` to time the GPU step. Use
+`--audit-contacts` to compare every GPU search to Warp at identical proxy
+positions instead of timing it.
 
 The default scenes and training schedules were sized for an NVIDIA GPU:
 start with a small particle count for `tensor_core_mlp`, try `soft_baymax_cg`
@@ -283,9 +313,15 @@ compiled; this is read from Warp 1.20.1 and was not run. The tensor-core
 kernels were run on one device, an NVIDIA GB10 (sm_121).
 
 On Apple Silicon, `network="metal"` opts into Metal inference with CPU
-Warp physics. Install `uv sync --locked --extra metal` if using the solver
-directly. An explicit request raises if Metal or the required architecture
-is unavailable; `auto` never selects Metal.
+Warp physics by default. Install `uv sync --locked --extra metal` if using
+the solver directly. An explicit request raises if Metal or the required
+architecture is unavailable; `auto` never selects Metal by itself.
+For GPU physics also pass `metal_physics=MetalPhysics(floor=floor, holds=holds)`
+to `SolverNeuralSoftOptimizer`, with `MetalPhysics` imported from `newton_solver_fem`.
+This path requires an `EmbeddedContactSurface`, self-contact, free active
+particles and the inversion guard. `floor` and `holds` are optional
+`EmbeddedPlaneContact` and `MaterialHolds`, in place of `gradient_terms`
+or `floor_stiffness`. The solver advances the grip targets once per step.
 
 On CUDA one frame of physics is one CUDA graph. With `--device cpu` and
 the default network, the solver steps eagerly through the FP32 kernels:

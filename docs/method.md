@@ -711,7 +711,7 @@ the same function in the torch module that is differentiated
 
 On Apple Silicon, `network="metal"` selects
 [MetalNetwork](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/inference/metal_network.py)
-for the bundled width-96, single-block architecture. CPU Warp still computes
+for the bundled width-96, single-block architecture. By default CPU Warp computes
 the forces, contact and position updates. At each iteration Metal receives the
 current and previous gradients, previous update, and log scale, and returns
 the new update and log scale synchronously. It keeps the weights, fixed mask
@@ -722,6 +722,29 @@ Gradient RMS is computed in FP32 relative to the largest free component to
 avoid overflow in the sum of squares; the carried log scale and step scaling
 are also FP32. This preserves the algorithm and fixed-boundary rules, not
 bitwise equality with Warp.
+
+Passing `metal_physics=MetalPhysics(...)` additionally selects the experimental
+[Metal step](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/metal/step.py)
+for an embedded contact surface with no fixed nodes. The active positions,
+velocities and learned history enter MLX at the substep boundary. The
+predictor, incremental potential gradient, embedded contact loads, inference,
+last-iteration soft-node Newton steps and volume correction, DAT projection
+and common momentum correction use GPU arrays. The predictor still gets
+one additional projection if it exhausts the travel budget. The host reads
+the refresh flag and the counts needed to size the next list, not the
+network inputs or outputs between iterations. It publishes the state,
+history and latest contact rows to Warp at the end of the substep.
+The cutter and construction of each new topology stay on the CPU.
+
+Metal uses FP32 where Warp can use FP64. The displacement mean carries
+rounding residuals through a tree reduction. The embedded floor computes
+$g_s=\sum_i w_{si}z_i-h$ and adds $\sum_s w_{si}k_s\min(g_s,0)$ along
+the vertical axis. Floor and grip contributions are gathered in sample
+order with compensated sums, not unordered floating-point scatter. Contact
+pushes use the same fixed-point unit bound as Warp but convert in FP32;
+two atomic 32-bit additions with low-word carry implement each 64-bit sum.
+The common momentum correction uses an FP32 mass-weighted reduction.
+This path does not differentiate through inference, projection or cuts.
 
 [ReferenceNetwork](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/inference/network.py)
 is written in the Warp language in FP32, on the CPU and on CUDA, and takes any
@@ -1051,7 +1074,7 @@ with the heuristic along the whole drop of 600 frames, the body toppled and at
 rest included, which pays for the build after some 300 detections. `"median"`
 builds in 6 ms on CUDA and detected no faster than the heuristic. On the CPU,
 where Warp has no `"lbvh"`, both names build with the heuristic, in 12 ms.
-One launch (`_detect`) fills one row per boundary vertex with triangle ids and
+On CUDA and in serial CPU execution, one launch (`_detect`) fills one row per boundary vertex with triangle ids and
 one row per boundary edge with the ids of higher-numbered edges, so each
 unordered edge pair is stored once. A row first keeps the boxes that its
 traversal meets and tests them afterwards; on CUDA the threads take the rows
@@ -1104,6 +1127,39 @@ took 1.5 to 3.7 times and a penalty gradient 1.1 to 6.7 times as long as from
 the list in three runs on a shared GPU, longer the more pairs there were.
 `list_overflow` counts the detections that ended so; the solver returns it
 from `pair_list_overflow()`.
+
+With `network="metal"`, CPU physics and at least 4,096 surface edges the solver runs
+contact on up to eight CPU workers. Warp executes a CPU launch serially.
+Each worker therefore runs a separate recorded launch, after the two BVHs
+have been refitted. `_detect_cpu` stripes blocks of at most 64 rows across
+workers. For each row it stamps the excluded primitive ids with the row's
+local slot in a private array, cleared once per detection. The stamp equals
+the slot exactly for ids in that row's filter. This lets the traversal test
+boxes immediately, using the same radius padding, closest points, strict
+distance comparison and lowest-id overflow rule as `_detect`. After all
+workers finish, `_pack_rows` adds their dropped-pair counts and appends
+sorted rows in serial CPU order. No nearest-neighbour limit is introduced.
+
+The same workers share long, complete lists for embedded division planes
+(at least 8,192 pairs) and penalty gradients (at least 32,768 pairs). The
+inversion guard partitions meshes with at least 8,192 tetrahedra. Each
+worker writes only its own partial results: CPU atomics within a Warp
+launch are not used to synchronize launches. A node's final fraction is
+the minimum of the surface and tetrahedron minima, and its contact load
+is the sum of the same rounded integers as in the serial penalty. No FP32
+sum changes order. Short lists use one CPU launch, and incomplete lists
+still fall back to the rows.
+
+With GPU physics, `MetalDetector` orders the primitives by rest-position
+Morton code and refits two complete binary trees from the current proxies.
+Each query traverses all overlapping boxes, applies the CSR exclusions and
+the same strict distance test, and inserts hits in ascending id order.
+A prefix sum of row counts gives disjoint list ranges. Neither the search
+nor the number of candidates tested is limited to a nearest-neighbour count.
+Unlike Warp, the Metal backend requires a complete compact list: it reports
+overflow and raises before using incomplete rows or an incomplete list.
+The GPU projection combines the proxy and tetrahedron limits by unsigned
+atomic minima of nonnegative FP32 fractions, whose bit ordering is monotone.
 
 [SelfContactPenalty](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/contact/self_contact.py)
 adds, over the recorded pairs,

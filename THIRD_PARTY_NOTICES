@@ -34,6 +34,12 @@ truncation, inference recorded with the physics in one CUDA graph, and
 procedural training scenes. No NeDO checkpoint is bundled or used: the bundled
 network weights were trained with the example train_neural_soft_optimizer.
 
+The optional GPU physics under neural_soft_optimizer/metal/ translates the
+above solver and contact equations to Metal. The segment closest-point
+routine in distances.py adapts Warp 1.20.1, warp/native/intersect.h
+(https://github.com/NVIDIA/warp), copyright (c) 2022 NVIDIA CORPORATION
+& AFFILIATES, under the Apache License 2.0. See LICENSE.
+
 The optional Metal inference in
 src/newton_solver_fem/_src/solvers/neural_soft_optimizer/inference/metal_network.py
 adapts Ofir Ozeri's Apache-2.0 NeDO-Metal at commit 6322482

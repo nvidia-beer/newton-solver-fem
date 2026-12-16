@@ -40,6 +40,7 @@ from ._src.solvers import (
 )
 from ._src.solvers import neural_soft_optimizer as _neural_soft_optimizer
 from ._src.solvers.neural_soft_optimizer import EmbeddedContactSurface
+from ._src.solvers.neural_soft_optimizer.metal import MetalPhysics
 from ._src.tensor_cores import Float32MLP, TensorCoreMLP
 
 __all__ = [
@@ -69,6 +70,7 @@ __all__ = [
     "TetrahedralTunnelGuide",
     "CutConnectivityDebug",
     "SolverNeuralSoftOptimizer",
+    "MetalPhysics",
     "SelfContact",
     "EmbeddedContactSurface",
     "IncrementalPotential",

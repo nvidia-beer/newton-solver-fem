@@ -15,6 +15,7 @@ from unittest import mock
 import numpy as np
 import warp as wp
 
+from newton_solver_fem._src.solvers.neural_soft_optimizer.contact import parallel
 from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.detection import (
     _BOX_BUFFER,
     _PAIR_CAPACITY,
@@ -173,6 +174,34 @@ class TestSurfaceContactDetector(unittest.TestCase):
         # also the neighbours beyond two rings on the inside of the turn.
         for radius, least_pairs in ((0.004, 40), (0.008, 150), (0.016, 500)):
             self.assert_pairs_match_reference(surface, folded.astype(np.float32), radius, least_pairs)
+
+    @mock.patch.object(parallel, "WORKERS", 3)
+    def test_parallel_cpu_keeps_serial_rows_list_order_and_overflow_across_refits(self):
+        rest, folded, tetrahedra = _sheet()
+        surface = ContactSurface(tetrahedra, rest, filter_rings=2, device="cpu")
+        for tight in (False, True):
+            capacities = (
+                dict(vt_capacity=2, ee_capacity=3, pair_capacity=17)
+                if tight
+                else dict(vt_capacity=128, ee_capacity=128)
+            )
+            serial = SurfaceContactDetector(surface, 0.016, **capacities)
+            threaded = SurfaceContactDetector(surface, 0.016, parallel_cpu=True, **capacities)
+            for positions in (folded, rest, folded):
+                x = wp.array(positions, dtype=wp.vec3, device="cpu")
+                serial.detect(x)
+                threaded.detect(x)
+                self.assert_same_rows(serial, threaded)
+                for field in ("reference", "pair_count", "overflow", "list_overflow"):
+                    np.testing.assert_array_equal(getattr(threaded, field).numpy(), getattr(serial, field).numpy())
+                count = int(serial.pair_count.numpy()[0])
+                np.testing.assert_array_equal(threaded.pairs.numpy()[:count], serial.pairs.numpy()[:count])
+            if tight:
+                self.assertGreater(threaded.overflow.numpy().min(), 0)
+                self.assertGreaterEqual(threaded.list_overflow.numpy()[0], 2)
+            else:
+                np.testing.assert_array_equal(threaded.overflow.numpy(), 0)
+                np.testing.assert_array_equal(threaded.list_overflow.numpy(), 0)
 
     def test_pairs_between_two_blocks_match_the_exhaustive_float64_reference(self):
         rest, tetrahedra = _two_blocks()

@@ -9,6 +9,7 @@ import operator
 import numpy as np
 import warp as wp
 
+from . import parallel
 from .separators import _FP32_EPS
 
 # An edge whose squared length [m²] is at most this value is a point for wp.closest_point_edge_edge.
@@ -470,6 +471,90 @@ def _detect(
         )
 
 
+@wp.kernel(enable_backward=False)
+def _detect_cpu(
+    x: wp.array[wp.vec3],
+    vertices: wp.array[wp.int32],
+    faces: wp.array[wp.vec3i],
+    edges: wp.array[wp.vec2i],
+    vt_offsets: wp.array[wp.int32],
+    vt_filter: wp.array[wp.int32],
+    ee_offsets: wp.array[wp.int32],
+    ee_filter: wp.array[wp.int32],
+    face_bvh: wp.uint64,
+    edge_bvh: wp.uint64,
+    radius: float,
+    order: wp.array[wp.int32],
+    excluded: wp.array[wp.int32],
+    vt_pairs: wp.array2d[wp.int32],
+    vt_count: wp.array[wp.int32],
+    ee_pairs: wp.array2d[wp.int32],
+    ee_count: wp.array[wp.int32],
+    dropped: wp.array[wp.int32],
+):
+    # One serial CPU loop per worker. Stamp the excluded ids with the current slot instead of
+    # binary-searching the same filter for every box. Every slot is unique until the next clear.
+    for i in range(excluded.shape[0]):
+        excluded[i] = -1
+    for slot in range(order.shape[0]):
+        row = order[slot]
+        found = int(0)
+        other = int(0)
+        if row < vertices.shape[0]:
+            for k in range(vt_offsets[row], vt_offsets[row + 1]):
+                excluded[vt_filter[k]] = slot
+            p = x[vertices[row]]
+            reach = wp.vec3(_box_reach(radius, p, p))
+            query = wp.bvh_query_aabb(face_bvh, p - reach, p + reach)
+            while wp.bvh_query_next(query, other):
+                if excluded[other] != slot:
+                    found = _record_triangle(p, other, x, faces, radius, vt_pairs, row, found)
+            stored = wp.min(found, vt_pairs.shape[1])
+            _sort_ascending(vt_pairs, row, stored)
+            vt_count[row] = stored
+            dropped[0] += found - stored
+        else:
+            edge = row - vertices.shape[0]
+            for k in range(ee_offsets[edge], ee_offsets[edge + 1]):
+                excluded[ee_filter[k]] = slot
+            ends = edges[edge]
+            a, b = x[ends[0]], x[ends[1]]
+            lower, upper = wp.min(a, b), wp.max(a, b)
+            reach = wp.vec3(_box_reach(radius, lower, upper))
+            query = wp.bvh_query_aabb(edge_bvh, lower - reach, upper + reach)
+            while wp.bvh_query_next(query, other):
+                if other > edge and excluded[other] != slot:
+                    found = _record_edge(a, b, other, x, edges, radius, ee_pairs, edge, found)
+            stored = wp.min(found, ee_pairs.shape[1])
+            _sort_ascending(ee_pairs, edge, stored)
+            ee_count[edge] = stored
+            dropped[1] += found - stored
+
+
+@wp.kernel(enable_backward=False)
+def _pack_rows(
+    vertices: wp.array[wp.int32],
+    vt_pairs: wp.array2d[wp.int32],
+    vt_count: wp.array[wp.int32],
+    ee_pairs: wp.array2d[wp.int32],
+    ee_count: wp.array[wp.int32],
+    pairs: wp.array[wp.vec2i],
+    pair_count: wp.array[wp.int32],
+    list_overflow: wp.array[wp.int32],
+    dropped: wp.array2d[wp.int32],
+    overflow: wp.array[wp.int32],
+):
+    """One CPU thread concatenates completed rows in the serial detector's order."""
+    for worker in range(dropped.shape[0]):
+        for kind in range(2):
+            overflow[kind] += dropped[worker, kind]
+            dropped[worker, kind] = 0
+    for row in range(vt_count.shape[0]):
+        _list_row(vertices[row], vt_pairs, row, vt_count[row], pairs, pair_count, list_overflow)
+    for edge in range(ee_count.shape[0]):
+        _list_row(-1 - edge, ee_pairs, edge, ee_count[edge], pairs, pair_count, list_overflow)
+
+
 class SurfaceContactDetector:
     """Pairs of one contact surface that are closer than a query radius.
 
@@ -491,9 +576,9 @@ class SurfaceContactDetector:
     once at ``surface.rest_positions`` and every detection refits the boxes:
     a refit is one counter reset and one kernel, it allocates nothing, and a
     hierarchy grouped by material neighbourhood stays tight while the solid
-    deforms. All buffers are allocated here,
-    so ``detect`` can be recorded in a CUDA graph and replayed; among them are
-    256 box ids, 1 KiB, for every row, which a detection uses as scratch.
+    deforms. CUDA uses 256 box ids, 1 KiB, of scratch per row. The threaded
+    CPU path tests boxes on the fly and keeps a filter stamp per primitive
+    per worker instead.
 
     Args:
         surface: The contact surface whose pairs are detected.
@@ -505,6 +590,7 @@ class SurfaceContactDetector:
             on it. The surface-area heuristic gives the shortest detections; "lbvh" builds much faster on CUDA
             and suits a detector that is replaced after few detections, see ``_BVH_CONSTRUCTOR``. On the CPU
             "lbvh" builds with the heuristic.
+        parallel_cpu: Split CPU queries among workers and pack the results in serial row order.
 
     Attributes:
         surface: The contact surface the pairs refer to.
@@ -534,6 +620,7 @@ class SurfaceContactDetector:
         ee_capacity: int = 32,
         pair_capacity: int | None = None,
         bvh_constructor: str = _BVH_CONSTRUCTOR,
+        parallel_cpu: bool = False,
     ):
         if not math.isfinite(query_radius) or query_radius <= 0.0:
             raise ValueError("The query radius of contact detection must be finite and positive.")
@@ -542,6 +629,8 @@ class SurfaceContactDetector:
         capacity_message = "The row capacities of contact detection must be positive integers."
         self.surface = surface
         self.device = surface.faces.device
+        if parallel_cpu and not self.device.is_cpu:
+            raise ValueError("Parallel CPU contact search requires a CPU detector.")
         self.query_radius = float(query_radius)
         self.vt_capacity = positive_integer(vt_capacity, capacity_message)
         self.ee_capacity = positive_integer(ee_capacity, capacity_message)
@@ -574,15 +663,20 @@ class SurfaceContactDetector:
         self._edge_lower = wp.zeros(edge_count, dtype=wp.vec3, device=self.device)
         self._edge_upper = wp.zeros(edge_count, dtype=wp.vec3, device=self.device)
         self._update_bounds(surface.rest_positions)
-        # Scratch of a detection: the boxes that each row keeps from its traversal. Written before it is read.
-        self._vt_boxes = wp.empty((vertex_rows, _BOX_BUFFER), dtype=wp.int32, device=self.device)
-        self._ee_boxes = wp.empty((edge_count, _BOX_BUFFER), dtype=wp.int32, device=self.device)
         self.bvh_constructor = bvh_constructor
         # Warp has no "lbvh" on the CPU: it would warn and build with the surface-area heuristic.
         constructor = bvh_constructor if self.device.is_cuda or bvh_constructor != "lbvh" else "sah"
         self._face_bvh = wp.Bvh(self._face_lower, self._face_upper, constructor=constructor)
         self._edge_bvh = wp.Bvh(self._edge_lower, self._edge_upper, constructor=constructor)
 
+        self.cpu_workers = min(vertex_rows + edge_count, parallel.WORKERS) if parallel_cpu else 1
+        if self.cpu_workers > 1:
+            self._parallel = self._record_cpu_queries()
+            return
+
+        # The boxes that each row keeps from its traversal. Written before they are read.
+        self._vt_boxes = wp.empty((vertex_rows, _BOX_BUFFER), dtype=wp.int32, device=self.device)
+        self._ee_boxes = wp.empty((edge_count, _BOX_BUFFER), dtype=wp.int32, device=self.device)
         # The row that each thread of the detection takes, vertex rows before edge rows so that only one warp
         # holds both kinds. On CUDA each kind follows a Morton curve through the rest positions; on the CPU,
         # where threads run one after the other, the rows keep their order and the pair list follows it.
@@ -597,6 +691,37 @@ class SurfaceContactDetector:
         # Private: the tests lower it to send rows through the second traversal with its tests.
         self._box_limit = _BOX_BUFFER
 
+    def _query_inputs(self, x):
+        surface = self.surface
+        inputs = [x, surface.vertices, surface.faces, surface.edges, surface.vt_filter_offsets, surface.vt_filter]
+        inputs += [surface.ee_filter_offsets, surface.ee_filter, self._face_bvh.id, self._edge_bvh.id]
+        return [*inputs, self.query_radius]
+
+    def _record_cpu_queries(self):
+        """Partition queries by row, sharing only read-only inputs and the refitted trees."""
+        surface = self.surface
+        rows = len(surface.vertices) + len(surface.edges)
+        workers = self.cpu_workers
+        dropped = wp.zeros((workers, 2), dtype=wp.int32, device=self.device)
+        excluded = wp.empty((workers, max(len(surface.faces), len(surface.edges))), dtype=wp.int32, device=self.device)
+        inputs = self._query_inputs(self.reference)
+        outputs = [self.vt_pairs, self.vt_count, self.ee_pairs, self.ee_count]
+        # Cuts produce clusters of expensive rows. Stripe short contiguous blocks across workers.
+        order = np.arange(rows, dtype=np.int32)
+        owner = order // min(64, rows // workers) % workers
+        commands = []
+        for i in range(workers):
+            chunk = wp.array(order[owner == i], dtype=wp.int32, device=self.device)
+            args = [*inputs, chunk, excluded[i], *outputs, dropped[i]]
+            commands.append(wp.launch(_detect_cpu, 1, args, device=self.device, record_cmd=True))
+        pack = [surface.vertices, *outputs]
+        pack += [self.pairs, self.pair_count, self.list_overflow, dropped, self.overflow]
+        return commands, wp.launch(_pack_rows, 1, pack, device=self.device, record_cmd=True)
+
+    def parallel_pairs(self, minimum: int) -> bool:
+        """Use CPU partitions only for complete lists long enough to amortize a reduction."""
+        return self.cpu_workers > 1 and minimum <= self.pair_count.numpy()[0] <= self.pair_capacity
+
     def _update_bounds(self, x):
         surface, on = self.surface, {"device": self.device}
         wp.launch(_face_bounds, surface.faces.shape[0], [x, surface.faces], [self._face_lower, self._face_upper], **on)
@@ -605,7 +730,7 @@ class SurfaceContactDetector:
     def detect(self, x: wp.array[wp.vec3]) -> None:
         """Record the pairs closer than ``query_radius`` at positions ``x`` [m], shape (V,), on ``device``.
 
-        ``x`` is copied to ``reference``. The call allocates nothing and reads nothing back, so it may be
+        ``x`` is copied to ``reference``. On CUDA the call allocates nothing and reads nothing back, so it may be
         recorded in a CUDA graph. An array of another type, shape or device raises ``ValueError`` before
         anything is written.
         """
@@ -614,16 +739,15 @@ class SurfaceContactDetector:
         # A launch with an array of another device is not always refused: a CUDA array on the CPU crashes.
         if x.device != self.device:
             raise ValueError("Contact detection requires positions on the device of its contact surface.")
-        surface = self.surface
         wp.copy(self.reference, x)
         self._update_bounds(x)
         self._face_bvh.refit()
         self._edge_bvh.refit()
         self.pair_count.zero_()
-        inputs = [x, surface.vertices, surface.faces, surface.edges, surface.vt_filter_offsets, surface.vt_filter]
-        inputs += [surface.ee_filter_offsets, surface.ee_filter, self._face_bvh.id, self._edge_bvh.id]
-        # A row keeps no more boxes than its part of the scratch holds.
-        inputs += [self.query_radius, self._row_order, min(self._box_limit, _BOX_BUFFER)]
-        outputs = [self._vt_boxes, self._ee_boxes, self.vt_pairs, self.vt_count, self.ee_pairs, self.ee_count]
-        outputs += [self.overflow, self.pairs, self.pair_count, self.list_overflow]
-        wp.launch(_detect, surface.vertices.shape[0] + surface.edges.shape[0], inputs, outputs, device=self.device)
+        if self.cpu_workers > 1:
+            parallel.run(*self._parallel)
+        else:
+            inputs = [*self._query_inputs(x), self._row_order, min(self._box_limit, _BOX_BUFFER)]
+            outputs = [self._vt_boxes, self._ee_boxes, self.vt_pairs, self.vt_count, self.ee_pairs, self.ee_count]
+            outputs += [self.overflow, self.pairs, self.pair_count, self.list_overflow]
+            wp.launch(_detect, len(self._row_order), inputs, outputs, device=self.device)

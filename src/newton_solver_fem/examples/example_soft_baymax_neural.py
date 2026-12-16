@@ -38,6 +38,7 @@ from newton_solver_fem import (
     EmbeddedContactSurface,
     EmbeddedPlaneContact,
     MaterialHolds,
+    MetalPhysics,
     SceneDistribution,
     SelfContact,
     SolverNeuralSoftOptimizer,
@@ -210,13 +211,24 @@ class Example(SoftBaymax):
         three axes without a floor. The solver is built at ``state_0``: it starts as after a ``reset`` there.
         """
         holds, stiffness = self.holds, self.args.ground_stiffness
-        energy = wp.zeros(1, dtype=wp.float64, device=self.device)
-        terms = [lambda x, gradient: holds.add_energy_gradient(x, energy, gradient)]
+        floor = None
         if stiffness:
             floor = EmbeddedPlaneContact(
                 self.state_0.particle_q, self.cutter.surface, height=0.0, stiffness=stiffness, model=self.model
             )
-            terms.append(floor.add_gradient)
+        network = self.args.network
+        physics = None
+        terms = []
+        if self.args.metal_physics:
+            if network not in ("auto", "metal") or not self.args.self_collision:
+                raise ValueError("--metal-physics requires self-collision and a Metal network.")
+            network = "metal"
+            physics = MetalPhysics(floor=floor, holds=holds)
+        else:
+            energy = wp.zeros(1, dtype=wp.float64, device=self.device)
+            terms.append(lambda x, gradient: holds.add_energy_gradient(x, energy, gradient))
+            if floor is not None:
+                terms.append(floor.add_gradient)
         return SolverNeuralSoftOptimizer(
             self.model,
             self._weights,
@@ -227,7 +239,8 @@ class Example(SoftBaymax):
             gradient_terms=terms,
             balance_momentum=True,
             balance_axes=(True, True, not stiffness),
-            network=self.args.network,
+            network=network,
+            metal_physics=physics,
             state=self.state_0,
         )
 
@@ -270,7 +283,8 @@ class Example(SoftBaymax):
         """
         q, qd = self.state_0.particle_q, self.state_0.particle_qd
         for _ in range(self.args.substeps):
-            self.holds.advance_targets(self.sim_dt, q)
+            if not self.args.metal_physics:
+                self.holds.advance_targets(self.sim_dt, q)
             if free_balance is not None:
                 free_balance.begin_step(q, qd)
             solver.step(self.state_0, self.state_0, None, None, self.sim_dt)
@@ -388,6 +402,11 @@ class Example(SoftBaymax):
             choices=("auto", "float32", "tensor_core", "metal"),
             default="auto",
             help="Inference backend. Metal runs the bundled network architecture on an Apple GPU with CPU physics.",
+        )
+        parser.add_argument(
+            "--metal-physics",
+            action="store_true",
+            help="Experimental Apple GPU physics and inference. Requires self-collision. Cuts rebuild on the CPU.",
         )
         parser.add_argument(
             "--train-steps",

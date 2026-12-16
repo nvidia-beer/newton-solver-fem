@@ -308,6 +308,8 @@ class TestExampleLauncher(unittest.TestCase):
         for arguments, extras in (
             (["--network", "metal"], ["examples", "metal"]),
             (["--network=metal"], ["examples", "metal"]),
+            (["--metal-physics"], ["examples", "metal"]),
+            (["--metal-physics", "--network", "metal"], ["examples", "metal"]),
             (["--network", "float32"], ["examples"]),
             (["--weights", "metal.npz"], ["examples"]),
         ):

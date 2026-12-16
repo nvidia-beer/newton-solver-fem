@@ -29,6 +29,7 @@ from .contact.surface import _TET_EDGES, ContactSurface
 from .contact.truncation import DivideAndTruncate
 from .energy import IncrementalPotential
 from .inference.network import ReferenceNetwork
+from .metal import MetalPhysics
 from .weights import INITIAL_LOG_SCALE, NetworkWeights
 
 # The contact radius is compared with (1 - gamma) r_q, a product that binary rounding can leave a few ulps below
@@ -586,7 +587,10 @@ class SolverNeuralSoftOptimizer(SolverBase):
             takes the float32 kernels. ``"tensor_core"`` raises instead: ``ValueError`` with the reason where those
             kernels do not apply and ``RuntimeError`` where they do not build. ``"float32"`` takes the float32 kernels,
             which also evaluate weights beyond the float16 range. ``"metal"`` opts into Apple GPU inference
-            for the bundled width-96, depth-1 architecture, with Warp physics on the CPU.
+            for the bundled width-96, depth-1 architecture, with Warp physics on the CPU by default.
+        metal_physics: With ``network="metal"`` run the embedded self-contact step on the GPU as well.
+            Pass the floor and holds through ``MetalPhysics`` instead of Warp gradient callbacks.
+            Requires free nodes and an inversion guard. Cutting and topology rebuilds remain on the host.
         state: The state that the first step starts from, its ``particle_q`` [m] and ``particle_qd`` [m/s], or ``None``
             for ``model.particle_q`` and ``model.particle_qd``. The solver starts as after a :meth:`reset` at this
             state, which then need not follow the construction: with self-contact it would detect the pairs a second
@@ -625,6 +629,7 @@ class SolverNeuralSoftOptimizer(SolverBase):
         balance_momentum: bool = False,
         balance_axes: Sequence[bool] | None = None,
         network: str = "auto",
+        metal_physics: MetalPhysics | None = None,
         state: State | None = None,
     ):
         super().__init__(model)
@@ -637,6 +642,17 @@ class SolverNeuralSoftOptimizer(SolverBase):
         terms = tuple(gradient_terms)
         if not all(callable(term) for term in terms):
             raise ValueError("Every gradient term must be a callable taking the positions and the gradient.")
+        if metal_physics is not None:
+            if not isinstance(metal_physics, MetalPhysics) or network != "metal":
+                raise ValueError('Metal physics requires a MetalPhysics configuration and network="metal".')
+            if contact_surface is None or self_contact is None or not prevent_inversion:
+                raise ValueError("Metal physics requires embedded self-contact and the inversion guard.")
+            if terms or floor_stiffness is not None:
+                raise ValueError(
+                    "Use MetalPhysics(floor=..., holds=...) instead of Warp gradient terms or a nodal floor."
+                )
+            if metal_physics.floor is not None and balance_momentum and balance_axes is None:
+                balance_axes = (True, True, False)
         if model.tet_count == 0:
             raise ValueError("The neural soft optimizer needs a model with tetrahedra.")
         if not isinstance(balance_momentum, bool):
@@ -652,6 +668,8 @@ class SolverNeuralSoftOptimizer(SolverBase):
                 raise ValueError("The balanced axes are three bools, one per axis of the model.")
             if not any(balance_axes):
                 raise ValueError("The momentum balance needs at least one balanced axis.")
+            if metal_physics is not None and metal_physics.floor is not None and balance_axes[2]:
+                raise ValueError("A Metal step with an embedded floor cannot balance the vertical axis.")
             if floor_stiffness is not None and balance_axes[int(model.up_axis)]:
                 raise ValueError(
                     "The momentum cannot be balanced along the up axis beside floor_stiffness: "
@@ -752,6 +770,7 @@ class SolverNeuralSoftOptimizer(SolverBase):
                 ee_capacity=self_contact.ee_capacity,
                 pair_capacity=self_contact.pair_capacity,
                 bvh_constructor=self_contact.bvh_constructor,
+                parallel_cpu=self.network == "metal" and metal_physics is None and len(surface.edges) >= 4096,
             )
             guard = dict(gamma=self_contact.gamma, prevent_inversion=prevent_inversion, fixed=fixed)
             penalty = dict(radius=self_contact.contact_radius, stiffness=self_contact.stiffness)
@@ -817,6 +836,11 @@ class SolverNeuralSoftOptimizer(SolverBase):
             update=self._update,
             new_log_scale=self._new_log_scale,
         )
+        self._metal_step = None
+        if metal_physics is not None:
+            from .metal.step import MetalStep
+
+            self._metal_step = MetalStep(self, metal_physics)
         if state is None:
             self._restart(model.particle_q, model.particle_qd)
         else:
@@ -844,6 +868,9 @@ class SolverNeuralSoftOptimizer(SolverBase):
         potential, truncation = self.potential, self.truncation
         if not math.isclose(dt, potential.dt, rel_tol=_DT_TOLERANCE, abs_tol=0.0):
             raise ValueError(f"The solver was built for the step size {potential.dt} s and cannot take {dt} s.")
+        if self._metal_step is not None:
+            self._metal_step.step(self, state_in, state_out)
+            return
         device = self.device
         count = potential.particle_count
         x = self._x
@@ -946,6 +973,8 @@ class SolverNeuralSoftOptimizer(SolverBase):
         terms as they are now. It is evaluated and read back here, so this is for the host between steps or
         graph launches, not for a recorded graph, and it is meaningful once a step has run.
         """
+        if self._metal_step is not None:
+            return self._metal_step.residual(self)
         self._evaluate_gradient()
         gradient = self._gradient.numpy()[self._free].astype(np.float64)
         return math.sqrt(float(np.sum(gradient * gradient)) / max(len(gradient), 1))
@@ -1071,7 +1100,11 @@ class SolverNeuralSoftOptimizer(SolverBase):
             rows = [self._q, self._previous_qd]
             wp.launch(_gather_pair, self._q.shape[0], [q, qd, self._particles], rows, device=self.device)
             q = self._q
-        if self.truncation is not None:
+        if self._metal_step is not None:
+            self._metal_step.reset(q)
+            self.truncation._travel.zero_()
+            self.truncation.refresh.zero_()
+        elif self.truncation is not None:
             self.truncation.detect(q)
 
     def _evaluate_gradient(self) -> None:

@@ -626,7 +626,8 @@ uncut `soft_baymax_neural` scene took a median of 850 ms per physics frame
 `--network metal`. This was one run per backend: 16 consecutive live
 `Example.step()` calls after four warm-up frames, using the default collision
 settings, two substeps and five iterations per substep, with no rendering,
-initialization or replay in the measurement. Neither run included cuts.
+initialization or replay in the measurement. Neither run included cuts;
+both used serial CPU contact.
 
 With the bundled weights on 24- and 9,261-vertex tet graphs, the worst
 absolute differences in the tested inputs were 0.0038 in the predicted
@@ -634,3 +635,60 @@ direction (update divided by its step scale) and 0.000058 in log step scale.
 The full Metal Baymax scene also stepped for 270 frames with self-contact
 and all six scripted incisions, rebuilding the network after each cut and
 ending with 10 material pieces.
+
+### Parallel CPU contact with Metal inference
+
+On the same M5, [the six-cut benchmark](../tests/benchmark_metal.py)
+ran the same Metal network first with serial contact, then with eight CPU
+workers. It timed 266 live physics frames of 270 (four warm-up frames),
+with the default two substeps, five iterations, 10 mm query radius, 1.5 mm
+contact radius and 384/576 row capacities. It excluded initialization,
+rendering, cut/rebuild calls, hashing and volume checks. Run it with
+`uv run --locked --extra examples --extra metal python -m tests.benchmark_metal --compare`.
+
+Mean physics time fell from 222.45 to 77.72 ms per frame (2.86×), median
+from 153.04 to 61.97 ms and p95 from 639.29 to 173.06 ms. Mean detection
+fell from 100.97 to 21.08 ms, projection from 66.83 to 19.01 ms and the
+proxy penalty from 13.68 to 4.21 ms. Network time also varied (33.63 and
+25.08 ms); the network implementation was unchanged. After the sixth cut,
+the last 30 frames averaged 605.97 and 168.68 ms, respectively. These are
+one paired run, not a frame-rate guarantee. The six separate cut and
+rebuild calls still took 220–645 ms each with eight workers.
+
+The runs had identical SHA-256 digests over every detection's count and
+ordered pairs and every frame's particle positions and velocities. No
+row or list overflowed. Every frame ended with finite states and positive
+signed volume ratios across all active fragments (minimum $\det F=0.20962$).
+This checks equivalence to serial contact on this trajectory, not the
+absence of all intersections or convergence of the neural optimizer.
+`test_dat_detection.py` also checks deliberately undersized rows and lists
+through repeated refits; `test_dat_cut_truncation.py` compares the bits of
+the node limits, projected positions and gradients with and without the
+row fallback.
+
+### Experimental Metal physics (2026-12-16)
+
+On the same M5, `python -m tests.benchmark_metal --metal-physics` followed
+by the same command without the flag measured the GPU and hybrid paths.
+The GPU run averaged 20.30 ms per physics frame (median 18.36, p95 34.17);
+the hybrid run averaged 74.48 ms (median 59.18, p95 169.20). Before cuts
+the means were 15.32 and 40.78 ms. After six cuts they were 31.66 and
+164.20 ms. Cut/rebuild calls took 224–639 ms on the GPU path, excluded
+from live physics as above. MLX dispatch is lazy, so the GPU measurement
+times whole synchronized steps, not the Python calls that enqueue kernels.
+
+The inputs and numerical budgets were the same, but the trajectories were
+**not identical**. The RMS position difference over active particles was
+2.1 µm after the first frame and 2.35 mm just before the first cut. After
+cuts the particle indices need not refer to the same material. The GPU run
+ended with 11 pieces, the hybrid run with 10; these are workload timings,
+not a fixed-topology kernel speed comparison. The minimum signed volume
+ratio at frame boundaries was 0.0676972 on Metal and 0.20962 on Warp.
+
+`python -m tests.benchmark_metal --audit-contacts` reran the GPU trajectory
+with an independent Warp detector at the **same proxy positions** for every
+GPU search. All 47,845,637 ordered pairs across 543 detections matched
+without overflow. This tests the search, not the equivalence of force or
+projection arithmetic. `tests/test_metal_*.py` compare those stages at
+common inputs, and `tests/test_neural_soft_metal.py` covers the complete
+step, including grip motion, separate output buffers, reset and cut rebuild.

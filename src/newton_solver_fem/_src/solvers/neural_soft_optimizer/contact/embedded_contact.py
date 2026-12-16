@@ -19,6 +19,7 @@ import types
 import numpy as np
 import warp as wp
 
+from . import parallel
 from .detection import SurfaceContactDetector
 from .embedded_surface import EmbeddedContactSurface
 from .self_contact import SelfContactPenalty
@@ -169,6 +170,8 @@ def _truncate_proxy_pairs(
     pair_count: wp.array[wp.int32],
     threads: int,
     gamma: float,
+    worker: int,
+    workers: int,
     fraction: wp.array[float],
 ):
     # The pairs are read as ``truncation._truncate_pairs`` reads them: thread k of ``threads`` takes the entries
@@ -177,7 +180,8 @@ def _truncate_proxy_pairs(
     thread = wp.tid()
     listed = pair_count[0]
     if listed <= pairs.shape[0]:
-        for slot in range(thread, listed, threads):
+        begin, end = parallel.partition(listed, worker, workers)
+        for slot in range(begin + thread, end, threads):
             pair = pairs[slot]
             if pair[0] >= 0:
                 _truncate_vertex_triangle(
@@ -338,7 +342,7 @@ class EmbeddedDivideAndTruncate(DivideAndTruncate):
     guarantee is for the proxy surface and the pairs that its filters leave, and pairs that lie micrometres apart
     lock their nodes unless ``EmbeddedContactSurface(rest_exclusion_radius=...)`` leaves them out, unguarded.
 
-    Both methods allocate nothing and read nothing back, so they may be recorded in a CUDA graph.
+    On CUDA both methods allocate nothing and read nothing back, so they may be recorded in a CUDA graph.
 
     Args:
         embedding: The proxies as functions of the rows of the solver.
@@ -384,6 +388,18 @@ class EmbeddedDivideAndTruncate(DivideAndTruncate):
         self.detector = detector
         self._points = wp.zeros(embedding.proxy_count, dtype=wp.vec3, device=self.device)
         self._moves = wp.zeros(embedding.proxy_count, dtype=wp.vec3, device=self.device)
+        if detector.cpu_workers > 1:
+            partial = wp.ones((detector.cpu_workers, self._vertex_count), dtype=float, device=self.device)
+            self._parallel_planes = parallel.record_pairs(
+                _truncate_proxy_pairs, self._plane_inputs(), partial, parallel.reduce_fractions, self._fraction
+            )
+
+    def _plane_inputs(self):
+        embedding, detector = self.embedding, self.detector
+        surface = embedding.surface
+        inputs = [self._points, self._moves, self._relative, embedding.nodes, embedding.weights, surface.faces]
+        inputs += [surface.edges, detector.vt_pairs, detector.vt_count, detector.ee_pairs, detector.ee_count]
+        return [*inputs, detector.pairs, detector.pair_count, self._pair_threads, self.gamma]
 
     def detect(self, x: wp.array[wp.vec3]) -> None:
         """Detect the pairs of the proxies of the node positions ``x`` [m], shape (R,), and restart the travel."""
@@ -392,14 +408,13 @@ class EmbeddedDivideAndTruncate(DivideAndTruncate):
 
     def _truncate_surface_pairs(self, current: wp.array[wp.vec3]) -> None:
         """Lower ``_fraction`` by the planes of the proxy pairs at the node positions ``current`` [m], shape (R,)."""
-        embedding, detector = self.embedding, self.detector
-        surface = embedding.surface
-        embedding.embed(current, self._points)
-        embedding.embed(self._relative, self._moves)
-        inputs = [self._points, self._moves, self._relative, embedding.nodes, embedding.weights, surface.faces]
-        inputs += [surface.edges, detector.vt_pairs, detector.vt_count, detector.ee_pairs, detector.ee_count]
-        inputs += [detector.pairs, detector.pair_count, self._pair_threads, self.gamma, self._fraction]
-        wp.launch(_truncate_proxy_pairs, self._pair_threads, inputs, device=self.device)
+        self.embedding.embed(current, self._points)
+        self.embedding.embed(self._relative, self._moves)
+        if self.detector.parallel_pairs(8192):
+            parallel.run(*self._parallel_planes)
+        else:
+            inputs = [*self._plane_inputs(), 0, 1, self._fraction]
+            wp.launch(_truncate_proxy_pairs, self._pair_threads, inputs, device=self.device)
 
 
 class EmbeddedSelfContactPenalty:
@@ -414,7 +429,7 @@ class EmbeddedSelfContactPenalty:
     its proxies in one fixed order. For a proxy bound to one node the gradient of the node is the gradient of
     :class:`SelfContactPenalty` at the proxy.
 
-    ``add_gradient`` allocates nothing and reads nothing back, so it may be recorded in a CUDA graph.
+    On CUDA ``add_gradient`` allocates nothing and reads nothing back, so it may be recorded in a CUDA graph.
 
     Args:
         embedding: The proxies as functions of the rows of the solver.

@@ -238,6 +238,20 @@ networks in `inference/`, the trainer and its torch module in `training/`, the s
   The neighbour kernel uses the solver's tetrahedral CSR graph; `_predict`
   applies this repository's inputs, fixed-vertex rules, and weights using MLX
   dense layers. No cloth forces, geometry or weights were ported.
+  With this backend, large surfaces use the CPU `_detect_cpu` and
+  `_pack_rows` kernels in `detection.py` for the same two BVHs and filters.
+  The parallel reductions in `parallel.py` and `self_contact.py` combine
+  the DAT minima and integer pushes; they do not change the plane or force
+  equations.
+- **Metal physics.** The optional
+  [GPU step](../src/newton_solver_fem/_src/solvers/neural_soft_optimizer/metal/step.py)
+  runs this package's Tet4 adaptation of the NeDO loop. `MetalEnergy`
+  evaluates the incremental potential gradient and cut corrections;
+  `MetalDetector` and `MetalPenalty` replace the Warp pair search and
+  contact gradient. `MetalProjection.project` implements the DAT relative
+  travel rule and `planes.py` supplies the VT/EE separators. The embedded
+  proxy limits and seven-pair tet guard are this package's extensions.
+  These physics kernels are not part of Ofir's inference port.
 - **Declared network.** NeDO's network is one torch module and its fused
   kernels are written for that module. Here the layers are one declaration,
   stages of steps, which the FP32 kernels and the tensor-core kernels both

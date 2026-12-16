@@ -7,6 +7,7 @@ import math
 
 import warp as wp
 
+from . import parallel
 from .detection import SurfaceContactDetector, edge_edge_separation, pair_threads, vertex_triangle_separation
 
 # The pushes of the pairs on a vertex are added as 64-bit integers and turned into a force once, so that the sum
@@ -120,13 +121,16 @@ def _add_pushes(
     radius: float,
     stiffness: wp.array[float],
     units_of_load: float,
+    worker: int,
+    workers: int,
     pushes: wp.array[_vec3l],
 ):
     thread = wp.tid()
     listed = pair_count[0]
     k = stiffness[0]
     if listed <= pairs.shape[0]:
-        for slot in range(thread, listed, threads):
+        begin, end = parallel.partition(listed, worker, workers)
+        for slot in range(begin + thread, end, threads):
             pair = pairs[slot]
             if pair[0] >= 0:
                 _push_vertex_triangle(pair[0], faces[pair[1]], x, radius, k, units_of_load, pushes)
@@ -144,6 +148,16 @@ def _add_pushes(
             edge = row - vertex_rows
             for slot in range(ee_count[edge]):
                 _push_edge_edge(edges[edge], edges[ee_pairs[edge, slot]], x, radius, k, units_of_load, pushes)
+
+
+@wp.kernel(enable_backward=False)
+def _reduce_pushes(partial: wp.array2d[_vec3l], pushes: wp.array[_vec3l]):
+    vertex = wp.tid()
+    total = _vec3l()
+    for worker in range(partial.shape[0]):
+        total += partial[worker, vertex]
+        partial[worker, vertex] = _vec3l()
+    pushes[vertex] = total
 
 
 @wp.kernel(enable_backward=False)
@@ -222,6 +236,12 @@ class SelfContactPenalty:
         row_entries = detector.vt_pairs.size + detector.ee_pairs.size
         self._units_of_load = 2.0 ** min(_UNIT_BITS, 61 - row_entries.bit_length())
         self._pushes = wp.zeros(detector.reference.shape[0], dtype=_vec3l, device=self.device)
+        if detector.cpu_workers > 1:
+            self._positions = wp.empty_like(detector.reference)
+            partial = wp.zeros((detector.cpu_workers, len(self._pushes)), dtype=_vec3l, device=self.device)
+            self._parallel_pushes = parallel.record_pairs(
+                _add_pushes, self._push_inputs(self._positions), partial, _reduce_pushes, self._pushes
+            )
 
     def set_stiffness(self, stiffness: float) -> None:
         """Set the stiffness k [N/m]; call it between graph launches, not while a graph is recorded."""
@@ -229,19 +249,12 @@ class SelfContactPenalty:
             raise ValueError("The contact stiffness must be finite and nonnegative.")
         self.stiffness.fill_(stiffness)
 
-    def _launch(self, kernel, x, output, trailing):
-        """Launch a kernel over the pairs; ``output`` is the caller's array, ``trailing`` the last arguments."""
+    def _push_inputs(self, x):
         detector = self.detector
         surface = detector.surface
-        if x.dtype != wp.vec3 or x.shape != detector.reference.shape:
-            raise ValueError("The contact penalty requires one vec3 position for every vertex of the mesh.")
-        # A launch with an array of another device is not always refused: a CUDA array on the CPU crashes.
-        if x.device != self.device or output.device != self.device:
-            raise ValueError("The contact penalty requires its arrays on the device of its detector.")
         inputs = [x, surface.vertices, surface.faces, surface.edges, detector.vt_pairs, detector.vt_count]
         inputs += [detector.ee_pairs, detector.ee_count, detector.pairs, detector.pair_count, self._threads]
-        inputs += [self.radius, self.stiffness, *trailing]
-        wp.launch(kernel, self._threads, inputs, device=self.device)
+        return [*inputs, self.radius, self.stiffness, self._units_of_load]
 
     def add_gradient(self, x: wp.array[wp.vec3], gradient: wp.array[wp.vec3]) -> None:
         """Add dE/dx [N] at positions ``x`` [m] to ``gradient``; both have shape (V,) and live on ``device``.
@@ -250,6 +263,14 @@ class SelfContactPenalty:
         """
         if gradient.dtype != wp.vec3 or gradient.shape != x.shape:
             raise ValueError("The contact gradient requires one vec3 entry for every vertex of the mesh.")
-        self._launch(_add_pushes, x, gradient, [self._units_of_load, self._pushes])
+        if x.dtype != wp.vec3 or x.shape != self.detector.reference.shape:
+            raise ValueError("The contact penalty requires one vec3 position for every vertex of the mesh.")
+        if x.device != self.device or gradient.device != self.device:
+            raise ValueError("The contact penalty requires its arrays on the device of its detector.")
+        if self.detector.parallel_pairs(32768):
+            wp.copy(self._positions, x)
+            parallel.run(*self._parallel_pushes)
+        else:
+            wp.launch(_add_pushes, self._threads, [*self._push_inputs(x), 0, 1, self._pushes], device=self.device)
         inputs = [self._pushes, self.radius, self.stiffness, self._units_of_load]
         wp.launch(_add_gradient, gradient.shape[0], inputs, [gradient], device=self.device)

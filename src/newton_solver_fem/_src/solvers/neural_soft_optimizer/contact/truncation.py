@@ -9,6 +9,7 @@ import math
 import numpy as np
 import warp as wp
 
+from . import parallel
 from .detection import pair_threads
 from .separators import MIN_PLANE_SHARE, ee_division_plane, pair_separation_eps, plane_truncation_t, vt_division_plane
 
@@ -347,7 +348,7 @@ class DivideAndTruncate:
     surface's filters exclude, a pair dropped from a row that overflowed, and a pair for which no axis certifies
     a positive gap, which is left unconstrained. Momentum and energy are not preserved.
 
-    Both methods allocate nothing and read nothing back, so they may be recorded in a CUDA graph.
+    On CUDA both methods allocate nothing and read nothing back, so they may be recorded in a CUDA graph.
 
     Args:
         surface: Contact surface with ``vertex_count`` (V), ``faces`` (F,) vec3i, ``edges`` (E,) vec2i,
@@ -457,6 +458,29 @@ class DivideAndTruncate:
         self._relative = wp.zeros(vertex_count, dtype=wp.vec3, device=self.device)
         self._fraction = wp.zeros(vertex_count, dtype=float, device=self.device)
         self._travel = wp.zeros(vertex_count, dtype=wp.vec3, device=self.device)
+        self._parallel_tets = None
+        workers = getattr(detector, "cpu_workers", 1)
+        if self.prevent_inversion and workers > 1 and len(tets) >= 8192:
+            self._positions = wp.empty_like(self._relative)
+            self._parallel_tets = self._record_tet_partitions(workers)
+
+    def _record_tet_partitions(self, workers):
+        """Each tet contributes minima; combine them with the limits already imposed by the surface."""
+        partial = wp.ones((workers, self._vertex_count), dtype=float, device=self.device)
+        commands = []
+        count = len(self._tets)
+        for i in range(workers):
+            chunk = self._tets[i * count // workers : (i + 1) * count // workers]
+            inputs = [self._positions, self._relative, chunk, self.gamma, self._tet_early_out, partial[i]]
+            commands.append(wp.launch(_truncate_tetrahedra, len(chunk), inputs, device=self.device, record_cmd=True))
+        finish = wp.launch(
+            parallel.reduce_fractions,
+            self._vertex_count,
+            [partial, self._fraction],
+            device=self.device,
+            record_cmd=True,
+        )
+        return commands, finish
 
     def detect(self, x: wp.array[wp.vec3]) -> None:
         """Detect the surface pairs at positions ``x`` [m], shape (V,), and restart the travel budget there."""
@@ -487,7 +511,10 @@ class DivideAndTruncate:
         inputs = [current, proposed, self._fixed, self.mean]
         wp.launch(_relative_displacement, self._vertex_count, inputs, [self._relative, self._fraction], device=device)
         self._truncate_surface_pairs(current)
-        if self.prevent_inversion:
+        if self._parallel_tets is not None:
+            wp.copy(self._positions, current)
+            parallel.run(*self._parallel_tets)
+        elif self.prevent_inversion:
             inputs = [current, self._relative, self._tets, self.gamma, self._tet_early_out]
             wp.launch(_truncate_tetrahedra, self._tets.shape[0], inputs, [self._fraction], device=device)
         inputs = [current, self._relative, self._fraction, self._fixed, self._surface.is_surface, self.mean]

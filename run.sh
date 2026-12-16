@@ -29,7 +29,7 @@ for extra in ${selection_lines[2]:-}; do extras+=(--extra "$extra"); done
 previous=
 for argument in "$@"; do
     [[ $argument != -- ]] || break
-    if [[ $argument == --network=metal || ( $previous == --network && $argument == metal ) ]]; then
+    if [[ $argument == --metal-physics || $argument == --network=metal || ( $previous == --network && $argument == metal ) ]]; then
         extras+=(--extra metal)
         break
     fi

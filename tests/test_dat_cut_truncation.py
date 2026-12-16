@@ -6,10 +6,12 @@ import importlib.util
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import warp as wp
 
+from newton_solver_fem._src.solvers.neural_soft_optimizer.contact import parallel
 from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.detection import SurfaceContactDetector
 from newton_solver_fem._src.solvers.neural_soft_optimizer.contact.embedded_contact import (
     EmbeddedDivideAndTruncate,
@@ -576,6 +578,49 @@ class TestProxyRule(unittest.TestCase):
         self.assertEqual(self.fractions((1.0, 0.0, 0.0, 0.0), (0.9 * room, 0.0, 0.0, 0.0), room)[0], 1.0)
         self.assertEqual(self.fractions((1.0, 0.0, 0.0, 0.0), (-approach, 0.0, 0.0, 0.0), -0.5 * EPS)[0], 1.0)
         self.assertEqual(self.fractions((1.0, 0.0, 0.0, 0.0), (1.0e-7, 0.0, 0.0, 0.0), -0.5 * EPS)[0], 0.0)
+
+
+@unittest.skipIf(ON_CUDA, "Parallel contact launches are CPU-only.")
+class TestParallelContact(unittest.TestCase):
+    @mock.patch.object(parallel, "WORKERS", 3)
+    def test_dense_and_overfull_lists_give_identical_node_limits_and_gradients(self):
+        block = SlicedBlock(query_radius=0.06)
+        embedding = block.embedding
+        # Repeating a tet leaves its minimum unchanged, and exercises the partitioned inversion guard.
+        tets = np.repeat(block.truncation._tets.numpy(), 32, axis=0)
+        rng = np.random.default_rng(19)
+        pressed = block.rest.copy()
+        pressed[block.top] += (0.003, 0.0, -0.0006)
+        x = vec3_array(pressed)
+        proposals = [vec3_array(pressed + rng.normal(0.0, scale, pressed.shape)) for scale in (0.03, 0.0, 0.005)]
+        reference = []
+        for threaded, capacity in ((False, 100_000), (True, 100_000), (True, 17)):
+            detector = SurfaceContactDetector(
+                block.surface,
+                0.06,
+                vt_capacity=128,
+                ee_capacity=192,
+                pair_capacity=capacity,
+                parallel_cpu=threaded,
+            )
+            guard = EmbeddedDivideAndTruncate(embedding, detector, tets)
+            penalty = EmbeddedSelfContactPenalty(embedding, detector, radius=CONTACT_RADIUS, stiffness=1000.0)
+            guard.detect(x)
+            self.assertGreater(detector.pair_count.numpy()[0], 32768)
+            self.assertEqual(detector.list_overflow.numpy()[0], int(capacity == 17))
+            np.testing.assert_array_equal(detector.overflow.numpy(), 0)
+            for i, proposal in enumerate(proposals):
+                out, gradient = wp.empty_like(x), wp.zeros_like(x)
+                guard.project(x, proposal, out)
+                penalty.add_gradient(out, gradient)
+                if i == 1:
+                    self.assertGreater(np.abs(gradient.numpy()).max(), 0.1)
+                result = (out, guard._fraction, guard.refresh, gradient)
+                if threaded:
+                    for actual, expected in zip(result, reference[i], strict=True):
+                        np.testing.assert_array_equal(actual.numpy().view(np.uint8), expected)
+                else:
+                    reference.append([a.numpy().view(np.uint8).copy() for a in result])
 
 
 class TestProxyPenalty(unittest.TestCase):

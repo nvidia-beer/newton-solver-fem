@@ -8,7 +8,7 @@ from unittest import mock
 
 import numpy as np
 import warp as wp
-from test_cut_example_neural import _cube_example, _vertical_blade
+from test_cut_example_neural import FLOOR_CUBE, _cube_example, _grab_from_above, _vertical_blade
 from test_neural_soft_network import assign, buffers, grid_episode, outputs, reference, with_entry
 
 from newton_solver_fem._src.solvers.neural_soft_optimizer import solver as solver_module
@@ -25,6 +25,12 @@ class TestMetalSelection(unittest.TestCase):
             self.assertIs(solver_module._network_class(device, weights), ReferenceNetwork)
             with self.assertRaisesRegex(ValueError, "Apple Silicon macOS"):
                 solver_module._network_class(device, weights, "metal")
+
+    def test_explicit_gpu_physics_rejects_incompatible_modes(self):
+        for options in (("--no-self-collision",), ("--network", "float32")):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "--metal-physics requires"):
+                with _cube_example("--device", "cpu", "--metal-physics", *options):
+                    self.fail("An unsupported GPU step must not fall back silently.")
 
 
 @unittest.skipUnless(
@@ -115,3 +121,58 @@ class TestMetalNetwork(unittest.TestCase):
             self.assertEqual(example.solver.network, "metal")
             example.step()
             example.test_final()
+
+    def test_metal_physics_steps_resets_and_rebuilds_without_cpu_iterations(self):
+        with _cube_example("--device", "cpu", "--metal-physics") as example:
+            solver = example.solver
+            self.assertEqual(solver.network, "metal")
+            initial = example.state_0.particle_q.numpy().copy()
+            with (
+                mock.patch.object(solver.potential, "gradient", side_effect=AssertionError("CPU FEM")),
+                mock.patch.object(solver.truncation, "project", side_effect=AssertionError("CPU projection")),
+                mock.patch.object(solver.contact, "add_gradient", side_effect=AssertionError("CPU contact")),
+                mock.patch.object(solver._network, "evaluate", side_effect=AssertionError("Warp network bridge")),
+            ):
+                example.step()
+                self.assertTrue(np.isfinite(solver.residual()))
+            self.assertLess(example.state_0.particle_q.numpy()[:, 2].mean(), initial[:, 2].mean())
+            solver.reset(example.state_0)
+            np.testing.assert_array_equal(solver._last_gradient.numpy(), 0.0)
+            np.testing.assert_array_equal(solver.truncation._travel.numpy(), 0.0)
+            example.step()
+            self.assertTrue(example.cut(_vertical_blade()), example.cut_error)
+            self.assertIsNot(example.solver, solver)
+            self.assertIsNotNone(example.solver._metal_step)
+            example.step()
+            self.assertTrue(np.isfinite(example.solver.residual()))
+            example.test_final()
+
+    def test_metal_physics_separate_output_preserves_the_inactive_pool(self):
+        with _cube_example("--device", "cpu", "--metal-physics") as example:
+            solver, state = example.solver, example.state_0
+            inactive = np.ones(example.model.particle_count, dtype=bool)
+            inactive[solver.potential._host_particles] = False
+            self.assertTrue(inactive.any())
+            state.particle_q.numpy()[inactive] = 0.375
+            state.particle_qd.numpy()[inactive] = -0.5
+            q, v = state.particle_q.numpy().copy(), state.particle_qd.numpy().copy()
+            out = example.model.state()
+            solver.step(state, out, None, None, example.sim_dt)
+            np.testing.assert_array_equal(state.particle_q.numpy(), q)
+            np.testing.assert_array_equal(state.particle_qd.numpy(), v)
+            np.testing.assert_array_equal(out.particle_q.numpy()[inactive], q[inactive])
+            np.testing.assert_array_equal(out.particle_qd.numpy()[inactive], v[inactive])
+            self.assertLess(out.particle_qd.numpy()[~inactive, 2].mean(), 0.0)
+
+    def test_metal_floor_and_grip_force_follow_the_warp_step(self):
+        results = []
+        for args in (("--network", "metal"), ("--metal-physics",)):
+            with _cube_example("--device", "cpu", *FLOOR_CUBE, *args) as example:
+                point = _grab_from_above(example, 0.01, 0.005)
+                self.assertIsNotNone(point)
+                example._move_pick(np.asarray(point) - np.float32((0.0, 0.0, 0.1)))
+                example.step()
+                results.append((example.holds.driven.numpy().copy(), example.state_0.particle_q.numpy().copy()))
+                example.test_final()
+        np.testing.assert_allclose(results[1][0], results[0][0], atol=2e-6, rtol=0)
+        np.testing.assert_allclose(results[1][1], results[0][1], atol=2e-5, rtol=0)

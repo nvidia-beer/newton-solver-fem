@@ -133,6 +133,8 @@ for module in pkgutil.walk_packages(runtime.__path__, runtime.__name__ + "."):
     # The trainer and Apple GPU backend each have an optional dependency.
     name = module.name.rsplit(".", 1)[-1]
     extra = {"torch_network": "torch", "metal_network": "mlx"}.get(name)
+    if ".neural_soft_optimizer.metal." in module.name:
+        extra = "mlx"
     if extra is not None and importlib.util.find_spec(extra) is None:
         continue
     importlib.import_module(module.name)
